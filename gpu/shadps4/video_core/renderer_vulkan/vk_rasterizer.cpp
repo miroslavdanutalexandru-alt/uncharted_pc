@@ -3955,14 +3955,37 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             LOG_WARNING(Render_Vulkan, "Unexpected metadata read by a shader (texture)");
         }
 
+        // A null descriptor for this slot, of the binding's own type (storage for a written image)
+        // and with the pipeline layout's descriptor count (NumBindings of the same T#: a
+        // DynamicIndex mip array). A sampled count-1 null was invalid Vulkan there and shifted
+        // every later binding of the stage (from BilalReloaded's port 0.8.0 via Mevlock 9a49b87;
+        // BB_TYPED_NULL_IMAGES=0: as before).
+        const auto bind_null = [&] {
+            static const bool typed = [] {
+                const char* env = std::getenv("BB_TYPED_NULL_IMAGES");
+                return !(env && env[0] == '0');
+            }();
+            const u32 count =
+                typed && image_desc.mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex
+                    ? static_cast<u32>(tsharp.last_level - tsharp.base_level + 1)
+                    : 1u;
+            auto& null_desc = image_desc_storage.emplace_back();
+            if (typed && image_desc.is_written) {
+                null_desc.type = VideoCore::TextureCache::BindingType::Storage;
+            }
+            for (u32 i = 0; i < count; ++i) {
+                image_bindings.emplace_back(VideoCore::ImageId{}, &null_desc);
+                image_binding_entries.push_back(nullptr);
+                binding_proxy_ok.push_back(false);
+            }
+            image_descriptor_array_sizes.push_back(count);
+        };
         const auto data_fmt = tsharp.GetDataFmt();
         const auto num_fmt = tsharp.GetNumberFmt();
         if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid) {
-            image_bindings.emplace_back(VideoCore::ImageId{}, &image_desc_storage.emplace_back());
-            image_binding_entries.push_back(nullptr);
-            binding_proxy_ok.push_back(false);
-            image_descriptor_array_sizes.push_back(1);
+            bind_null();
             continue;
+
         }
 
         if (!memory->IsValidGpuMapping(tsharp.Address(), 0) ||
@@ -3972,11 +3995,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                         "data_format={}, num_format={}",
                         tsharp.Address(), tsharp.pitch, tsharp.width, static_cast<u32>(data_fmt),
                         static_cast<u32>(num_fmt));
-            image_bindings.emplace_back(VideoCore::ImageId{}, &image_desc_storage.emplace_back());
-            image_binding_entries.push_back(nullptr);
-            binding_proxy_ok.push_back(false);
-            image_descriptor_array_sizes.push_back(1);
+            bind_null();
             continue;
+
         }
 
         const Shader::MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;

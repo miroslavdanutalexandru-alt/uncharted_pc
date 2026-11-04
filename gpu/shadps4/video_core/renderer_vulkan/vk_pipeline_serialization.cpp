@@ -28,7 +28,7 @@
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
-static constexpr u32 ShaderBinaryVersion = 15u; // bbport: effect-loop clamp (BilalReloaded); 14: WorkgroupSplit (SuperMedo 0.3.11, NVIDIA); 13: LDS barriers for workgroups larger than one wave; 12: LDS bounds checks, scalar EXEC scopes and GCN NaN semantics (shadPS4 PR #5257); 10: motion shaders hold address stand-ins
+static constexpr u32 ShaderBinaryVersion = 16u; // bbport: 16: shadow tap loop clamp (ps 689d1af9); 15: effect-loop clamp (BilalReloaded); 14: WorkgroupSplit (SuperMedo 0.3.11, NVIDIA); 13: LDS barriers for workgroups larger than one wave; 12: LDS bounds checks, scalar EXEC scopes and GCN NaN semantics (shadPS4 PR #5257); 10: motion shaders hold address stand-ins
 static constexpr u32 ShaderMetaVersion = 10u; // bbport: InfoPersistent::cs_split_eligible; 9: checksum of the shader binary; 8: RuntimeInfo::Properties::dx10_clamp; 7: ImageResource::needs_native
 static constexpr u32 PipelineKeyVersion = 7u; // bbport: Info layout (cs_split_eligible), HwComputeRuntimeInfo::indirect; 6: ImageResource::needs_native
 // bbport: translator options that change the shaders it produces are part of the stored version,

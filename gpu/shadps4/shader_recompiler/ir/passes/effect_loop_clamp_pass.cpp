@@ -10,32 +10,79 @@
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/passes/ir_passes.h"
 #include "shader_recompiler/ir/program.h"
-#include "shader_recompiler/resource.h"
 
 namespace Shader::Optimization {
 
-// gow3 1 Nov 2026 (Uncharted 3 chapter 2 device lost, GitHub #292 #295 #238;
-// analysis/handoff-book/11-U3-CH2-CRASH.md): Naughty Dog's effect and crowd skinning compute
-// shaders (Shader::IsEffectShader: cs 8f067540, 7d7e7206, 0c936dd6, all three games) run, per
+// bbport (from BilalReloaded's port 0.8.0, U3 chapter 2 device lost): Naughty Dog's effect and
+// crowd skinning compute shaders (cs 8f067540, 7d7e7206, 0c936dd6, all three games) run, per
 // vertex, a loop whose trip count is read from buffer 0 (u32 count, u32 offset per vertex):
 //     entry = buffer0[vertex]; for (i = 0; i < entry.count; ++i) { ...buffer4[entry.offset + i]... }
-// A count that is not a small influence count (stale or garbage data, as the garbage V#s of this
-// family already showed on 16 Oct) runs the loop billions of times: the GPU hangs, Windows resets
-// it after 2 s and the game stops with "Device lost". The loop's bound is clamped here to
-// MaxEffectLoopCount, far above any real count, so a bad count costs microseconds instead.
-// BB_EFFECT_LOOP_CLAMP=0: off (the shaders as before).
-// BB_TEST_EFFECT_LOOP_COUNT=<n> (tests only): every count is raised to at least n first (with
-// the clamp off, a large n reproduces the hang; with it on, the dispatch stays short).
+// A count that is not a small influence count (stale or garbage data) runs the loop billions of
+// times: the GPU hangs and Windows resets it ("Device lost"). The loop's bound is clamped to
+// MaxEffectLoopCount, far above any real count. BB_EFFECT_LOOP_CLAMP=0: off (the shaders as
+// before; the shader cache version changes with it, see vk_pipeline_serialization.cpp).
+//
+// Pixel shader 689d1af9 (all three games; a soft-shadow filter that samples a depth map along a
+// line of taps) has the same shape with a single u32 count: `for (i = 0; i < buffer0[10]; ++i)`.
+// An Intel Arc A750 lost the device in it at the U3 chapter 2 museum exit (GPU breadcrumbs,
+// 2026-11-03). Its count is a tap count, so the clamp is lower: MaxShadowTapCount per pixel.
 constexpr u32 MaxEffectLoopCount = 4096;
-
-static u32 TestEffectLoopCount() { return 0; }
+constexpr u32 MaxShadowTapCount = 256;
+constexpr u64 ShadowTapShader = 0x689d1af9;
 
 bool EffectLoopClamp(u64 pgm_hash) {
     static const bool enabled = [] {
         const char* env = std::getenv("BB_EFFECT_LOOP_CLAMP");
         return !(env && env[0] == '0');
     }();
-    return (pgm_hash == 0x8f067540 || pgm_hash == 0x7d7e7206 || pgm_hash == 0x0c936dd6) && enabled;
+    return enabled &&
+           (pgm_hash == 0x8f067540 || pgm_hash == 0x7d7e7206 || pgm_hash == 0x0c936dd6 ||
+            pgm_hash == ShadowTapShader);
+}
+
+static bool IsIntCompare(IR::Opcode op) {
+    switch (op) {
+    case IR::Opcode::ULessThan32:
+    case IR::Opcode::ULessThanEqual32:
+    case IR::Opcode::UGreaterThan32:
+    case IR::Opcode::UGreaterThanEqual32:
+    case IR::Opcode::SLessThan32:
+    case IR::Opcode::SLessThanEqual32:
+    case IR::Opcode::SGreaterThan32:
+    case IR::Opcode::SGreaterThanEqual32:
+    case IR::Opcode::IEqual32:
+    case IR::Opcode::INotEqual32:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// Clamps the loop bounds that use `count` directly. `any_order`: every integer compare of count
+/// against a loop counter (a phi), in either operand order; otherwise only `i < count`.
+static u32 ClampBounds(IR::Inst* count, u32 max_count, bool any_order = false) {
+    std::vector<IR::Use> bounds;
+    for (const IR::Use& use : count->Uses()) {
+        const IR::Opcode op = use.user->GetOpcode();
+        if (op == IR::Opcode::ULessThan32 && use.operand == 1) {
+            bounds.push_back(use);
+        } else if (any_order && IsIntCompare(op)) {
+            const IR::Value other = use.user->Arg(use.operand == 0 ? 1 : 0);
+            if (other.IsPhi()) {
+                bounds.push_back(use);
+            }
+        }
+    }
+    if (bounds.empty()) {
+        return 0;
+    }
+    IR::Block* const parent = count->GetParent();
+    IR::IREmitter ir{*parent, std::next(IR::Block::InstructionList::s_iterator_to(*count))};
+    const IR::U32 bound = ir.IMin(IR::U32{count}, ir.Imm32(max_count), false);
+    for (const IR::Use& use : bounds) {
+        use.user->SetArg(use.operand, bound);
+    }
+    return 1;
 }
 
 void EffectLoopClampPass(IR::Program& program) {
@@ -43,11 +90,18 @@ void EffectLoopClampPass(IR::Program& program) {
     if (!EffectLoopClamp(hash)) {
         return;
     }
-    static const bool clamp_on = [] {
-        const char* env = std::getenv("BB_EFFECT_LOOP_CLAMP");
-        return !(env && env[0] == '0');
-    }();
     u32 patched = 0;
+    if (hash == ShadowTapShader) {
+        for (IR::Block* const block : program.blocks) {
+            for (IR::Inst& inst : block->Instructions()) {
+                // The tap count is a scalar constant-buffer read (s_buffer_load_dword).
+                const IR::Opcode op = inst.GetOpcode();
+                if (op == IR::Opcode::ReadConstBuffer || op == IR::Opcode::LoadBufferU32) {
+                    patched += ClampBounds(&inst, MaxShadowTapCount, true);
+                }
+            }
+        }
+    }
     for (IR::Block* const block : program.blocks) {
         for (IR::Inst& inst : block->Instructions()) {
             if (inst.GetOpcode() != IR::Opcode::LoadBufferU32x2) {
@@ -65,40 +119,19 @@ void EffectLoopClampPass(IR::Program& program) {
                     continue;
                 }
                 // Only the loop bound: `i < count`.
-                std::vector<IR::Use> bounds;
-                for (const IR::Use& use : count->Uses()) {
-                    if (use.user->GetOpcode() == IR::Opcode::ULessThan32 && use.operand == 1) {
-                        bounds.push_back(use);
-                    }
-                }
-                if (bounds.empty()) {
-                    continue;
-                }
-                IR::Block* const parent = count->GetParent();
-                IR::IREmitter ir{*parent,
-                                 std::next(IR::Block::InstructionList::s_iterator_to(*count))};
-                IR::U32 bound{count};
-                if (const u32 test = TestEffectLoopCount()) {
-                    bound = ir.IMax(bound, ir.Imm32(test), false);
-                }
-                if (clamp_on) {
-                    bound = ir.IMin(bound, ir.Imm32(MaxEffectLoopCount), false);
-                }
-                for (const IR::Use& use : bounds) {
-                    use.user->SetArg(use.operand, bound);
-                }
-                ++patched;
+                patched += ClampBounds(count, MaxEffectLoopCount);
             }
         }
     }
     static u32 reports = 0;
-    if (reports < 8) {
-        ++reports;
-        std::printf("GPU: effect shader %#llx: loop bound %s in %u place(s)%s "
+    static u32 shadow_reports = 0; // its own count: the compute shaders' variants fill the first
+    u32& count = hash == ShadowTapShader ? shadow_reports : reports;
+    if (count < 8) {
+        ++count;
+        std::printf("GPU: effect shader %#llx: loop bound clamped to %u in %u place(s) "
                     "(BB_EFFECT_LOOP_CLAMP)\n",
                     static_cast<unsigned long long>(hash),
-                    clamp_on ? "clamped to 4096" : "NOT clamped", patched,
-                    TestEffectLoopCount() ? " [test count forced]" : "");
+                    hash == ShadowTapShader ? MaxShadowTapCount : MaxEffectLoopCount, patched);
         std::fflush(stdout);
     }
 }

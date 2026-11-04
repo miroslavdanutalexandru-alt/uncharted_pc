@@ -22,6 +22,7 @@ import sys
 PORT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PORT / 'scripts'))
 import cheats
+import local_guards
 from prepare import collection_folder
 EXECUTABLES = {'u1': 'eboot.bin', 'u2': 'big2-ps4_Shipping.elf', 'u3': 'big3-ps4_Shipping.elf'}
 LOADEXEC_EXIT = 101  # runtime_services.c: the game asked for another executable
@@ -241,6 +242,8 @@ def main():
     # These passes need the scene's jitter too: sun shadow reconstruction, U1 boat details,
     # and U3 London bar surfaces drawn against secondary scene depth (otherwise they flicker).
     env.setdefault('BB_JITTER_PS', 'f614041e,b2a42acf,1a08df2d')
+    # Keep HTILE fast clears of retired depth images for Uncharted 1 only, unless the player chose.
+    player_htile_keep = env.get('BB_HTILE_KEEP_CLEARS')
     if not env.get('BB_FSR411_DIR') and not (PORT / 'fsr4_411').is_dir() and (data / 'fsr4_411').is_dir():
         env['BB_FSR411_DIR'] = str(data / 'fsr4_411')
 
@@ -341,8 +344,11 @@ def main():
                        *(['--own'] if env.get(f'BB_GAME_DIR_{key.upper()}') else []))
         this = ['--run'] if getattr(sys, 'frozen', False) else [str(Path(__file__).resolve())]
         env['BB_EXE'] = exe
+        if player_htile_keep is None:
+            env['BB_HTILE_KEEP_CLEARS'] = '1' if exe == EXECUTABLES['u1'] else '0'
         env['BB_CHEATS'] = game_cheats(all_cheats, exe)
         patches = cheats.build(game / exe, out, [c for c in env['BB_CHEATS'].split(',') if c])
+        patches = local_guards.build(game / exe, out, patches)
         env['BB_RESTART_COMMAND'] = subprocess.list2cmdline([sys.executable, *this, '--after', str(os.getpid()), *args])
         command = [str(probe), str(out / 'boot-linked.bin'), '--content-profile', str(out / 'content.bin'),
                    '--app0', str(game), '--user', str(user_dir), '--timeout', env.get('BB_TIMEOUT', '0')]

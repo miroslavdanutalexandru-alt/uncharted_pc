@@ -83,6 +83,17 @@ _Static_assert(sizeof(ControllerInfo)==28,"OrbisPadControllerInformation layout"
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static int initialized, opened, sdl_ready;
 static SDL_Gamepad *gamepad;
+/* BilalReloaded v0.8.0 short controller taps, adapted for this binding map. */
+static unsigned long long pad_taps;
+static unsigned pad_tap_id;
+static bool SDLCALL pad_tap_watch(void *unused, SDL_Event *event) {
+    (void)unused;
+    const unsigned selected=__atomic_load_n(&pad_tap_id,__ATOMIC_ACQUIRE);
+    if (selected && event->type==SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
+        event->gbutton.which==selected && event->gbutton.button<64)
+        __atomic_or_fetch(&pad_taps,1ull<<event->gbutton.button,__ATOMIC_RELAXED);
+    return true;
+}
 static size_t reads;
 static uint8_t connected_count;
 
@@ -100,7 +111,11 @@ static void touch_click(PadData *d, int right) {
 
 /* Opens the first gamepad SDL knows about; called under lock. */
 static SDL_Gamepad *current_gamepad(void) {
-    if (!sdl_ready) sdl_ready = SDL_WasInit(SDL_INIT_GAMEPAD) ? 1 : SDL_InitSubSystem(SDL_INIT_GAMEPAD) ? 1 : -1;
+    if (!sdl_ready) {
+        sdl_ready = SDL_WasInit(SDL_INIT_GAMEPAD) ? 1 : SDL_InitSubSystem(SDL_INIT_GAMEPAD) ? 1 : -1;
+        const char *latch=getenv("BB_PAD_LATCH");
+        if (sdl_ready>0 && !(latch && latch[0]=='0')) SDL_AddEventWatch(pad_tap_watch,NULL);
+    }
     if (sdl_ready<0) return NULL;
     if (gamepad && !SDL_GamepadConnected(gamepad)) { SDL_CloseGamepad(gamepad); gamepad=NULL; }
     {   /* several controllers: the one the player touched last (the window follows the events of all of them) */
@@ -123,6 +138,9 @@ static SDL_Gamepad *current_gamepad(void) {
         }
         SDL_free(ids);
     }
+    const unsigned id=gamepad ? SDL_GetGamepadID(gamepad) : 0;
+    if (__atomic_exchange_n(&pad_tap_id,id,__ATOMIC_ACQ_REL)!=id)
+        __atomic_store_n(&pad_taps,0ull,__ATOMIC_RELAXED);
     return gamepad;
 }
 /* Degrees of camera turn per mouse pixel at sensitivity 1 (0.08 felt "very slow", issue #18; the
@@ -7716,6 +7734,7 @@ static void sample_host(PadData *d) {
     static int loaded;
     if (!loaded) { load_input(); loaded=1; }
     SDL_Gamepad *g=current_gamepad();
+    const unsigned long long taps=__atomic_exchange_n(&pad_taps,0ull,__ATOMIC_RELAXED);
     float mdx=0, mdy=0;
     uint32_t mouse=0;
     int wheel=0, captured=bbgpu_mouse_sample(&mdx,&mdy,&mouse,&wheel);
@@ -7743,7 +7762,7 @@ static void sample_host(PadData *d) {
     if (g) {
         for (int a=0;a<16;++a) {
             const int b=input.pad[a];
-            if (b>=0 && SDL_GetGamepadButton(g,(SDL_GamepadButton)b)) d->buttons|=actions[a].ps;
+            if (b>=0 && (SDL_GetGamepadButton(g,(SDL_GamepadButton)b) || (b<64 && ((taps>>b)&1ull)))) d->buttons|=actions[a].ps;
             else if (b==PAD_TRIGGER_LEFT || b==PAD_TRIGGER_RIGHT) {
                 const uint8_t v=trigger(SDL_GetGamepadAxis(g,b==PAD_TRIGGER_LEFT ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER
                                                                               : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));

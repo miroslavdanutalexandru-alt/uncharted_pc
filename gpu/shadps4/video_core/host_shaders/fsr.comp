@@ -53,7 +53,11 @@ AH4 FsrEasuBH(AF2 p) { AH4 res = AH4(textureGather(sampler2D(InputTexture, Input
 
 #if SAMPLE_RCAS
 #define FSR_RCAS_H
-AH4 FsrRcasLoadH(ASW2 p) { return AH4(texelFetch(sampler2D(InputTexture, InputSampler), ASU2(p), 0)); }
+// BilalReloaded: RCAS samples neighbours; clamp signed coordinates before loading.
+AH4 FsrRcasLoadH(ASW2 p) {
+    ivec2 size = textureSize(sampler2D(InputTexture, InputSampler), 0);
+    return AH4(texelFetch(sampler2D(InputTexture, InputSampler), clamp(ivec2(p), ivec2(0), size - 1), 0));
+}
 void FsrRcasInputH(inout AH1 r, inout AH1 g, inout AH1 b) { }
 #endif// SAMPLE_RCAS
 

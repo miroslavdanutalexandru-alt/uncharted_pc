@@ -28,14 +28,16 @@
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
-static constexpr u32 ShaderBinaryVersion = 14u; // bbport: WorkgroupSplit (SuperMedo 0.3.11, NVIDIA); 13: LDS barriers for workgroups larger than one wave; 12: LDS bounds checks, scalar EXEC scopes and GCN NaN semantics (shadPS4 PR #5257); 10: motion shaders hold address stand-ins
+static constexpr u32 ShaderBinaryVersion = 15u; // bbport: effect-loop clamp (BilalReloaded); 14: WorkgroupSplit (SuperMedo 0.3.11, NVIDIA); 13: LDS barriers for workgroups larger than one wave; 12: LDS bounds checks, scalar EXEC scopes and GCN NaN semantics (shadPS4 PR #5257); 10: motion shaders hold address stand-ins
 static constexpr u32 ShaderMetaVersion = 10u; // bbport: InfoPersistent::cs_split_eligible; 9: checksum of the shader binary; 8: RuntimeInfo::Properties::dx10_clamp; 7: ImageResource::needs_native
 static constexpr u32 PipelineKeyVersion = 7u; // bbport: Info layout (cs_split_eligible), HwComputeRuntimeInfo::indirect; 6: ImageResource::needs_native
 // bbport: translator options that change the shaders it produces are part of the stored version,
 // so switching one retranslates the shaders instead of reusing the cached ones.
 static u32 TranslatedBinaryVersion() {
     // BB_WAVE_LDS_BARRIERS=1 changes the compute shaders of workgroups larger than one wave.
-    return ShaderBinaryVersion | (Shader::WaveLdsBarriers() ? 0x40000u : 0u);
+    const char* loop_clamp = std::getenv("BB_EFFECT_LOOP_CLAMP");
+    return ShaderBinaryVersion | (Shader::WaveLdsBarriers() ? 0x40000u : 0u) |
+           (loop_clamp && loop_clamp[0] == '0' ? 0x80000u : 0u);
 }
 /// bbport (BilalReloaded): the cache name of a shader's SPIR-V. Shaders that gained multi-wave
 /// LDS barriers get a new name, so their binaries cached before the fix are not found and only

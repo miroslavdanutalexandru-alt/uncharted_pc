@@ -284,7 +284,15 @@ void runtime_set_guest_fpu(void) {
     __asm__ volatile("ldmxcsr %0" : : "m"(mxcsr));
     __asm__ volatile("fldcw %0" : : "m"(fpucw));
 }
+/* SpartanPort #1005 / shadPS4 #3568: PS4 DAZ/FTZ and x87 defaults. */
+void runtime_orbis_fpu(void) {
+    const uint32_t mxcsr=0x9fc0;
+    const uint16_t fpucw=0x037f;
+    __asm__ volatile("ldmxcsr %0" : : "m"(mxcsr));
+    __asm__ volatile("fldcw %0" : : "m"(fpucw));
+}
 static void *host_start(void *p) {
+    runtime_orbis_fpu();
     GuestThread *t=p;
     attach(t);
     set_host_name(t->name);

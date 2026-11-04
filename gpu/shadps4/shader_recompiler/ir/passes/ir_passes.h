@@ -27,6 +27,7 @@ inline bool WaveLdsBarriers() {
 } // namespace Shader
 
 namespace Shader::Optimization {
+void EffectLoopClampPass(IR::Program& program);
 
 void SsaRewritePass(IR::Program& program);
 void SsaRepairPass(IR::Program& program);

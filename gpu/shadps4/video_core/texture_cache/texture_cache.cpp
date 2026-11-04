@@ -39,6 +39,16 @@
 #include <vulkan/vulkan_format_traits.hpp>
 
 namespace VideoCore {
+static thread_local bool unmapping_images = false;
+
+bool TextureCache::KeepHtileClears() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_HTILE_KEEP_CLEARS");
+        return env && env[0] == '1';
+    }();
+    return enabled;
+}
+
 
 static constexpr u64 PageShift = 12;
 static constexpr u64 NumFramesBeforeRemoval = 32;
@@ -249,6 +259,10 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size, bool 
 void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
     std::scoped_lock lk{mutex};
 
+    const bool was_unmapping = unmapping_images;
+    unmapping_images = true;
+    SCOPE_EXIT { unmapping_images = was_unmapping; };
+    retired_htiles.Forget(cpu_addr, size);
     ImageIds deleted_images;
     ForEachImageInRegion(cpu_addr, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
     for (const ImageId id : deleted_images) {
@@ -933,9 +947,14 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
 
     // Register meta data for this depth buffer
     if (desc.info.meta_info.htile_addr) {
+        s32 clear_mask = image.info.meta_info.htile_clear_mask;
+        const auto htile = desc.info.meta_info.htile_addr;
+        if (KeepHtileClears() && retired_htiles.TakeClear(
+                htile, image.info.guest_address, surface_metas.contains(htile))) {
+            clear_mask = -1;
+        }
         const auto meta = surface_metas.emplace(
-            desc.info.meta_info.htile_addr,
-            MetaDataInfo{.type = MetaType::HTile, .clear_mask = image.info.meta_info.htile_clear_mask});
+            htile, MetaDataInfo{.type = MetaType::HTile, .clear_mask = clear_mask});
         meta.first.value().owner = image_id;
         image.info.meta_info.htile_addr = desc.info.meta_info.htile_addr;
     }
@@ -1945,8 +1964,14 @@ void TextureCache::DeleteImage(ImageId image_id) {
         // bbport: only the image that last bound the record erases it (an older image over the
         // same memory doesn't).
         const auto it = surface_metas.find(meta_info.htile_addr);
-        if (it != surface_metas.end() && (!it->second.owner || it->second.owner == image_id)) {
-            surface_metas.erase(it);
+        const bool owns_meta = it == surface_metas.end() || !it->second.owner ||
+                               it->second.owner == image_id;
+        if (owns_meta) {
+            if (it != surface_metas.end()) surface_metas.erase(it);
+            if (KeepHtileClears() && image.info.props.is_depth && !unmapping_images) {
+                retired_htiles.Retire(meta_info.htile_addr, image.info.guest_address,
+                                      image.info.guest_size);
+            }
         }
     }
 

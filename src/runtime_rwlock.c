@@ -40,7 +40,13 @@ static int32_t error(int e) {
 }
 /* All helpers ending in _locked require registry_lock. */
 static Rwlock *find_locked(Rwlock *handle) {
-    for (Rwlock *r=registry; r; r=r->next) if (r==handle) return r;
+    /* SpartanPort #1005: keep frequently used locks at the front, under registry_lock. */
+    Rwlock **link=&registry;
+    for (Rwlock *r=registry; r; link=&r->next,r=r->next) {
+        if (r!=handle) continue;
+        if (link!=&registry) { *link=r->next; r->next=registry; registry=r; }
+        return r;
+    }
     return NULL;
 }
 static int create_locked(Rwlock **out) {

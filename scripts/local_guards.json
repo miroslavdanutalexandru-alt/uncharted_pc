@@ -1,0 +1,88 @@
+{
+  "eboot.bin": [
+    {
+      "name": "Engine job: skip a job whose descriptor is not set yet instead of reading null (#205 #304 #326)",
+      "groups": [
+        {
+          "pattern": "49c7424800000000488b05a4b6b80049894210498b4208488b482049894a18488b4818",
+          "writes": [
+            [
+              19,
+              "498b4208488b4820",
+              "e9ff0a0000909090"
+            ],
+            [
+              2837,
+              "488b05efe6a9004885c07427488d3d2ce91e00488d35c4e7",
+              "cd41498b42084885c00f849affffff488b4820e9eef4ffff"
+            ]
+          ]
+        }
+      ]
+    }
+  ],
+  "big2-ps4_Shipping.elf": [
+    {
+      "name": "Engine job: skip a job whose descriptor is not set yet instead of reading null (#205 #304 #326)",
+      "groups": [
+        {
+          "pattern": "49c7424800000000488b0514e4940049894210498b4208488b482049894a18488b4818",
+          "writes": [
+            [
+              19,
+              "498b4208488b4820",
+              "e9fd0a0000909090"
+            ],
+            [
+              2835,
+              "488b05618484004885c07427488d3dfa731800488d35ef71",
+              "cd41498b42084885c00f849affffff488b4820e9f0f4ffff"
+            ]
+          ]
+        }
+      ]
+    }
+  ],
+  "big3-ps4_Shipping.elf": [
+    {
+      "name": "Engine job: skip a job whose descriptor is not set yet instead of reading null (#205 #304 #326)",
+      "groups": [
+        {
+          "pattern": "49c7424800000000488b05c4c3d60049894210498b4208488b482049894a18488b4818",
+          "writes": [
+            [
+              19,
+              "498b4208488b4820",
+              "e9fd0a0000909090"
+            ],
+            [
+              2835,
+              "488b05418dc6004885c07427488d3d08414f00488d35fd3e",
+              "cd41498b42084885c00f849affffff488b4820e9f0f4ffff"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Uncharted 3 light camera: skip a NaN light ortho instead of asserting (#284)",
+      "groups": [
+        {
+          "pattern": "c5fa100524ed5000 c5fa108d0cfeffff e8f39d0300 4c89e7 e84b422800",
+          "writes": [
+            [
+              16,
+              "e8f39d0300",
+              "e8dca50300"
+            ],
+            [
+              239087,
+              "488b05fab6c7004885c00f8499000000488d3dcf4c5300488d352a2252004989d6488d15a14c53004989dc4889cb488d0d6451430041b8ba0100004531c9c57829adf0feffffc57829b5e0feffffc57829bdd0feffffc5f82995c0feffffc5f829a5b0feffffc5f829ada0feffffffd0c5f828ada0feffffc5f828a5b0feffffc5f82895c0feffffc57828bdd0feffffc57828b5e0feffffc57828adf0feffff4889d94c89e34c89f2cd41",
+              "cd41c5f8289d50feffffc5e05cdbc5f828a560feffffc5d85ce4c5e058dcc5f828a570feffffc5d85ce4c5e058dcc5f828a580feffffc5d85ce4c5e058dcc5f828a590feffffc5d85ce4c5e058dcc5f828a5a0feffffc5d85ce4c5e058dcc5f828a5b0feffffc5d85ce4c5e058dcc5f828a5c0feffffc5d85ce4c5e058dcc5f25ce1c5e258dcc5e0c2db03c5f850c385c07505e981f7ffff4883042408c3cccccccccccccccccccccccccc"
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

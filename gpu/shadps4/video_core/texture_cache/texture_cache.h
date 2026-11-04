@@ -25,6 +25,7 @@
 #include "video_core/texture_cache/image.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/sampler.h"
+#include "video_core/texture_cache/retired_htiles.h"
 #include "video_core/texture_cache/tile_manager.h"
 
 namespace AmdGpu {
@@ -313,6 +314,11 @@ public:
         return false;
     }
 
+    static bool KeepHtileClears();
+    void ClearRetiredMeta(VAddr address) {
+        if (KeepHtileClears()) retired_htiles.Clear(address);
+    }
+
     /// Clears all slices of the specified metadata surface.
     bool ClearMeta(VAddr address) {
         auto it = surface_metas.find(address);
@@ -518,6 +524,7 @@ private:
         ImageId owner{};
     };
     tsl::robin_map<VAddr, MetaDataInfo> surface_metas;
+    RetiredHtiles retired_htiles;
     /// bbport: most layers seen for a depth array at an address, and the most memory a depth
     /// image requested there covered (PadDepthLayers).
     /// layer_bytes: the largest layer of a request with that many layers.

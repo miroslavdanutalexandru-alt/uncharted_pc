@@ -2050,6 +2050,7 @@ int main(int argc, char **argv) {
         }
         runtime_set_main_tls(image+main_tls[0],main_tls[1],main_tls[2],main_tls[3]);
         runtime_thread_attach_main();
+        runtime_orbis_fpu();
         runtime_set_procparam(image+procparam);
         runtime_set_guest_fpu();
         /* Dependencies start in link order (libc first), as the PS4 dynamic linker does. */

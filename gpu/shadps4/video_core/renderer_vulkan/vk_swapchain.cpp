@@ -45,6 +45,7 @@ void Swapchain::Create(u32 width_, u32 height_) {
     Destroy();
 
     SetSurfaceProperties();
+    frame_index = 0; // image count may shrink when recreating the swapchain
 
     const std::array queue_family_indices = {
         instance.GetGraphicsQueueFamilyIndex(),

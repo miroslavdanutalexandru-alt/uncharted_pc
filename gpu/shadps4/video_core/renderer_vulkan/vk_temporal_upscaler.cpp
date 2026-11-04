@@ -1549,7 +1549,11 @@ void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color,
         RenderTarget(image.info.size.width, image.info.size.height) &&
         !FrameCapture::IsDisplayBuffer(image.info.guest_address);
     switch (UiComposition::Choose(Scaled(), ui_draw,
-                                  camera_motion.Ready() && ldr_target == color,
+                                  // Velocity mode reconstructs the final display in
+                                  // RunScaledVelocity. Intermediate UI targets must not
+                                  // evaluate the same temporal history a second time.
+                                  !camera_motion.VelocityMode() && camera_motion.Ready() &&
+                                      ldr_target == color,
                                   Active() && !failed)) {
     case UiComposition::Background::None:
         return;
@@ -1742,7 +1746,11 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
     barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
     barrier.newLayout = vk::ImageLayout::eGeneral;
     cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
-    reset = true; // returning to 3D must not reuse history from before a menu/loading screen
+    // Uncharted also copies intermediate UI backgrounds during a 3D frame.
+    // Those copies must not invalidate the final display's temporal history.
+    // OnFrameStart still resets after a frame without a temporal dispatch,
+    // and RunScaledVelocity handles camera cuts.
+    if (!camera_motion.VelocityMode()) reset = true;
     done_this_frame = ui_phase = true;
     ui_color = color_id;
     ui_depth = depth_id;

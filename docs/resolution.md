@@ -31,7 +31,7 @@ What had to follow the size:
   `BB_GAME_TEX_MB`) to keep the pool under 4 GiB (3948 MiB at 4K).
 - **Render To GPU.** Per-frame render data (particles and others) comes from entry 130 of
   type 5 (512 MiB, inside entry 2 of type 2). At 4K it ran out (an 8 MiB particle allocation
-  failed when a movie started); whenever the texture heap shrinks `run.py` grows it by 256 MiB
+  failed when a movie started); above 2560x1440 `run.py` grows it by 256 MiB
   (`BB_GAME_RGPU_MB`), with entry 2, the total check and the direct memory.
 - **Movie memory.** Besides the frame buffer slots the movie player takes a fixed 75 MiB block
   for its CPU side; with `BB_GAME_MOVIE_MB` above 4 it grows to 75 + 4 x (slot MiB - 4)

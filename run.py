@@ -205,9 +205,9 @@ def game_res(env):
     # Past the pool's headroom (4K) the texture heap (1260 MiB) gives up the rest.
     if not env.get('BB_GAME_TEX_MB', '').isdigit():
         env['BB_GAME_TEX_MB'] = str(max(0, -(-(rt + rt2 - int(env['BB_GAME_FREE_MB']) - POOL_HEADROOM_MIB) // 64) * 64))
-    # At 4K "Render To GPU" (512 MiB, outside the GPU pool) ran out when a movie started.
+    # "Render To GPU" (512 MiB, outside the GPU pool) ran out at 4K when a movie started; raised above 1440p.
     if not env.get('BB_GAME_RGPU_MB', '').isdigit():
-        env['BB_GAME_RGPU_MB'] = '256' if int(env['BB_GAME_TEX_MB']) > 0 else '0'
+        env['BB_GAME_RGPU_MB'] = '256' if width * height > 2560 * 1440 else '0'
     # The movie player's four frame buffers (4 MiB each for 1920x1088): a movie frame is fitted into the game's
     # size, luma rows padded to 64, plus the picture info.
     if not env.get('BB_GAME_MOVIE_MB', '').isdigit():

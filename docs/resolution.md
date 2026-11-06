@@ -27,8 +27,14 @@ What had to follow the size:
   (`BB_DMEM_MB`). `runtime_display.c` applies the amounts to the table and the constant.
 - **A 4 GiB limit.** The pool is one arena whose size the game stores in 32 bits. At 1440p
   the heaps need about 720 MiB (497 plus about 215). At 4K they need 960 MiB more and 250 MiB
-  more in the second heap (capped at 256), so `run.py` shrinks the texture heap (entry 134,
-  `BB_GAME_TEX_MB`) to keep the pool under 4 GiB (3948 MiB at 4K).
+  more in the second heap (capped at 256), which does not fit. The game's allocator interface
+  is 32-bit, so the limit cannot be raised. Instead, the type field of each big heap's entry
+  picks its allocator (heap setup at U2 0xc0bf80). `BB_GAME_TEX_SYS=1` (`run.py`'s default
+  when the pool would not fit) moves the texture heap (entry 134, 1260 MiB) from type 6 (the
+  pool) to type 5 (entry 2's memory). At 4K the pool is then 2944 MiB, entry 2 is 3116 MiB,
+  and textures keep their full size. With `BB_GAME_TEX_SYS=0`, `run.py` instead shrinks the
+  texture heap (`BB_GAME_TEX_MB`) to keep the pool under 4 GiB (3948 MiB at 4K, 256 MiB less
+  texture memory).
 - **Render To GPU.** Per-frame render data (particles and others) comes from entry 130 of
   type 5 (512 MiB, inside entry 2 of type 2). At 4K it ran out (an 8 MiB particle allocation
   failed when a movie started); above 2560x1440 `run.py` grows it by 256 MiB
@@ -49,7 +55,7 @@ Variables (all optional, `run.py` fills the amounts):
 | Variable | Meaning |
 |---|---|
 | `BB_GAME_RES=WxH` | render and display size |
-| `BB_GAME_RT_MB`, `BB_GAME_RT2_MB`, `BB_GAME_FREE_MB`, `BB_GAME_TEX_MB`, `BB_GAME_RGPU_MB`, `BB_DMEM_MB` | memory budget (see above) |
+| `BB_GAME_RT_MB`, `BB_GAME_RT2_MB`, `BB_GAME_FREE_MB`, `BB_GAME_TEX_MB`, `BB_GAME_TEX_SYS`, `BB_GAME_RGPU_MB`, `BB_DMEM_MB` | memory budget (see above) |
 | `BB_GAME_MOVIE_MB` | movie frame buffer slot size, a multiple of 2 |
 | `BB_GAME_SKIP=0x38,0x18` | display configuration fields to leave at 1920x1080 (diagnosis) |
 
@@ -80,8 +86,8 @@ surround output on this machine).
 ## Limits
 
 - Checked on Uncharted 2 1.02: 2560x1440, 2880x1620, 3200x1800 and 3440x1440 render correctly.
-  3840x2160 plays (gameplay and movies, with DLSS from 1920x1080) with a 256 MiB smaller texture
-  heap; Uncharted 1 and 3 have the same table entries but were not played at 4K. The launcher
+  3840x2160 plays (gameplay and movies, with DLSS from 1920x1080) with the texture heap moved
+  out of the GPU pool; Uncharted 1 and 3 have the same table entries but were not played at 4K. The launcher
   stops at 8.3 million pixels (3840x2160).
 - Uncharted 1 and 3 were checked at 2560x1440 (U1: menus, the opening movie and cutscenes;
   U3: the pub fight; U3 also at 3200x1800 and 3840x1620) and 1.00 only at the title menu of U2.

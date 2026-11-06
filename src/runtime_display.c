@@ -79,21 +79,48 @@ static int64_t env_mb(const char *name) {
     return v && *v ? (int64_t)strtoll(v,NULL,10) : 0;
 }
 
+/* Each big heap is allocated by the allocator its entry's type names (the heap setup passes the type as the
+ * allocator id: type 6 the GPU pool, type 5 the memory of entry 2). Changing the type moves the heap; returns its MiB. */
+static int64_t move_entry(unsigned char *image, uint64_t image_size, uint32_t id, uint32_t from, uint32_t to,
+                          uint64_t min_mb, uint64_t max_mb, const char *what) {
+    int64_t moved=0;
+    for (uint64_t i=0;i+32<=image_size;i+=8) {
+        if (get32(image+i)!=id || get32(image+i+4)!=from) continue;
+        uint64_t size, alignment;
+        memcpy(&size,image+i+8,8); memcpy(&alignment,image+i+16,8);
+        if (alignment==0 || (alignment&(alignment-1)) || size<(min_mb<<20) || size>(max_mb<<20) || (size&0xfffff)) continue;
+        if (moved) { printf("Display: %s found twice, not moved\n",what); return -1; }
+        put32(image+i+4,to);
+        moved=(int64_t)(size>>20);
+        printf("Display: %s (image offset %#llx, %lld MiB) moved from type %u to type %u\n",what,(unsigned long long)i,(long long)moved,from,to);
+    }
+    return moved;
+}
+
 static void grow_budget(unsigned char *image, uint64_t image_size) {
     const int64_t rt=env_mb("BB_GAME_RT_MB"), rt2=env_mb("BB_GAME_RT2_MB"), freed=env_mb("BB_GAME_FREE_MB"), tex=env_mb("BB_GAME_TEX_MB");
-    const int64_t rgpu=env_mb("BB_GAME_RGPU_MB");
-    const int64_t pool=rt+rt2-freed-tex;
-    if (!rt && !rt2 && !freed && !tex && !rgpu) return;
+    const int64_t rgpu=env_mb("BB_GAME_RGPU_MB"), tex_sys=env_mb("BB_GAME_TEX_SYS");
+    int64_t pool=rt+rt2-freed-tex;
+    if (!rt && !rt2 && !freed && !tex && !rgpu && tex_sys<=0) return;
     if (rt) change_entry(image,image_size,133,6,300,1500,rt,"render target heap");
     if (rt2) change_entry(image,image_size,132,6,100,1000,rt2,"second render target heap");
     if (freed) change_entry(image,image_size,14,6,(uint64_t)freed+4,1000,-freed,"unreserved GPU memory");
     if (tex) change_entry(image,image_size,134,6,(uint64_t)tex+256,2000,-tex,"texture heap");
-    if (pool) change_entry(image,image_size,3,2,2000,4000,pool,"GPU memory pool");
+    /* BB_GAME_TEX_SYS=1: the texture heap (entry 134, 1260 MiB) comes from entry 2's memory instead of the
+       GPU pool, whose arena must stay below 4 GiB: at 4K it keeps its full size. */
+    int64_t moved=0;
+    if (tex_sys>0) {
+        moved=move_entry(image,image_size,134,6,5,256,2000,"texture heap");
+        if (moved<0) moved=0;
+        pool-=moved;
+    }
+    if (pool) change_entry(image,image_size,3,2,1000,4000,pool,"GPU memory pool");
     /* "Render To GPU" (entry 130 of type 5, 512 MiB: particles and other per-frame render data) runs out at 4K
        (an 8 MiB particle allocation failed when a movie started); type 5 adds up to entry 2 of type 2. */
-    if (rgpu>0 && change_entry(image,image_size,130,5,256,1000,rgpu,"render-to-GPU heap"))
-        change_entry(image,image_size,2,2,1000,2500,rgpu,"system memory for it");
-    const int64_t total_delta=pool+(rgpu>0 ? rgpu : 0);
+    int64_t system=moved;
+    if (rgpu>0 && change_entry(image,image_size,130,5,256,1000,rgpu,"render-to-GPU heap")) system+=rgpu;
+    if (system) change_entry(image,image_size,2,2,1000,2500,system,"system memory (entry 2)");
+    const int64_t total_delta=pool+system;
     /* The memory validation function compares the system total with a constant
        (movabs rdx, 0x120000000 = 4608 MiB): the constant moves with the pool. */
     static const unsigned char total[10]={0x48,0xba,0,0,0,0x20,1,0,0,0};

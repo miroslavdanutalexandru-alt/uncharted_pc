@@ -173,6 +173,7 @@ RT_MIB_PER_1080P = 300
 RT2_MIB_PER_1080P = 150
 RT2_MAX_MIB = 256   # 4K needs about 250 more in the second heap
 POOL_HEADROOM_MIB = 1000
+TEX_HEAP_MIB = 1260
 
 
 def game_res(env):
@@ -202,9 +203,15 @@ def game_res(env):
     rt, rt2 = grow('BB_GAME_RT_MB', RT_MIB_PER_1080P), int(env['BB_GAME_RT2_MB'])
     if not env.get('BB_GAME_FREE_MB', '').isdigit():
         env['BB_GAME_FREE_MB'] = '0'   # the game's later 144 MiB allocation needs the unreserved remainder
-    # Past the pool's headroom (4K) the texture heap (1260 MiB) gives up the rest.
+    # Past the pool's headroom (4K) the render targets no longer fit the GPU pool (4 GiB): the texture heap
+    # (1260 MiB) moves out of it into the game's other memory (BB_GAME_TEX_SYS=1, on by default then), or with
+    # BB_GAME_TEX_SYS=0 gives up the rest of its size.
+    over = max(0, -(-(rt + rt2 - int(env['BB_GAME_FREE_MB']) - POOL_HEADROOM_MIB) // 64) * 64)
+    if env.get('BB_GAME_TEX_SYS') not in ('0', '1'):
+        env['BB_GAME_TEX_SYS'] = '1' if over else '0'
+    tex_sys = env['BB_GAME_TEX_SYS'] == '1'
     if not env.get('BB_GAME_TEX_MB', '').isdigit():
-        env['BB_GAME_TEX_MB'] = str(max(0, -(-(rt + rt2 - int(env['BB_GAME_FREE_MB']) - POOL_HEADROOM_MIB) // 64) * 64))
+        env['BB_GAME_TEX_MB'] = '0' if tex_sys else str(over)
     # "Render To GPU" (512 MiB, outside the GPU pool) ran out at 4K when a movie started; raised above 1440p.
     if not env.get('BB_GAME_RGPU_MB', '').isdigit():
         env['BB_GAME_RGPU_MB'] = '256' if width * height > 2560 * 1440 else '0'
@@ -218,9 +225,11 @@ def game_res(env):
     if not env.get('BB_DMEM_MB') and extra > 0:
         env['BB_DMEM_MB'] = str(min(16384, 5056 + extra))
     print(f"Game resolution {width}x{height}: render target heaps +{rt} +{rt2} MiB, unreserved GPU memory -"
-          f"{env['BB_GAME_FREE_MB']} MiB, texture heap -{env['BB_GAME_TEX_MB']} MiB, render-to-GPU heap "
+          f"{env['BB_GAME_FREE_MB']} MiB, texture heap -{env['BB_GAME_TEX_MB']} MiB"
+          f"{' (out of the GPU pool)' if tex_sys else ''}, render-to-GPU heap "
           f"+{env['BB_GAME_RGPU_MB']} MiB, direct memory {env.get('BB_DMEM_MB', 5056)} MiB"
-          + ('; above what the game can address (4 GiB GPU pool)' if pool > POOL_HEADROOM_MIB else ''), flush=True)
+          + ('; above what the game can address (4 GiB GPU pool)'
+             if pool - (TEX_HEAP_MIB if tex_sys else 0) > POOL_HEADROOM_MIB else ''), flush=True)
 
 
 def main():

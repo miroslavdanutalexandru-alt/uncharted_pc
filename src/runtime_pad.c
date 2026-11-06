@@ -109,27 +109,63 @@ static void touch_click(PadData *d, int right) {
     d->touches[0]=(PadTouch){.x=right ? 1440 : 480,.y=471,.id=0};
 }
 
+/* A controller switched off during play stuttered the game (from Mevlock 4c7683b): every pad read looked for one
+ * and tried to open it, and a Bluetooth pad going away can still be listed for a while, each open or rumble
+ * blocking for milliseconds. Now a pad is looked for when SDL reports one added, or at most once a second; a
+ * removed one is closed at once; rumble and the light bar back off for 2 s after a slow write. */
+static volatile int pad_added=1, pad_removed;
+static uint64_t next_pad_scan_us, pad_writes_after_us;
+static bool SDLCALL pad_device_watch(void *userdata, SDL_Event *event) {
+    (void)userdata;
+    if (event->type==SDL_EVENT_GAMEPAD_ADDED) __atomic_store_n(&pad_added,1,__ATOMIC_RELEASE);
+    else if (event->type==SDL_EVENT_GAMEPAD_REMOVED) __atomic_store_n(&pad_removed,1,__ATOMIC_RELEASE);
+    return true;
+}
+static void pad_slow(const char *what, uint64_t start) {
+    const uint64_t took=now_us()-start;
+    if (took>2000) {
+        static unsigned noted;
+        if (noted++<20) printf("Runtime: pad %s took %.1f ms\n",what,took/1000.0);
+        if (took>8000 && (what[0]=='r' || what[0]=='l')) pad_writes_after_us=now_us()+2000000; /* rumble, light */
+    }
+}
+static void pad_rumble(SDL_Gamepad *g, uint16_t low, uint16_t high, uint32_t ms) {
+    if (!g || now_us()<pad_writes_after_us) return;
+    const uint64_t start=now_us();
+    SDL_RumbleGamepad(g,low,high,ms);
+    pad_slow("rumble",start);
+}
+
 /* Opens the first gamepad SDL knows about; called under lock. */
 static SDL_Gamepad *current_gamepad(void) {
     if (!sdl_ready) {
         sdl_ready = SDL_WasInit(SDL_INIT_GAMEPAD) ? 1 : SDL_InitSubSystem(SDL_INIT_GAMEPAD) ? 1 : -1;
         const char *latch=getenv("BB_PAD_LATCH");
         if (sdl_ready>0 && !(latch && latch[0]=='0')) SDL_AddEventWatch(pad_tap_watch,NULL);
+        if (sdl_ready>0) SDL_AddEventWatch(pad_device_watch,NULL);
     }
     if (sdl_ready<0) return NULL;
-    if (gamepad && !SDL_GamepadConnected(gamepad)) { SDL_CloseGamepad(gamepad); gamepad=NULL; }
+    if (gamepad && (__atomic_exchange_n(&pad_removed,0,__ATOMIC_ACQ_REL) || !SDL_GamepadConnected(gamepad))) {
+        printf("Runtime: gamepad disconnected\n");
+        SDL_CloseGamepad(gamepad);
+        gamepad=NULL;
+        next_pad_scan_us=now_us()+1000000;
+    }
     {   /* several controllers: the one the player touched last (the window follows the events of all of them) */
         const SDL_JoystickID active=bbgpu_active_gamepad();
         if (active && (!gamepad || SDL_GetGamepadID(gamepad)!=active)) {
             SDL_Gamepad *next=SDL_OpenGamepad(active);
             if (next) {
-                if (gamepad) { SDL_RumbleGamepad(gamepad,0,0,0); SDL_CloseGamepad(gamepad); } /* the pad put down stops shaking */
+                if (gamepad) { pad_rumble(gamepad,0,0,0); SDL_CloseGamepad(gamepad); } /* the pad put down stops shaking */
                 gamepad=next;
                 printf("Runtime: gamepad in use: %s\n",SDL_GetGamepadName(gamepad));
             }
         }
     }
     if (!gamepad) {
+        const uint64_t now=now_us();
+        if (!__atomic_exchange_n(&pad_added,0,__ATOMIC_ACQ_REL) && now<next_pad_scan_us) goto done;
+        next_pad_scan_us=now+1000000;
         int count=0;
         SDL_JoystickID *ids=SDL_GetGamepads(&count);
         if (ids && count>0) {
@@ -137,7 +173,9 @@ static SDL_Gamepad *current_gamepad(void) {
             if (gamepad) { ++connected_count; printf("Runtime: gamepad connected: %s\n",SDL_GetGamepadName(gamepad)); }
         }
         SDL_free(ids);
+        pad_slow("open",now);
     }
+done:;
     const unsigned id=gamepad ? SDL_GetGamepadID(gamepad) : 0;
     if (__atomic_exchange_n(&pad_tap_id,id,__ATOMIC_ACQ_REL)!=id)
         __atomic_store_n(&pad_taps,0ull,__ATOMIC_RELAXED);
@@ -7741,7 +7779,7 @@ static void sample_host(PadData *d) {
     /* The window tells which device was used last (keyboard / mouse, PlayStation pad, Xbox pad). With a controller, everything made for
      * the PC (keys, mouse look, menu mouse, walk key, the keyboard row) is out: the game gets what a PS4 pad gives. */
     const int pad_only=g && bbgpu_input_mode()!=0;
-    { static int was_pad_only; if (was_pad_only && !pad_only && g) SDL_RumbleGamepad(g,0,0,0); was_pad_only=pad_only; } /* back to keyboard / mouse: stop shaking */
+    { static int was_pad_only; if (was_pad_only && !pad_only && g) pad_rumble(g,0,0,0); was_pad_only=pad_only; } /* back to keyboard / mouse: stop shaking */
     pad_only_mode=pad_only;
     if (pad_only) { mdx=mdy=0; mouse=0; wheel=0; captured=0; }
     if (bbgpu_overlay_captures_input()) return; /* settings menu open: neutral input */
@@ -8307,9 +8345,9 @@ static ABI int32_t pad_vibration(int32_t handle, const uint8_t *param) {
         const unsigned strength=(unsigned)input.pad_vibration_strength;
         const uint16_t low=(uint16_t)((param[0]*257u*strength+50u)/100u);
         const uint16_t high=(uint16_t)((param[1]*257u*strength+50u)/100u);
-        SDL_RumbleGamepad(g,low,high,1000);
+        pad_rumble(g,low,high,1000);
     }
-    else if (g) SDL_RumbleGamepad(g,0,0,0);
+    else if (g) pad_rumble(g,0,0,0);
     pthread_mutex_unlock(&lock);
     return 0;
 }
@@ -8317,7 +8355,11 @@ static ABI int32_t pad_vibration(int32_t handle, const uint8_t *param) {
 static void set_led(uint8_t r, uint8_t g, uint8_t b) {
     pthread_mutex_lock(&lock);
     SDL_Gamepad *pad=current_gamepad();
-    if (pad) SDL_SetGamepadLED(pad,r,g,b);
+    if (pad && now_us()>=pad_writes_after_us) {
+        const uint64_t start=now_us();
+        SDL_SetGamepadLED(pad,r,g,b);
+        pad_slow("light bar",start);
+    }
     pthread_mutex_unlock(&lock);
 }
 static ABI int32_t pad_light_bar(int32_t handle, const uint8_t *rgb) {

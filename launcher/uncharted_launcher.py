@@ -85,14 +85,14 @@ WINDOW_SIZES = [('1280x720', '1280 × 720'), ('1600x900', '1600 × 900'),
 # higher resolution, not an enlarged 1080p picture. The height here and the shape below make the
 # width; the games keep their memory for it, so the sizes stop where it runs out.
 RENDER_HEIGHTS = [('1080', '1080p (original)'), ('1440', '1440p'), ('1620', '1620p'),
-                  ('2160', "2160p (4K; the games' memory stops at 3200x1800)")]
+                  ('2160', '2160p (4K)')]
 ASPECTS = [('16:9', '16:9 (original)'), ('21:9', '21:9 ultrawide'), ('32:9', '32:9 super ultrawide'),
            ('window', 'Match the window or screen')]
 ASPECT_RATIOS = {'16:9': 16 / 9, '21:9': 64 / 27, '32:9': 32 / 9}
 # Widths the screens of these shapes really have at each height (21:9 is 64:27 at 1080p and 43:18 at 1440p).
 SCREEN_WIDTHS = {('21:9', 1080): 2560, ('21:9', 1440): 3440, ('21:9', 1600): 3840, ('21:9', 1620): 3840,
                  ('21:9', 2160): 5120, ('32:9', 1080): 3840, ('32:9', 1440): 5120, ('32:9', 2160): 7680}
-MAX_RENDER_PIXELS = 5_800_000   # what the games' GPU memory holds: 3200x1800 starts, 4K does not (docs/resolution.md)
+MAX_RENDER_PIXELS = 8_300_000   # what the games' GPU memory holds: 3840x2160 with a smaller texture heap (docs/resolution.md)
 SPEAKERS = [('auto', 'Automatic (Windows setting)'), ('2', 'Stereo'), ('6', '5.1 surround'), ('8', '7.1 surround')]
 SCALERS = [('fsr1', 'FSR 1 (sharp)'), ('bilinear', 'Smooth (bilinear)')]
 SHARPENING = [('off', 'Off'), ('1000', 'Low'), ('500', 'Medium'), ('250', 'High'), ('0', 'Maximum')]
@@ -103,6 +103,10 @@ ANTI_ALIASING = [('off', 'Off (original)'), ('taa', 'TAA'), ('fsr3', 'AMD FSR 3.
 FSR411 = ('fsr411', 'AMD FSR 4.1.1 (Native AA)')
 XESS = ('xess', 'Intel XeSS (Native AA, any GPU)')
 AA_SHARPNESS = [('0', 'Off'), ('0.2', 'Low'), ('0.4', 'Medium'), ('0.7', 'High')]
+# The scene's size below the render resolution for DLSS, FSR and XeSS (BB_UPSCALE_PRESET with
+# BB_VELOCITY_SCALE): at 2160p Performance renders 1920x1080. Native keeps them anti-aliasing only.
+UPSCALE_QUALITY = [('0', 'Native (anti-aliasing only)'), ('1', 'Quality (1.5x)'), ('2', 'Balanced (1.7x)'),
+                   ('3', 'Performance (2x)'), ('4', 'Ultra Performance (3x)')]
 # Frames generated between two of the game's (BB_FRAME_GEN, BB_FRAME_GEN_MULTIPLIER).
 FRAME_GENERATION = [('off', 'Off'), ('fsr3', 'AMD FSR 3 Frame Generation (any GPU)'),
                     ('dlss', 'NVIDIA DLSS Frame Generation (GeForce RTX 40/50)')]
@@ -234,7 +238,7 @@ RESERVED_KEYS = {'Alt_L': 'Left Alt is reserved for freeing the mouse cursor.'}
 APP_DEFAULTS = {'game_dir': '', 'game_dir_u1': '', 'game_dir_u2': '', 'game_dir_u3': '', 'user_dir': '', 'start': 'u1', 'language': '1', 'ui_language': '', 'player_name': '',
                 'fullscreen': False, 'present_mode': 'Mailbox', 'frame_rate': '60', 'fps_limit': '0', 'show_fps': False, 'skip_intro': False, 'skip_friends_notice': True,
                 'window_size': '1920x1080', 'render_height': '1080', 'aspect': '16:9', 'speakers': 'auto', 'scaler': 'fsr1', 'sharpening': '500',
-                'anti_aliasing': 'off', 'aa_sharpness': '0.2', 'frame_generation': 'off',
+                'anti_aliasing': 'off', 'aa_sharpness': '0.2', 'upscale_quality': '0', 'frame_generation': 'off',
                 'frame_gen_multiplier': '2', 'extra_env': '', 'close_on_play': False,
                 'mouse_look': True, 'mouse_sensitivity': '1.0', 'mouse_aim_sensitivity': '1.0', 'mouse_invert_y': False,
                 'free_view_smoothing': False, 'aim_raw': True, 'key_icons': True,
@@ -687,6 +691,10 @@ def game_environment(s, start=None):
     if sharpening != 'off':
         env['BB_RCAS_ATTENUATION'] = sharpening
     env['BB_UPSCALER'] = str(s.get('anti_aliasing') or 'off')
+    quality = str(s.get('upscale_quality') or '0')
+    if env['BB_UPSCALER'] not in ('off', 'taa') and quality in {q for q, _t in UPSCALE_QUALITY} - {'0'}:
+        env['BB_UPSCALE_PRESET'] = quality
+        env['BB_VELOCITY_SCALE'] = '1'
     env['BB_FSR_SHARPNESS'] = str(s.get('aa_sharpness') or '0')
     env['BB_FRAME_GEN'] = str(s.get('frame_generation') or 'off')
     probe = controller_probe_path()   # where the launcher put NVIDIA's DLSS DLLs (uncharted_dlss.py)
@@ -1670,6 +1678,8 @@ class Launcher:
         self.row(f, _('Anti-aliasing'), self.choice(f, 'anti_aliasing', modes, 34),
                  _('FSR 4 runs best on RX 7000/9000 or RTX 40/50.'))
         self.row(f, _('Anti-aliasing sharpness'), self.choice(f, 'aa_sharpness', AA_SHARPNESS, 34))
+        self.row(f, _('Upscaling quality'), self.choice(f, 'upscale_quality', UPSCALE_QUALITY, 34),
+                 _('DLSS, FSR and XeSS: renders below the render resolution and upscales.'))
         self.section(f, _('Frame generation'))
         hint = _('Adds input lag. Pauses above about 165 FPS.')
         if refresh:

@@ -544,6 +544,26 @@ static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t size,
     printf("Runtime: direct allocation offset=0x%" PRIx64 ", size=%" PRIu64 " bytes, type=%d\n", start, size, type);
     return 0;
 }
+/* The last `size` bytes (aligned down to `alignment`) of the direct allocation that starts at physical 0, at the
+ * address where it is mapped: 0 if that allocation is not mapped there in one piece (runtime_display.c's texture heap). */
+uint64_t runtime_direct_top(uint64_t size, uint64_t alignment) {
+    uint64_t result=0;
+    if (!alignment || (alignment&(alignment-1))) alignment=PAGE;
+    read_lock();
+    for (int i=0;i<LIMIT && !result;++i) {
+        if (!blocks[i].used || blocks[i].start!=0 || blocks[i].size<size) continue;
+        const uint64_t phys=blocks[i].size-size;
+        for (size_t v=0;v<vma_count;++v) {
+            const Vma m=vmas[v];
+            if (m.kind!=KIND_DIRECT || phys<m.phys || phys-m.phys>=m.end-m.start) continue;
+            const uint64_t at=(m.start+(phys-m.phys))&~(alignment-1);
+            if (at>=m.start && covered(at,at+size,0)) result=at;
+            break;
+        }
+    }
+    read_unlock();
+    return result;
+}
 static int32_t map_direct_locked(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {
     if (!alignment) alignment=PAGE;
     if (!out || physical < 0 || (uint64_t)physical % PAGE || !size || size % PAGE || !valid_alignment(alignment) ||

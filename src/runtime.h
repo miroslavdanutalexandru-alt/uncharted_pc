@@ -17,6 +17,7 @@ extern __thread sigjmp_buf *runtime_fault_recover;
 void runtime_restart(void);
 /* BB_GAME_RES: rewrites the display configuration the game initializes (runtime_display.c). */
 void runtime_display_patch(unsigned char *image, uint64_t image_size);
+uint64_t runtime_direct_top(uint64_t size, uint64_t alignment);
 #define ABI __attribute__((sysv_abi))
 typedef void (ABI *GuestCallback)(void);
 void runtime_start(uint64_t capabilities);

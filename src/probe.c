@@ -1503,6 +1503,48 @@ static void patch_particle_spawner_null(uint64_t image_size) {
     p[0]=0xe9; memcpy(p+1,&to,4); memset(p+5,0x90,3);    /* replaces the two loads */
     printf("Particles: spawner job null data guard at %#" PRIx64 "\n",(uint64_t)(p-image));
 }
+/* BB_GAME_TEX_SYS=1 (runtime_display.c) gives the texture heap (entry 134) type 5, the memory of entry 2, at the end of
+ * the table's order but allocated early by the heap setup: the heaps the game allocates after it moved up by its 1260 MiB.
+ * Uncharted 1 turns pointers into that memory into 31-bit offsets from its start (TGenericOffsetPtr, two tables of
+ * 2 GiB: 0 and 0x1000000000) and stopped on data loaded past 2 GiB ("offsetTableIndex != -1"). The heap setup's
+ * call for the texture heap gets the top of entry 2 instead: the type-5 heaps keep their places, and the game's
+ * allocator never reaches the top (the other type-5 entries add up to less than entry 2 without the texture heap).
+ * The same code in Uncharted 1 and 2: the table lookup for id 0x86, then call alloc(size, &type, alignment). */
+static ABI void *(*texture_heap_allocate)(uint64_t size, uint32_t *type, uint64_t alignment);
+static ABI void *texture_heap_top(uint64_t size, uint32_t *type, uint64_t alignment) {
+    const uint64_t at=type && *type==5 ? runtime_direct_top(size,alignment) : 0;
+    if (at) {
+        printf("Display: texture heap at %#" PRIx64 " (%" PRIu64 " MiB), the top of system memory\n",at,size>>20);
+        return (void *)(uintptr_t)at;
+    }
+    if (type && *type==5) printf("Display: texture heap: the top of system memory is not mapped, the game's allocator places it\n");
+    return texture_heap_allocate(size,type,alignment);
+}
+static void patch_texture_heap_top(uint64_t image_size) {
+    const char *on=getenv("BB_GAME_TEX_SYS");
+    if (!on || strcmp(on,"1") || !getenv("BB_GAME_RES")) return;
+    static const unsigned char code[]={0x81,0xfa,0x86,0,0,0, 0x74,0x0d, 0x8b,0x51,0x20, 0x48,0x83,0xc1,0x20, 0x85,0xd2, 0x75,0xed,
+                                       0xeb,0, 0x45,0x31,0xf6, 0x48,0x85,0xc9, 0x74,0, 0x48,0x8b,0x79,0x08, 0x8b,0x41,0x04,
+                                       0x89,0x84,0x24,0,0,0,0, 0x8b,0x51,0x10, 0x48,0x8d,0xb4,0x24,0,0,0,0, 0xe8};
+    static const unsigned char any[sizeof(code)]={[20]=1,[28]=1,[39]=1,[40]=1,[41]=1,[42]=1,[50]=1,[51]=1,[52]=1,[53]=1};
+    uint64_t site=0; int found=0;
+    for (uint64_t i=0;i+sizeof(code)+4<=image_size;++i) {
+        if (image[i]!=code[0]) continue;
+        size_t k=1;
+        while (k<sizeof(code) && (any[k] || image[i+k]==code[k])) ++k;
+        if (k==sizeof(code) && !found++) site=i+sizeof(code)-1;
+    }
+    if (found!=1) { printf("Display: texture heap allocation %s, left to the game's allocator\n",found ? "found more than once" : "not found"); return; }
+    unsigned char *call=image+site, *t=near_image_memory(64);
+    if (!t) { printf("Display: no thunk memory for the texture heap allocation\n"); return; }
+    int32_t rel; memcpy(&rel,call+1,4);
+    texture_heap_allocate=(ABI void *(*)(uint64_t, uint32_t *, uint64_t))(uintptr_t)(call+5+rel);
+    const uintptr_t host=(uintptr_t)texture_heap_top;
+    t[0]=0x48; t[1]=0xb8; memcpy(t+2,&host,8); t[10]=0xff; t[11]=0xe0;    /* movabs rax, texture_heap_top; jmp rax */
+    const int32_t to=(int32_t)((int64_t)(uintptr_t)t-(int64_t)(uintptr_t)(call+5));
+    memcpy(call+1,&to,4);
+    printf("Display: texture heap allocation at %#" PRIx64 " goes to the top of system memory\n",site);
+}
 /* Uncharted 1 (EU and US 1.02): the rigid-body integrator holds still any body slower than "Sticky Speed
  * (nothing-moves speed)" or "Sticky Omega (nothing-rotates omega)", both 0.1 (EU 0x988674 / 0x988670, the game's own
  * names). A body at rest gains g*dt per step: 0.16 m/s at 60 FPS gets it moving, 0.07 m/s at 144 FPS does not, so
@@ -2016,6 +2058,7 @@ int main(int argc, char **argv) {
         patch_null_binding_handler(image_end);
         patch_job_lock_wait(image_end);
         patch_particle_spawner_null(image_end);
+        patch_texture_heap_top(image_end);
         patch_u1_sticky(image_end);
         patch_u2_convoy_ticks(image_end);
         patch_u2_convoy_sink(image_end);

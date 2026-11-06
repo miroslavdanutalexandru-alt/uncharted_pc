@@ -35,6 +35,12 @@ What had to follow the size:
   and textures keep their full size. With `BB_GAME_TEX_SYS=0`, `run.py` instead shrinks the
   texture heap (`BB_GAME_TEX_MB`) to keep the pool under 4 GiB (3948 MiB at 4K, 256 MiB less
   texture memory).
+- **The texture heap at the top of entry 2.** Heap setup allocates the texture heap early,
+  so it pushed the type-5 heaps allocated after it 1260 MiB higher. Uncharted 1 stores
+  pointers into entry 2 as 31-bit offsets (`TGenericOffsetPtr`, two 2 GiB tables at 0 and
+  0x1000000000) and stopped in the temple level ("offsetTableIndex != -1"). `probe.c` now
+  sends the heap setup's texture-heap allocation (the same code in all three games) to the
+  last 1260 MiB of entry 2, so the other heaps keep their original places.
 - **Render To GPU.** Per-frame render data (particles and others) comes from entry 130 of
   type 5 (512 MiB, inside entry 2 of type 2). At 4K it ran out (an 8 MiB particle allocation
   failed when a movie started); above 2560x1440 `run.py` grows it by 256 MiB

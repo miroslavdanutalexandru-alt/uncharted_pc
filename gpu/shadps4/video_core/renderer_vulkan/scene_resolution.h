@@ -4,12 +4,18 @@
 #include <array>
 #include <cstdint>
 #include <cmath>
+#include "bbport_game_size.h"
 
 namespace Vulkan::SceneResolution {
 struct Size {
     uint32_t width = 1920, height = 1080;
     bool operator==(const Size&) const = default;
 };
+/// The guest scene targets' size: the game's render size (BB_GAME_RES), else 1920x1080.
+inline Size Native() {
+    const auto game = BbGameSize::Get();
+    return {game.width, game.height};
+}
 inline Size ForPreset(int preset, Size output = {}) {
     // Even dimensions for half-resolution effects; match the preset labels exactly.
     constexpr std::array<double, 5> scales{1.0, 1.5, 1.7, 2.0, 3.0};

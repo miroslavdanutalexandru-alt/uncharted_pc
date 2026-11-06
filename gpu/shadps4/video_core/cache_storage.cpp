@@ -7,6 +7,7 @@
 #include "common/thread.h"
 #include "core/emulator_settings.h"
 #include "bbport_nan_guard.h"
+#include "bbport_game_size.h"
 
 #include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -37,7 +38,12 @@ bool ar_is_read_only{true};
 std::string device_tag{};
 
 std::string DeviceSuffix() {
-    return device_tag.empty() ? std::string{} : "-" + device_tag;
+    // The SPIR-V holds the game's render size (FragCoord of reduced scene targets).
+    const auto game = BbGameSize::Get();
+    const std::string size = game.width == 1920 && game.height == 1080
+        ? std::string{}
+        : "-g" + std::to_string(game.width) + "x" + std::to_string(game.height);
+    return (device_tag.empty() ? std::string{} : "-" + device_tag) + size;
 }
 
 /// A cache from before the per-GPU names cannot be told from a mixed one (it belongs to whichever

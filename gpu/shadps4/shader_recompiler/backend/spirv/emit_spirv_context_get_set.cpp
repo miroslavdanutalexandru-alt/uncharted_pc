@@ -5,6 +5,7 @@
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "bbport_nan_guard.h"
+#include "bbport_game_size.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/ir/attribute.h"
 #include "shader_recompiler/ir/microinstruction.h"
@@ -138,7 +139,8 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
         const Id dimension = comp == 0
             ? ctx.OpBitwiseAnd(ctx.U32[1], packed, ctx.ConstU32(65535u))
             : ctx.OpShiftRightLogical(ctx.U32[1], packed, ctx.ConstU32(16u));
-        const Id native = ctx.ConstU32(comp == 0 ? 1920u : 1080u);
+        const Id native = ctx.ConstU32(comp == 0 ? BbGameSize::Get().width
+                                                 : BbGameSize::Get().height);
         const Id safe = ctx.OpSelect(ctx.U32[1],
             ctx.OpIEqual(ctx.U1[1], dimension, ctx.u32_zero_value), native, dimension);
         return ctx.OpFMul(ctx.F32[1], value, ctx.OpFDiv(ctx.F32[1],

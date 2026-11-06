@@ -408,7 +408,13 @@ bool TemporalUpscaler::OnFrameStart() {
     // The guest's startup resolution patch remains in effect until restart. Keep the FSR
     // model at the applied preset while the menu saves the requested one for run.sh.
     // Velocity mode (Uncharted) runs at the game's own size: anti-aliasing (Native AA) only.
-    const int preset = camera_motion.VelocityMode() ? 0 : BbSettings::RenderPreset();
+    // BB_VELOCITY_SCALE=1 (experimental): reduced scene targets and the preset in Uncharted too.
+    static const bool velocity_scale = [] {
+        const char* v = std::getenv("BB_VELOCITY_SCALE");
+        return v && v[0] == '1';
+    }();
+    const int preset = camera_motion.VelocityMode() && !velocity_scale
+                           ? 0 : BbSettings::RenderPreset();
     if (applied_preset != preset || settings.upscaler == BbSettings::UpscalerOff) failed = false;
     const bool active = Active();
     const bool jitter_on = active && settings.jitter && !BbToggle::Disabled(1u << 25);
@@ -417,8 +423,12 @@ bool TemporalUpscaler::OnFrameStart() {
         camera_motion.VelocityMode() ? BbSettings::OutputDefault : settings.output_res.load();
     const bool output_changed = !scaled_session && applied_output != output;
     if (output_changed) {
-        target_width = BbSettings::OutputWidths[output];
-        target_height = BbSettings::OutputHeights[output];
+        // Velocity mode outputs at the game's own size (BB_GAME_RES), the guest scene size.
+        const auto native = SceneResolution::Native();
+        target_width = camera_motion.VelocityMode() ? native.width
+                                                    : BbSettings::OutputWidths[output];
+        target_height = camera_motion.VelocityMode() ? native.height
+                                                     : BbSettings::OutputHeights[output];
         std::printf("Output resolution: %ux%u (live)\n", target_width, target_height);
         failed = false;
         fsr4_failed = false;
@@ -486,7 +496,7 @@ bool TemporalUpscaler::OnFrameStart() {
     // CameraMotion::OnDisplayPass has already cleared Depth(). Use the context's render
     // size, which survives the frame boundary (Performance 960 -> 1920 needs 32 phases).
     const u32 phases = Scaled() ? Motion::JitterPhases(render_width, target_width)
-        : Motion::JitterPhases(scene_targets.Size().width, 1920);
+        : Motion::JitterPhases(scene_targets.Size().width, SceneResolution::Native().width);
     jitter_index = jitter_index % phases + 1;
     jitter = {Halton(jitter_index, 2) - 0.5f, Halton(jitter_index, 3) - 0.5f};
     return changed;
@@ -1503,12 +1513,13 @@ std::array<u32, 2> TemporalUpscaler::SceneSize(u32 w, u32 h) const {
 float TemporalUpscaler::SceneMipBias() const {
     if (!Active() || BbSettings::Get().upscaler == BbSettings::UpscalerTaa) return 0.0f;
     const float render = float(BbSettings::Get().active_render_width.load());
-    const float output = float(Scaled() ? target_width : 1920u);
+    const float output = float(Scaled() ? target_width : SceneResolution::Native().width);
     return render > 0.0f && render < output ? std::log2(render / output) : 0.0f;
 }
 
 bool TemporalUpscaler::Scaled() const {
-    return scaled_session || target_width != 1920 || target_height != 1080;
+    const auto native = SceneResolution::Native();
+    return scaled_session || target_width != native.width || target_height != native.height;
 }
 
 void TemporalUpscaler::OnColorTarget(VideoCore::ImageId color) {

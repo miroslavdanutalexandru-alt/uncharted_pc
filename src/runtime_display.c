@@ -81,19 +81,25 @@ static int64_t env_mb(const char *name) {
 
 static void grow_budget(unsigned char *image, uint64_t image_size) {
     const int64_t rt=env_mb("BB_GAME_RT_MB"), rt2=env_mb("BB_GAME_RT2_MB"), freed=env_mb("BB_GAME_FREE_MB"), tex=env_mb("BB_GAME_TEX_MB");
+    const int64_t rgpu=env_mb("BB_GAME_RGPU_MB");
     const int64_t pool=rt+rt2-freed-tex;
-    if (!rt && !rt2 && !freed && !tex) return;
+    if (!rt && !rt2 && !freed && !tex && !rgpu) return;
     if (rt) change_entry(image,image_size,133,6,300,1500,rt,"render target heap");
     if (rt2) change_entry(image,image_size,132,6,100,1000,rt2,"second render target heap");
     if (freed) change_entry(image,image_size,14,6,(uint64_t)freed+4,1000,-freed,"unreserved GPU memory");
     if (tex) change_entry(image,image_size,134,6,(uint64_t)tex+256,2000,-tex,"texture heap");
     if (pool) change_entry(image,image_size,3,2,2000,4000,pool,"GPU memory pool");
+    /* "Render To GPU" (entry 130 of type 5, 512 MiB: particles and other per-frame render data) runs out at 4K
+       (an 8 MiB particle allocation failed when a movie started); type 5 adds up to entry 2 of type 2. */
+    if (rgpu>0 && change_entry(image,image_size,130,5,256,1000,rgpu,"render-to-GPU heap"))
+        change_entry(image,image_size,2,2,1000,2500,rgpu,"system memory for it");
+    const int64_t total_delta=pool+(rgpu>0 ? rgpu : 0);
     /* The memory validation function compares the system total with a constant
        (movabs rdx, 0x120000000 = 4608 MiB): the constant moves with the pool. */
     static const unsigned char total[10]={0x48,0xba,0,0,0,0x20,1,0,0,0};
     for (uint64_t i=0;i+sizeof(total)<=image_size;++i) {
         if (memcmp(image+i,total,sizeof(total))) continue;
-        uint64_t value=(uint64_t)((int64_t)0x120000000ll+(pool<<20));
+        uint64_t value=(uint64_t)((int64_t)0x120000000ll+(total_delta<<20));
         memcpy(image+i+2,&value,8);
         printf("Display: memory total check (image offset %#llx) now %llu MiB\n",(unsigned long long)i,(unsigned long long)(value>>20));
     }
@@ -123,6 +129,24 @@ static int patch_movie_slots(unsigned char *image, uint64_t image_size, uint32_t
     return patched;
 }
 
+/* The movie player's CPU memory is a fixed 75 MiB block from an address-space bump allocator that RequestMemory
+ * checks the slots against ("usedCpuSize <= totalCpuSize"); slots of 14 MiB (4K) do not fit. The code is:
+ *   and rbx, r13 / lea rax, [rbx+0x4b00000] / mov [bump], rax / add rax, 0x4b00000 / ... / mov qword [size], 0x4b00000 */
+static int patch_movie_heap(unsigned char *image, uint64_t image_size, uint32_t bytes) {
+    static const unsigned char lea[10]={0x4c,0x21,0xeb,0x48,0x8d,0x83,0x00,0x00,0xb0,0x04};
+    int patched=0;
+    for (uint64_t i=0;i+0x80<image_size;++i) {
+        if (memcmp(image+i,lea,sizeof(lea))) continue;
+        int add=-1, mov=-1;
+        for (int k=10;k<0x20;++k) if (image[i+k]==0x48 && image[i+k+1]==0x05 && get32(image+i+k+2)==0x4b00000) { add=k; break; }
+        for (int k=10;k<0x80;++k) if (image[i+k]==0x48 && image[i+k+1]==0xc7 && image[i+k+2]==0x05 && get32(image+i+k+7)==0x4b00000) { mov=k; break; }
+        if (add<0 || mov<0) continue;
+        put32(image+i+6,bytes); put32(image+i+add+2,bytes); put32(image+i+mov+7,bytes);
+        patched+=3;
+    }
+    return patched;
+}
+
 void runtime_display_patch(unsigned char *image, uint64_t image_size) {
     const char *res=getenv("BB_GAME_RES");
     unsigned w=0, h=0;
@@ -138,6 +162,11 @@ void runtime_display_patch(unsigned char *image, uint64_t image_size) {
         stores+=(size_t)patch_block(image,(size_t)i,0x1e0,(size_t)image_size,w,h);
         ++blocks;
     }
-    { const int64_t movie=env_mb("BB_GAME_MOVIE_MB"); if (movie>4) printf("Display: movie frame buffers %lld MiB: %d places\n",(long long)movie,patch_movie_slots(image,image_size,(uint32_t)movie<<20)); }
+    { const int64_t movie=env_mb("BB_GAME_MOVIE_MB");
+      if (movie>4) {
+          printf("Display: movie frame buffers %lld MiB: %d places\n",(long long)movie,patch_movie_slots(image,image_size,(uint32_t)movie<<20));
+          const uint32_t heap=(75u+4u*(uint32_t)(movie-4))<<20;
+          printf("Display: movie memory %u MiB: %d places\n",heap>>20,patch_movie_heap(image,image_size,heap));
+      } }
     printf("Display: BB_GAME_RES %ux%u: %zu configuration block(s), %zu stores changed\n",w,h,blocks,stores);
 }

@@ -26,8 +26,16 @@ What had to follow the size:
   (`BB_GAME_FREE_MB`, entry 14) if needed, and raises the direct memory the same amount
   (`BB_DMEM_MB`). `runtime_display.c` applies the amounts to the table and the constant.
 - **A 4 GiB limit.** The pool is one arena whose size the game stores in 32 bits. At 1440p
-  the heaps need about 720 MiB (497 plus about 215). At 4K they would need about 1400 MiB and
-  250 MiB more in the second heap, and the pool cannot grow that far (see Limits).
+  the heaps need about 720 MiB (497 plus about 215). At 4K they need 960 MiB more and 250 MiB
+  more in the second heap (capped at 256), so `run.py` shrinks the texture heap (entry 134,
+  `BB_GAME_TEX_MB`) to keep the pool under 4 GiB (3948 MiB at 4K).
+- **Render To GPU.** Per-frame render data (particles and others) comes from entry 130 of
+  type 5 (512 MiB, inside entry 2 of type 2). At 4K it ran out (an 8 MiB particle allocation
+  failed when a movie started); whenever the texture heap shrinks `run.py` grows it by 256 MiB
+  (`BB_GAME_RGPU_MB`), with entry 2, the total check and the direct memory.
+- **Movie memory.** Besides the frame buffer slots the movie player takes a fixed 75 MiB block
+  for its CPU side; with `BB_GAME_MOVIE_MB` above 4 it grows to 75 + 4 x (slot MiB - 4)
+  (115 MiB at 4K), otherwise the player's `usedCpuSize <= totalCpuSize` check fails.
 - **Movies.** The movie player gives the decoder four 4 MiB frame buffers and the games read
   decoded frames at their display size. `BB_GAME_MOVIE_MB` enlarges the slots and the check on
   their size (a masked search finds the five places in each executable), the HLE decoder
@@ -41,7 +49,7 @@ Variables (all optional, `run.py` fills the amounts):
 | Variable | Meaning |
 |---|---|
 | `BB_GAME_RES=WxH` | render and display size |
-| `BB_GAME_RT_MB`, `BB_GAME_RT2_MB`, `BB_GAME_FREE_MB`, `BB_DMEM_MB` | memory budget (see above) |
+| `BB_GAME_RT_MB`, `BB_GAME_RT2_MB`, `BB_GAME_FREE_MB`, `BB_GAME_TEX_MB`, `BB_GAME_RGPU_MB`, `BB_DMEM_MB` | memory budget (see above) |
 | `BB_GAME_MOVIE_MB` | movie frame buffer slot size, a multiple of 2 |
 | `BB_GAME_SKIP=0x38,0x18` | display configuration fields to leave at 1920x1080 (diagnosis) |
 
@@ -71,11 +79,10 @@ surround output on this machine).
 
 ## Limits
 
-- Checked on Uncharted 2 1.02: 2560x1440, 2880x1620, 3200x1800 and 3440x1440 render correctly,
-  3840x2160 does not start. At 4K the render target heaps need more than the 4 GiB arena
-  leaves (the texture heap would have to shrink by over 500 MiB, and the movie player's
-  memory check then fails). The launcher stops at 5.8 million pixels (3200x1800). Raising it
-  needs the arena's 32-bit size handled in the game's code.
+- Checked on Uncharted 2 1.02: 2560x1440, 2880x1620, 3200x1800 and 3440x1440 render correctly.
+  3840x2160 plays (gameplay and movies, with DLSS from 1920x1080) with a 256 MiB smaller texture
+  heap; Uncharted 1 and 3 have the same table entries but were not played at 4K. The launcher
+  stops at 8.3 million pixels (3840x2160).
 - Uncharted 1 and 3 were checked at 2560x1440 (U1: menus, the opening movie and cutscenes;
   U3: the pub fight; U3 also at 3200x1800 and 3840x1620) and 1.00 only at the title menu of U2.
   One white blob appeared on a character in the 3840x1620 U3 shot (a flash like the one in the

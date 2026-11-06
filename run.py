@@ -171,6 +171,7 @@ def isa_rewrite_args(probe, out):
 # how much the GPU pool (2988 MiB, 3052 in Uncharted 3) can grow before its 32-bit size overflows 4 GiB.
 RT_MIB_PER_1080P = 300
 RT2_MIB_PER_1080P = 150
+RT2_MAX_MIB = 256   # 4K needs about 250 more in the second heap
 POOL_HEADROOM_MIB = 1000
 
 
@@ -196,19 +197,29 @@ def game_res(env):
         if not env.get(name, '').lstrip('-').isdigit():
             env[name] = str(-(-int(scale * per_pixel_mib) // 64) * 64)   # the game wants its heaps in multiples of 2 MiB
         return int(env[name])
-    rt, rt2 = grow('BB_GAME_RT_MB', RT_MIB_PER_1080P), grow('BB_GAME_RT2_MB', RT2_MIB_PER_1080P)
+    if not env.get('BB_GAME_RT2_MB', '').lstrip('-').isdigit():
+        env['BB_GAME_RT2_MB'] = str(min(RT2_MAX_MIB, -(-int(scale * RT2_MIB_PER_1080P) // 64) * 64))
+    rt, rt2 = grow('BB_GAME_RT_MB', RT_MIB_PER_1080P), int(env['BB_GAME_RT2_MB'])
     if not env.get('BB_GAME_FREE_MB', '').isdigit():
         env['BB_GAME_FREE_MB'] = '0'   # the game's later 144 MiB allocation needs the unreserved remainder
+    # Past the pool's headroom (4K) the texture heap (1260 MiB) gives up the rest.
+    if not env.get('BB_GAME_TEX_MB', '').isdigit():
+        env['BB_GAME_TEX_MB'] = str(max(0, -(-(rt + rt2 - int(env['BB_GAME_FREE_MB']) - POOL_HEADROOM_MIB) // 64) * 64))
+    # At 4K "Render To GPU" (512 MiB, outside the GPU pool) ran out when a movie started.
+    if not env.get('BB_GAME_RGPU_MB', '').isdigit():
+        env['BB_GAME_RGPU_MB'] = '256' if int(env['BB_GAME_TEX_MB']) > 0 else '0'
     # The movie player's four frame buffers (4 MiB each for 1920x1088): a movie frame is fitted into the game's
     # size, luma rows padded to 64, plus the picture info.
     if not env.get('BB_GAME_MOVIE_MB', '').isdigit():
         frame_bytes = (-(-width // 16) * 16) * (-(-height // 64) * 64) * 3 // 2 + 65536
         env['BB_GAME_MOVIE_MB'] = str(max(4, -(-frame_bytes // (2 << 20)) * 2))
-    pool = rt + rt2 - int(env['BB_GAME_FREE_MB'])
-    if not env.get('BB_DMEM_MB') and pool > 0:
-        env['BB_DMEM_MB'] = str(min(16384, 5056 + pool))
+    pool = rt + rt2 - int(env['BB_GAME_FREE_MB']) - int(env['BB_GAME_TEX_MB'])
+    extra = pool + int(env['BB_GAME_RGPU_MB'])
+    if not env.get('BB_DMEM_MB') and extra > 0:
+        env['BB_DMEM_MB'] = str(min(16384, 5056 + extra))
     print(f"Game resolution {width}x{height}: render target heaps +{rt} +{rt2} MiB, unreserved GPU memory -"
-          f"{env['BB_GAME_FREE_MB']} MiB, direct memory {env.get('BB_DMEM_MB', 5056)} MiB"
+          f"{env['BB_GAME_FREE_MB']} MiB, texture heap -{env['BB_GAME_TEX_MB']} MiB, render-to-GPU heap "
+          f"+{env['BB_GAME_RGPU_MB']} MiB, direct memory {env.get('BB_DMEM_MB', 5056)} MiB"
           + ('; above what the game can address (4 GiB GPU pool)' if pool > POOL_HEADROOM_MIB else ''), flush=True)
 
 

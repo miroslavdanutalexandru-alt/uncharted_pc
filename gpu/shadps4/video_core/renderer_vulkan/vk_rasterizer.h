@@ -5,6 +5,7 @@
 
 #include <optional>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <vector>
 
@@ -236,6 +237,9 @@ public:
 
     u64 Flush();
     void Finish();
+    /// bbport: BB_EARLY_SUBMIT=1: the frame's work goes to the GPU in parts while it is
+    /// recorded, so the GPU starts drawing before the frame is complete.
+    void MaybeSubmitEarly();
     void OnSubmit();
     /// bbport (BB_VRAM_STATS=1, diagnostics): the "VRAM stats:" and "VRAM load:" lines (OnSubmit).
     void VramStats();
@@ -783,6 +787,8 @@ private:
     /// Submissions (prepared draws) kept alive until stage B reaches the position (stage A).
     alignas(64) std::deque<std::pair<u64, std::shared_ptr<const void>>> pipe_keepalive;
     alignas(64) std::unique_ptr<DrawPipe> draw_pipe;
+    u32 draws_since_submit = 0;
+    std::chrono::steady_clock::time_point last_submit{};
 };
 
 } // namespace Vulkan

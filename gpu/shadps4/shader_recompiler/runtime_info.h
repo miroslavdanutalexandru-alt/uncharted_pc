@@ -98,6 +98,15 @@ struct MotionVectors {
     static constexpr u32 FlagLoad = 2;
 };
 
+/// bbport diagnosis (BB_VS_CHECK=1): vertex shaders record their program hash at this buffer
+/// device address when they output a non-finite or huge position (u32 count, then hashes).
+struct VertexCheck {
+    static inline u64 address = 0;
+    static constexpr u32 Slots = 1024;
+    /// Per record: hash, vertex index, instance index, position x, y, z, w (bits), unused.
+    static constexpr u32 RecordWords = 8;
+};
+
 struct HwLocalRuntimeInfo {
     u32 ls_stride;
 
@@ -118,6 +127,10 @@ struct HwVertexRuntimeInfo {
     u32 user_clip_plane_mask{};
     /// bbport: object motion vectors (G-buffer draws), see MotionVectors below.
     bool motion_vectors{};
+    /// bbport: ultrawide UI (runtime_ultrawide.c): the horizontal clip position is multiplied by
+    /// this factor (float bits; 0 = off), except at the screen edges, so the UI drawn over a
+    /// widened frame keeps its 16:9 layout in the middle.
+    u32 ui_squeeze_bits{};
 
     bool operator==(const HwVertexRuntimeInfo& other) const noexcept = default;
 };

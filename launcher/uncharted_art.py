@@ -1,20 +1,17 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Pictures for the Uncharted launcher (Pillow).
 
-- card_scene() / banner_scene(): the three cover posters (u1, u2, u3), downloaded on first start
-  into the launcher's art folder (download_missing_art) or taken from the player's own art folder.
-  card_scene shows the whole poster. banner_scene blurs it into a wide header.
-  If a file is missing, card_scene falls back to a painted scene;
+- card_scene() / banner_scene(): the three game scenes in launcher/covers (u1, u2, u3), original
+  art drawn by packaging/windows/make_uncharted_art.py (no game images). card_scene shows the
+  whole scene, banner_scene blurs it into a wide header. If a file is missing, card_scene falls
+  back to a simpler painted scene;
 - cover(): the collection's box art from the player's own game folder (sce_sys/icon0.png);
 - steam_artwork(): Steam library pictures for the non-Steam shortcut, made from the same files of
   the player's game folder (cover, wide header, hero banner).
 """
-import io
 import math
-import os
 import random
 import sys
-import urllib.request
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
@@ -169,23 +166,6 @@ _LOADED = {}
 _BANNER = None
 _CUSTOM_ART = {}
 _CUSTOM_CROPS = {}
-_DOWNLOAD_DIR = None
-# Where the cover art comes from, in order. The game's art is not shipped with the launcher.
-ART_SOURCES = {
-    'u1.jpg': ['https://images.igdb.com/igdb/image/upload/t_original/co1un2.jpg',
-               'https://upload.wikimedia.org/wikipedia/en/5/5b/Uncharted_Drake%27s_Fortune.jpg'],
-    'u2.jpg': ['https://images.igdb.com/igdb/image/upload/t_original/co1un4.jpg',
-               'https://upload.wikimedia.org/wikipedia/en/7/7b/Uncharted_2_box_artwork.jpg'],
-    'u3.jpg': ['https://images.igdb.com/igdb/image/upload/t_original/co1tpr.jpg',
-               'https://upload.wikimedia.org/wikipedia/en/0/02/Uncharted_3_Boxart.jpg'],
-    # The server sends JPEG bytes despite the .png name; the file is saved as a real JPEG.
-    'collection_banner.jpg': ['https://image.api.playstation.com/vulcan/img/rnd/202011/1101/'
-                              '6JXslFDceEZUjTfwEamrXFTJ.png?w=1920',
-                              'https://image.api.playstation.com/vulcan/img/rnd/202011/1101/'
-                              '6JXslFDceEZUjTfwEamrXFTJ.png'],
-}
-_ART_TIMEOUT = 15
-_ART_MAX_BYTES = 25 * 1024 * 1024
 
 
 def set_custom_art(paths, crops=None):
@@ -200,82 +180,18 @@ def set_custom_art(paths, crops=None):
         _BANNER = None
 
 
-def set_download_dir(path):
-    """The folder the covers are downloaded into (and looked for after the player's own)."""
-    global _DOWNLOAD_DIR
-    _DOWNLOAD_DIR = Path(path) if path else None
-
-
-def clear_art_cache():
-    """Forget the loaded covers so the next draw reads the files again."""
-    global _BANNER
-    _LOADED.clear()
-    _BANNER = None
-
-
 def art_directories():
-    """Where covers are looked for, first match per file wins: the art folder next to
-    Uncharted.exe (frozen) and launcher/art, the player's own covers that are never distributed;
-    then the folder the launcher downloads the covers into (set_download_dir)."""
+    """Where the pictures are looked for: only the original art that comes with the port
+    (launcher/covers, bundled as covers). Pictures a player picks with "Change image" are
+    loaded from their own path (set_custom_art)."""
     here = Path(__file__).resolve().parent
-    own = [Path(sys.executable).resolve().parent / 'art'] if getattr(sys, 'frozen', False) else []
-    found = own + [here / 'art']
-    if _DOWNLOAD_DIR is not None and _DOWNLOAD_DIR not in found:
-        found.append(_DOWNLOAD_DIR)
-    return found
-
-
-def _fetch_image(url):
-    """The picture at url as a Pillow image (fully decoded), or None."""
-    request = urllib.request.Request(url, headers={'User-Agent': 'uncharted-launcher'})
-    with urllib.request.urlopen(request, timeout=_ART_TIMEOUT) as response:
-        data = response.read(_ART_MAX_BYTES + 1)
-    if not data or len(data) > _ART_MAX_BYTES:
-        return None
-    with Image.open(io.BytesIO(data)) as image:
-        image.load()
-        return image.convert('RGB') if image.format != 'JPEG' or image.mode != 'RGB' else image.copy()
-
-
-def download_missing_art(directory=None):
-    """Download the covers that no art folder has yet into `directory` (the download folder).
-    One try per source, in order; whatever fails stays missing for the next start.
-    Returns the names saved. Never raises."""
-    target = Path(directory) if directory else _DOWNLOAD_DIR
-    saved = []
-    if target is None:
-        return saved
-    for name, urls in ART_SOURCES.items():
-        try:
-            if any((d / name).is_file() for d in art_directories() + [target]):
-                continue
-            target.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            continue
-        for url in urls:
-            temp = target / (name + '.part')
-            try:
-                image = _fetch_image(url)
-                if image is None:
-                    continue
-                image.save(temp, 'JPEG', quality=92)
-                with Image.open(temp) as check:  # what was written must open again
-                    check.load()
-                os.replace(temp, target / name)
-                saved.append(name)
-                break
-            except Exception:  # offline, HTTP error, not a picture: try the next source
-                continue
-            finally:
-                try:
-                    temp.unlink()
-                except OSError:
-                    pass
-    return saved
+    bundle = Path(getattr(sys, '_MEIPASS', here))
+    return [bundle / 'covers', here / 'covers']
 
 
 def load_art(name):
-    """The first `name` in art_directories() as RGB, or None (painted scene / dump art instead)."""
+    """The player's picture for `name`, else the first `name` in art_directories(), as RGB, or None (painted scene
+    instead)."""
     custom = _CUSTOM_ART.get(name)
     if custom:
         try:
@@ -334,14 +250,15 @@ def _fit(image, width, height, background=(9, 9, 9)):
 
 
 def card_scene(key, width, height):
-    """Cover the poster area with the bundled or user-selected image."""
+    """The whole cover poster fitted to the card (the player's picture filling it as they cropped it), or a painted
+    scene if the file is missing."""
     width, height = max(width, 8), max(height, 8)
     image = _load_scene(key)
     if image is None:
         image = SCENES[key](width * 2, height * 2).resize((width, height), Image.LANCZOS)
     elif POSTERS[key] in _CUSTOM_ART:
         return crop_image(image, (width, height), _CUSTOM_CROPS.get(POSTERS[key]))
-    return _cover(image, (width, height), (0.5, 0.56))  # between the covers' top and bottom blue strips (rows ~225-670 of 800)
+    return _fit(image, width, height)
 
 
 def _rounded_mask(size, radius):
@@ -417,8 +334,8 @@ def poster_tile(key, width, height, title, subtitle, *, selected=False, hover=Fa
                                            fill=(page[0], page[1], page[2], 245))
     canvas.alpha_composite(foot, (pad, pad + poster_h))
     draw = ImageDraw.Draw(canvas)
-    title_color = (231, 195, 106) if selected else (246, 241, 230)
-    sub_color = (231, 195, 106) if selected else (154, 145, 127)
+    title_color = (226, 166, 74) if selected else (248, 238, 219)
+    sub_color = (226, 166, 74) if selected else (156, 142, 118)
     title_x = pad + max(8, (width - title_font.getlength(title)) / 2)
     sub_x = pad + max(8, (width - sub_font.getlength(subtitle)) / 2)
     title_y = pad + poster_h + 8
@@ -431,7 +348,7 @@ def poster_tile(key, width, height, title, subtitle, *, selected=False, hover=Fa
 
 
 def collection_banner(width, height, page=(5, 5, 5)):
-    """Legacy of Thieves-style header art, cropped to width×height with a soft bottom fade."""
+    """The collection banner (an old map), cropped to width×height with a soft bottom fade."""
     global _BANNER
     if _BANNER is None:
         _BANNER = load_art(COLLECTION_BANNER) or False
@@ -466,7 +383,7 @@ def hero_backdrop(key, width, height, page=(10, 10, 10)):
     vignette = vignette.filter(ImageFilter.GaussianBlur(max(20, width // 30)))
     dark = Image.new('RGB', image.size, (4, 3, 2))
     image = Image.composite(dark, image, vignette.point(lambda v: int((255 - v) * 0.55)))
-    gold = Image.new('RGB', (width, 1), (231, 195, 106))
+    gold = Image.new('RGB', (width, 1), (226, 166, 74))
     gold = gold.resize((width, height))
     gold_mask = Image.linear_gradient('L').resize((width, height)).point(lambda v: int(v * 0.08))
     image = Image.composite(gold, image, gold_mask)
@@ -522,34 +439,20 @@ def _framed(art, size):
     return background
 
 
-def steam_artwork(game_dir, grid_dir, appid, custom_art='', crops=None):
+def steam_artwork(game_dir, grid_dir, appid):
     """Steam library pictures for the shortcut with this id: cover (p), header, hero.
     Returns the files written; nothing when the game folder has no art."""
-    art = None
-    if custom_art:
-        try:
-            with Image.open(custom_art) as image:
-                art = image.convert('RGB')
-        except OSError:
-            pass
-    custom = art is not None
-    art = art or cover(game_dir)
+    art = cover(game_dir)
     if art is None:
         return []
     grid_dir = Path(grid_dir)
     grid_dir.mkdir(parents=True, exist_ok=True)
-    if custom:
-        crops = crops or {}
-        pictures = {f'{appid}p.png': crop_image(art, (600, 900), crops.get('portrait')),
-                    f'{appid}.png': crop_image(art, (920, 430), crops.get('header')),
-                    f'{appid}_hero.png': crop_image(art, (1920, 620), crops.get('hero'))}
-    else:
-        pictures = {f'{appid}p.png': _framed(art, (600, 900)), f'{appid}.png': _framed(art, (920, 430))}
-        try:
-            with Image.open(Path(game_dir) / 'sce_sys' / 'pic1.png') as wide:
-                pictures[f'{appid}_hero.png'] = _fill(wide.convert('RGB'), (1920, 620))
-        except OSError:
-            pictures[f'{appid}_hero.png'] = _framed(art, (1920, 620))
+    pictures = {f'{appid}p.png': _framed(art, (600, 900)), f'{appid}.png': _framed(art, (920, 430))}
+    try:
+        with Image.open(Path(game_dir) / 'sce_sys' / 'pic1.png') as wide:
+            pictures[f'{appid}_hero.png'] = _fill(wide.convert('RGB'), (1920, 620))
+    except OSError:
+        pictures[f'{appid}_hero.png'] = _framed(art, (1920, 620))
     written = []
     for name, picture in pictures.items():
         picture.save(grid_dir / name)
@@ -566,3 +469,16 @@ if __name__ == '__main__':  # preview: python uncharted_art.py out.png [game fol
         sheet.paste(_framed(cover(sys.argv[2]), (200, 300)), (0, 225))
         sheet.paste(_framed(cover(sys.argv[2]), (640, 300)), (210, 225))
     sheet.save(sys.argv[1])
+
+
+def emblem(side):
+    """The brass compass emblem (covers/emblem.png) at side×side, or None."""
+    for directory in art_directories():
+        path = directory / 'emblem.png'
+        if path.is_file():
+            try:
+                with Image.open(path) as image:
+                    return image.convert('RGBA').resize((side, side), Image.LANCZOS)
+            except OSError:
+                return None
+    return None

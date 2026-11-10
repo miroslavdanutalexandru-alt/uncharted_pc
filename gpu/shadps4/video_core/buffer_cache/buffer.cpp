@@ -47,14 +47,23 @@ enum class StreamPlacement { Device, Host, Cached };
 static StreamPlacement StreamMemory() {
     static const StreamPlacement placement = [] {
         const char* env = std::getenv("BB_STREAM_MEMORY");
+        // bbport: BB_STREAM_MEMORY=auto puts the stream buffer and the constant ring (~190 MiB) in
+        // cached system memory on a small card (Vram::SmallCard) drawing above 1920x1080. A 4 GB
+        // card at 2560x1440 fell into ~55-75 FPS with the constant ring full for good in 2 of 3
+        // runs, none of 3 with these buffers in system memory; after a restart (more free commit
+        // for the simulator's ballast) no run fell into it either way, so it stays opt-in
+        // (2026-10-26). Default: video memory, where the GPU reads them fastest.
         const std::string_view value = env ? env : "device";
-        const auto chosen = value == "cached" ? StreamPlacement::Cached
-                            : value == "host" ? StreamPlacement::Host
-                                              : StreamPlacement::Device;
-        std::printf("Stream buffer: %s memory (BB_STREAM_MEMORY=device|cached|host)\n",
+        const bool small_card = value == "auto" && Vulkan::Vram::SmallCard() &&
+                                Vulkan::Vram::RendersAbove1080p();
+        const auto chosen = value == "cached" || small_card ? StreamPlacement::Cached
+                            : value == "host"               ? StreamPlacement::Host
+                                                            : StreamPlacement::Device;
+        std::printf("Stream buffer: %s memory (BB_STREAM_MEMORY=device|cached|host|auto)%s\n",
                     chosen == StreamPlacement::Cached ? "cached system"
                     : chosen == StreamPlacement::Host ? "uncached system"
-                                                      : "GPU");
+                                                      : "GPU",
+                    small_card ? " (small card)" : "");
         return chosen;
     }();
     return placement;
@@ -131,6 +140,21 @@ void ForgetBda(u64 address) {
 }
 } // namespace
 
+/// bbport (BB_IMAGE_ADDRESSES=1): image memory ranges in the same record, named, so a GPU crash
+/// at an image's address names it (and says whether it was already destroyed).
+void RecordImageBda(u64 address, u64 size, const char* name) {
+    std::scoped_lock lk{bda_mutex};
+    if (bda_records.size() >= 8192) {
+        bda_records.erase(bda_records.begin(), bda_records.begin() + 1024);
+    }
+    BdaRecord record{address, size, true, {}};
+    std::snprintf(record.name, sizeof(record.name), "%s", name);
+    bda_records.push_back(record);
+}
+void ForgetImageBda(u64 address) {
+    ForgetBda(address);
+}
+
 void NameBda(u64 address, std::string_view name) {
     std::scoped_lock lk{bda_mutex};
     for (auto it = bda_records.rbegin(); it != bda_records.rend(); ++it) {
@@ -174,6 +198,8 @@ void UniqueBuffer::Destroy() {
     }
     if (vram_bytes) {
         Vulkan::Vram::buffer_bytes.fetch_sub(vram_bytes, std::memory_order_relaxed);
+        Vulkan::Vram::buffer_kind_bytes[vram_kind].fetch_sub(vram_bytes, std::memory_order_relaxed);
+        Vulkan::Vram::buffer_kind_count[vram_kind].fetch_sub(1, std::memory_order_relaxed);
         vram_bytes = 0;
     }
     if (allocation) {
@@ -230,7 +256,10 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
         vmaGetAllocationMemoryProperties(allocator, allocation, &placed);
         if (placed & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
             vram_bytes = buffer_ci.size;
+            vram_kind = static_cast<u8>(std::min<u32>(static_cast<u32>(mem_type), 4));
             Vulkan::Vram::buffer_bytes.fetch_add(vram_bytes, std::memory_order_relaxed);
+            Vulkan::Vram::buffer_kind_bytes[vram_kind].fetch_add(vram_bytes, std::memory_order_relaxed);
+            Vulkan::Vram::buffer_kind_count[vram_kind].fetch_add(1, std::memory_order_relaxed);
         }
     } else {
         buffer_ci.flags |=

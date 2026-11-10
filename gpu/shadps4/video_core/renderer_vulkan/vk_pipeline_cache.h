@@ -14,9 +14,11 @@
 #include <variant>
 #include <boost/container/static_vector.hpp>
 #include <tsl/robin_map.h>
+#include "common/srw_shared_mutex.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/specialization.h"
+#include "video_core/renderer_vulkan/vk_async_compiler.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
@@ -41,6 +43,9 @@ struct Info;
 }
 
 namespace Vulkan {
+
+/// bbport diagnosis (BB_VS_CHECK): prints the vertex shaders that output bad positions.
+void VertexCheckPoll();
 
 class Instance;
 class Scheduler;
@@ -100,6 +105,10 @@ struct PipelineSelection {
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     GraphicsPipelineKey graphics_key{};
     bool motion = false;
+    bool ui_squeeze = false; ///< bbport: ultrawide UI draw (UiSqueezeDraw)
+    /// bbport (BB_GPL): select the split-layout variant: the pre-raster stages declare their resources in descriptor
+    /// set 1, numbered from 0 (the fragment stage keeps set 0), so each half can be a pipeline library of its own.
+    bool split_sets = false;
     DrawIndirectParams draw_indirect_params{};
     /// Compute program state of a worker's dispatch (the GPU thread reads its queue's own).
     const AmdGpu::ComputeProgram* cs{};
@@ -125,6 +134,9 @@ struct PrepWorker {
 };
 
 struct PreparedDraw;
+
+/// bbport (shader variant list): one line of a variant list (vk_pipeline_serialization.cpp).
+struct ListedVariant;
 
 class PipelineCache {
 public:
@@ -170,6 +182,19 @@ public:
 
     /// bbport: `indirect`: the workgroup count is in GPU memory (no WorkgroupSplit).
     const ComputePipeline* GetComputePipeline(bool indirect = false);
+    /// bbport (native batch): the batched variant of `base`, the pipeline GetComputePipeline()
+    /// just selected for the current compute registers (GPU command thread). Compiled once;
+    /// null when the program cannot run batched. Never saved.
+    const ComputePipeline* GetBatchedComputePipeline(const ComputePipeline* base);
+    /// bbport (draw batching): the batched variant of `base` (vertex + fragment only), built from
+    /// the command processor's registers of a draw using `base`. GPU command thread only.
+    const GraphicsPipeline* GetBatchedGraphicsPipeline(const GraphicsPipeline* base);
+    /// The batched variant of `base` if GetBatchedComputePipeline built one (any thread).
+    const ComputePipeline* FindBatchedComputePipeline(const ComputePipeline* base) {
+        std::shared_lock lock{pipelines_mutex};
+        const auto it = batched_pipelines.find(base);
+        return it != batched_pipelines.end() ? it->second.pipeline.get() : nullptr;
+    }
 
     /// bbport: worker side of a dispatch: translates the compute program and builds its pipeline
     /// when they do not exist yet, so the GPU thread finds them (sel.cs is the program state).
@@ -189,6 +214,14 @@ public:
     auto& GetProfile() const {
         return profile;
     }
+
+    /// bbport (BB_VRAM_STATS): objects kept for the whole session (none is evicted), whose driver
+    /// memory is part of the "other" video memory.
+    struct VramCounts {
+        size_t graphics = 0, compute = 0, batched = 0, programs = 0, library_parts = 0;
+        u32 descriptor_pools = 0;
+    };
+    [[nodiscard]] VramCounts GetVramCounts();
 
 private:
     bool RefreshGraphicsKey(PipelineSelection& sel);
@@ -216,6 +249,11 @@ private:
                                    const std::span<const u32>& code, size_t perm_idx,
                                    Shader::Backend::Bindings& binding,
                                    Shader::Pools& translate_pools);
+    /// bbport: CompileModule without saving: the SPIR-V is returned (CompileModule saves it).
+    vk::ShaderModule TranslateModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
+                                     const std::span<const u32>& code, size_t perm_idx,
+                                     Shader::Backend::Bindings& binding, Shader::Pools& pools,
+                                     std::vector<u32>& spv_out);
     struct NewProgram {
         Program* program;
         vk::ShaderModule module;
@@ -238,6 +276,17 @@ private:
     /// jumps back to a recovery point (sigsetjmp skips the ReleaseClaim calls in between).
     static size_t ClaimMark();
     void ReleaseClaimsAfter(size_t mark);
+    /// bbport (shader variant list): builds a listed variant from the game files and its line alone.
+    vk::ShaderModule BuildListedVariant(const ListedVariant& v, std::span<const u32> code,
+                                        const std::vector<u32>& registers, std::vector<u32>& spv,
+                                        std::unique_ptr<Shader::Info>& info,
+                                        Shader::StageSpecialization& spec,
+                                        Shader::Backend::Bindings* binding_end = nullptr);
+    /// bbport (shader variant list): BuildRuntimeInfo from the stage registers stored in front of a shader's code in
+    /// the game files, plus the per-draw state of `draw`.
+    Shader::RuntimeInfo RuntimeInfoFromRegisters(Shader::HwStage hw_stage, Shader::SwStage sw_stage,
+                                                 const std::vector<u32>& registers,
+                                                 const Shader::RuntimeInfo& draw);
     const Shader::RuntimeInfo& BuildRuntimeInfo(PipelineSelection& sel, Shader::HwStage stage,
                                                 Shader::SwStage l_stage);
 
@@ -253,14 +302,26 @@ private:
     vk::UniquePipelineCache pipeline_cache;
     vk::UniquePipelineLayout pipeline_layout;
     Shader::Profile profile{};
+    Shader::Profile batched_profile{}; ///< profile with batched_compute (native batch)
+    struct BatchedVariant {
+        std::unique_ptr<Shader::Info> info;
+        std::unique_ptr<ComputePipeline> pipeline;
+    };
+    std::unordered_map<const ComputePipeline*, BatchedVariant> batched_pipelines;
+    Shader::Profile batched_graphics_profile{}; ///< profile with batched_graphics
+    struct BatchedGraphicsVariant {
+        std::array<std::unique_ptr<Shader::Info>, 2> infos; ///< fragment, vertex
+        std::unique_ptr<GraphicsPipeline> pipeline;
+    };
+    std::vector<BatchedGraphicsVariant> batched_graphics;
     Shader::Pools pools;
     tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;
     /// bbport: exclusive for program/permutation insertions, shared for worker lookups.
-    std::shared_mutex programs_mutex;
+    Common::SrwSharedMutex programs_mutex;
     u64 prepared_hits = 0, prepared_misses = 0;
     const PreparedDraw* used_prepared = nullptr;
     /// bbport: guards graphics_pipelines (draw-preparation workers insert into it).
-    std::shared_mutex pipelines_mutex;
+    Common::SrwSharedMutex pipelines_mutex;
     static constexpr u64 PipelineClaimTag = 0x9E3779B97F4A7C15ull;
     std::mutex claim_mutex;
     std::condition_variable claim_cv;
@@ -268,6 +329,14 @@ private:
     bool worker_compile = true; ///< BB_PREP_COMPILE=0 keeps all compiles on the GPU thread
     tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;
     tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> graphics_pipelines;
+    /// bbport: graphics pipelines built on compiler threads (BB_ASYNC_SHADERS=0: off); the draws
+    /// that need one skip until it is published.
+    std::unique_ptr<AsyncCompiler> compiler;
+    std::vector<vk::UniquePipelineCache> worker_pipeline_caches;
+    tsl::robin_map<GraphicsPipelineKey, std::shared_ptr<struct AsyncGraphicsCompilation>>
+        pending_graphics;
+    bool AsyncCompilation() const;
+    void PublishGraphics();
     PipelineSelection sel{}; ///< GPU thread selection state
     ComputePipelineKey compute_key{};
     std::atomic<u32> num_new_pipelines{}; // new pipelines added to the cache since the game start

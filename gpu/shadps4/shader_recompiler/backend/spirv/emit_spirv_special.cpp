@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <bit>
+
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/ir/debug_print.h"
@@ -186,7 +188,74 @@ static void EmitFragmentMotion(EmitContext& ctx) {
                     ctx.OpSelect(f32_type, front, dy, zero), valid, depth}));
 }
 
+// bbport diagnosis (BB_VS_CHECK, runtime_info.h VertexCheck): a non-finite or huge output
+// position records this shader's hash: an atomic counter at the address, then the slots.
+static void EmitVertexCheck(EmitContext& ctx) {
+    const Id f32_type = ctx.F32[1];
+    const Id u32_type = ctx.U32[1];
+    const Id bool_type = ctx.U1[1];
+    const Id position = ctx.OpLoad(ctx.F32[4], ctx.output_position);
+    Id bad = ctx.false_value;
+    for (u32 i = 0; i < 4; ++i) {
+        const Id c = ctx.OpCompositeExtract(f32_type, position, i);
+        const Id huge = ctx.OpFOrdGreaterThan(bool_type, ctx.OpFAbs(f32_type, c),
+                                              ctx.Constant(f32_type, 1.0e7f));
+        bad = ctx.OpLogicalOr(bool_type, bad,
+                              ctx.OpLogicalOr(bool_type, huge,
+                                              ctx.OpLogicalOr(bool_type, ctx.OpIsNan(bool_type, c),
+                                                              ctx.OpIsInf(bool_type, c))));
+    }
+    const Id record_label = ctx.OpLabel();
+    const Id merge_label = ctx.OpLabel();
+    ctx.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+    ctx.OpBranchConditional(bad, record_label, merge_label);
+    ctx.AddLabel(record_label);
+    const Id scalar_ptr = ctx.TypePointer(spv::StorageClass::PhysicalStorageBuffer, u32_type);
+    const Id scope = ctx.ConstU32(static_cast<u32>(spv::Scope::Device));
+    const Id counter = ctx.OpConvertUToPtr(scalar_ptr, ctx.Constant(ctx.U64, VertexCheck::address));
+    const Id index = ctx.OpAtomicIAdd(u32_type, counter, scope, ctx.u32_zero_value, ctx.ConstU32(1u));
+    const Id slot = ctx.OpBitwiseAnd(u32_type, index, ctx.ConstU32(VertexCheck::Slots - 1));
+    const Id slot_address = ctx.OpIAdd(
+        ctx.U64, ctx.Constant(ctx.U64, VertexCheck::address + 16),
+        ctx.OpIMul(ctx.U64, ctx.OpUConvert(ctx.U64, slot),
+                   ctx.Constant(ctx.U64, u64(4 * VertexCheck::RecordWords))));
+    const auto store = [&](u32 word, Id value) {
+        const Id address = ctx.OpIAdd(ctx.U64, slot_address, ctx.Constant(ctx.U64, u64(word * 4)));
+        ctx.OpAtomicExchange(u32_type, ctx.OpConvertUToPtr(scalar_ptr, address), scope,
+                             ctx.u32_zero_value, value);
+    };
+    store(0, ctx.ConstU32(static_cast<u32>(ctx.info.pgm_hash)));
+    store(1, Sirit::ValidId(ctx.vertex_index) ? ctx.OpLoad(u32_type, ctx.vertex_index)
+                                              : ctx.ConstU32(0xffffffffu));
+    store(2, Sirit::ValidId(ctx.instance_id) ? ctx.OpLoad(u32_type, ctx.instance_id)
+                                             : ctx.ConstU32(0xffffffffu));
+    for (u32 i = 0; i < 4; ++i) {
+        store(3 + i, ctx.OpBitcast(u32_type, ctx.OpCompositeExtract(f32_type, position, i)));
+    }
+    ctx.OpBranch(merge_label);
+    ctx.AddLabel(merge_label);
+}
+
+// bbport: ultrawide UI (HwVertexRuntimeInfo::ui_squeeze_bits): x *= k inside the screen, so the
+// UI of a widened frame keeps its 16:9 layout in the middle; vertices on the left or right edge
+// (full-screen quads, bars) stay there.
+static void EmitUiSqueeze(EmitContext& ctx) {
+    const Id f32_type = ctx.F32[1];
+    const float k = std::bit_cast<float>(ctx.runtime_info.hw.vs.ui_squeeze_bits);
+    const Id position = ctx.OpLoad(ctx.F32[4], ctx.output_position);
+    const Id x = ctx.OpCompositeExtract(f32_type, position, 0);
+    const Id w = ctx.OpCompositeExtract(f32_type, position, 3);
+    const Id edge = ctx.OpFMul(f32_type, ctx.OpFAbs(f32_type, w), ctx.Constant(f32_type, 0.999f));
+    const Id inside = ctx.OpFOrdLessThan(ctx.U1[1], ctx.OpFAbs(f32_type, x), edge);
+    const Id squeezed = ctx.OpSelect(f32_type, inside,
+                                     ctx.OpFMul(f32_type, x, ctx.Constant(f32_type, k)), x);
+    ctx.OpStore(ctx.output_position, ctx.OpCompositeInsert(ctx.F32[4], squeezed, position, 0));
+}
+
 void EmitEpilogue(EmitContext& ctx) {
+    if (ctx.VertexCheck() && Sirit::ValidId(ctx.output_position)) {
+        EmitVertexCheck(ctx);
+    }
     if (Sirit::ValidId(ctx.motion_out_cur)) {
         EmitVertexMotion(ctx);
     }
@@ -199,6 +268,10 @@ void EmitEpilogue(EmitContext& ctx) {
     }
     if (ctx.hw_stage == HwStage::Vertex && ctx.runtime_info.hw.vs.clip_disable) {
         ConvertPositionToClipSpace(ctx);
+    }
+    if (ctx.hw_stage == HwStage::Vertex && ctx.runtime_info.hw.vs.ui_squeeze_bits &&
+        Sirit::ValidId(ctx.output_position)) {
+        EmitUiSqueeze(ctx);
     }
 }
 

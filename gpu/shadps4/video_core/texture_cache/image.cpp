@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <ranges>
+#include <unordered_map>
 #include <vector>
 #include <string>
 #include "common/assert.h"
@@ -96,6 +97,69 @@ UniqueImage::~UniqueImage() {
     Destroy();
 }
 
+void RecordImageBda(u64 address, u64 size, const char* name); // buffer.cpp
+void ForgetImageBda(u64 address);                              // buffer.cpp
+
+namespace {
+// bbport diagnosis (BB_IMAGE_ADDRESSES=1): a GPU crash reports a GPU virtual address; buffers are in
+// the crash record by their device address, images were not (Vulkan gives an image no address).
+// A buffer aliasing the image's allocation gets the memory's address; it is recorded with the
+// image's size and format and the buffer is destroyed again. The rare U3 start-up device lost
+// faulted at an address no buffer ever had (2026-11-06): an image's, perhaps freed.
+bool ImageAddressesOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_IMAGE_ADDRESSES");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+std::mutex image_va_mutex;
+std::unordered_map<VkImage, u64> image_va;
+
+void NoteImageAddress(vk::Device device, VmaAllocator allocator, VmaAllocation allocation, VkImage image,
+                      u64 size, const vk::ImageCreateInfo& ci) {
+    if (!ImageAddressesOn() || !device || !allocation || !size) {
+        return;
+    }
+    VkBufferCreateInfo buffer_ci{};
+    buffer_ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    buffer_ci.size = size;
+    buffer_ci.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    VkBuffer buffer{};
+    if (vmaCreateAliasingBuffer(allocator, allocation, &buffer_ci, &buffer) != VK_SUCCESS) {
+        return;
+    }
+    const u64 address = device.getBufferAddress(vk::BufferDeviceAddressInfo{.buffer = vk::Buffer{buffer}});
+    device.destroyBuffer(vk::Buffer{buffer});
+    if (!address) {
+        return;
+    }
+    char name[40];
+    std::snprintf(name, sizeof(name), "image %ux%ux%u %s", ci.extent.width, ci.extent.height,
+                  ci.arrayLayers, vk::to_string(ci.format).c_str());
+    RecordImageBda(address, size, name);
+    std::scoped_lock lk{image_va_mutex};
+    image_va[image] = address;
+}
+
+void ForgetImageAddress(VkImage image) {
+    if (!ImageAddressesOn() || !image) {
+        return;
+    }
+    u64 address = 0;
+    {
+        std::scoped_lock lk{image_va_mutex};
+        const auto it = image_va.find(image);
+        if (it == image_va.end()) {
+            return;
+        }
+        address = it->second;
+        image_va.erase(it);
+    }
+    ForgetImageBda(address);
+}
+} // namespace
+
 namespace {
 // bbport: Uncharted 2 binds a 960x540 depth buffer as a storage image and back as a depth target
 // every frame, and TextureCache::ResolveDepthOverlap remakes it each way: two dedicated
@@ -126,6 +190,7 @@ bool RecyclingEnabled() {
 }
 
 void DestroyRecycled(const RecycledImage& entry) {
+    ForgetImageAddress(static_cast<VkImage>(entry.image));
     vmaDestroyImage(entry.allocator, entry.image, entry.allocation);
     Vulkan::Vram::image_bytes.fetch_sub(entry.size_bytes, std::memory_order_relaxed);
     Vulkan::Vram::image_count.fetch_sub(1, std::memory_order_relaxed);
@@ -163,6 +228,7 @@ UniqueImage::ReuseScope::~ReuseScope() {
 }
 
 void UniqueImage::Recycle() {
+    // Nothing is kept while an allocation is over the VRAM budget (Vram::urgent).
     if (!image || image_ci.pNext || size_bytes > MaxRecycledBytes / 2 || !RecyclingEnabled() ||
         Vulkan::Vram::urgent.load(std::memory_order_relaxed) ||
         memory_pressure.load(std::memory_order_relaxed)) {
@@ -189,8 +255,14 @@ void UniqueImage::Recycle() {
     size_bytes = 0;
 }
 
+u64 UniqueImage::RecycledBytes() {
+    std::scoped_lock lk{recycled_mutex};
+    return recycled_bytes;
+}
+
 void UniqueImage::Destroy() {
     if (image) {
+        ForgetImageAddress(static_cast<VkImage>(image));
         vmaDestroyImage(allocator, image, allocation);
         image = vk::Image{};
         allocation = {};
@@ -198,6 +270,44 @@ void UniqueImage::Destroy() {
         Vulkan::Vram::image_count.fetch_sub(1, std::memory_order_relaxed);
         size_bytes = 0;
     }
+}
+
+// bbport (BB_IMAGE_POOL=1, experiment): images from VMA pools of 256 MiB blocks, not memory of their own where the driver
+// prefers that: such a vkAllocateMemory took 10-30 ms in the kernel on the drawing thread (a hitch where a new image
+// appeared). A pool with a set block size never allocates dedicated memory; an image it cannot hold (larger than a
+// block, or one the driver requires dedicated memory for) falls back to the default path.
+static VmaPool ImagePool(VmaAllocator allocator, const VkImageCreateInfo& image_ci) {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_IMAGE_POOL");
+        return env && env[0] == '1';
+    }();
+    if (!on) {
+        return VK_NULL_HANDLE;
+    }
+    VmaAllocationCreateInfo probe{};
+    probe.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    u32 type = 0;
+    if (vmaFindMemoryTypeIndexForImageInfo(allocator, &image_ci, &probe, &type) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+    static std::mutex mutex;
+    static std::vector<std::tuple<VmaAllocator, u32, VmaPool>> pools;
+    std::scoped_lock lk{mutex};
+    for (const auto& [a, t, pool] : pools) {
+        if (a == allocator && t == type) {
+            return pool;
+        }
+    }
+    VmaPoolCreateInfo pool_ci{};
+    pool_ci.memoryTypeIndex = type;
+    pool_ci.blockSize = u64{256} << 20;
+    VmaPool pool = VK_NULL_HANDLE;
+    if (vmaCreatePool(allocator, &pool_ci, &pool) != VK_SUCCESS) {
+        pool = VK_NULL_HANDLE;
+    }
+    pools.emplace_back(allocator, type, pool);
+    std::printf("Image pool: memory type %u, 256 MiB blocks%s\n", type, pool ? "" : " (failed, default allocation)");
+    return pool;
 }
 
 void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
@@ -235,8 +345,16 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
         estimate = device.getImageMemoryRequirements(req).memoryRequirements.size;
     }
     if (Vulkan::Vram::Allows(estimate)) {
-        result = vmaCreateImage(allocator, &image_ci_unsafe, &alloc_ci, &unsafe_image, &allocation,
-                                &alloc_info);
+        if (const VmaPool pool = ImagePool(allocator, image_ci_unsafe)) {
+            VmaAllocationCreateInfo pooled = alloc_ci;
+            pooled.pool = pool;
+            result = vmaCreateImage(allocator, &image_ci_unsafe, &pooled, &unsafe_image, &allocation,
+                                    &alloc_info);
+        }
+        if (result != VK_SUCCESS) {
+            result = vmaCreateImage(allocator, &image_ci_unsafe, &alloc_ci, &unsafe_image, &allocation,
+                                    &alloc_info);
+        }
     }
     if (result != VK_SUCCESS && !Vulkan::Vram::Legacy()) {
         // bbport: over the driver's budget. Evicting from here is not safe (the caller holds the
@@ -259,6 +377,7 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
                vk::to_string(vk::Result{result}));
     image = vk::Image{unsafe_image};
     size_bytes = alloc_info.size;
+    NoteImageAddress(device, allocator, allocation, unsafe_image, alloc_info.size, image_ci);
     Vulkan::Vram::image_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
     Vulkan::Vram::image_count.fetch_add(1, std::memory_order_relaxed);
 }
@@ -389,6 +508,10 @@ ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_sam
         return (*slot_image_views)[backing->image_view_ids[backing->last_view]];
     }
     const auto it = std::ranges::find(view_infos, view_info);
+    BbStats::view_searches.fetch_add(1, std::memory_order_relaxed);
+    BbStats::view_entries_searched.fetch_add(
+        it != view_infos.end() ? std::distance(view_infos.begin(), it) + 1 : view_infos.size(),
+        std::memory_order_relaxed);
     if (it != view_infos.end()) {
         backing->last_view = static_cast<u32>(std::distance(view_infos.begin(), it));
         const auto view_id = backing->image_view_ids[backing->last_view];
@@ -397,6 +520,12 @@ ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_sam
     const auto view_id = slot_image_views->insert(runtime->GetInstance(), view_info, *this);
     backing->image_view_infos.emplace_back(view_info);
     backing->image_view_ids.emplace_back(view_id);
+    BbStats::views_created.fetch_add(1, std::memory_order_relaxed);
+    if (const u32 n = static_cast<u32>(backing->image_view_infos.size());
+        n > BbStats::view_list_max.load(std::memory_order_relaxed)) {
+        BbStats::view_list_max.store(n, std::memory_order_relaxed);
+        BbStats::view_list_max_address.store(info.guest_address, std::memory_order_relaxed);
+    }
     return (*slot_image_views)[view_id];
 }
 
@@ -436,7 +565,11 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
                 // NOTE: these loops may produce a lot of small barriers.
                 // If this becomes a problem, we can optimize it by merging adjacent barriers.
                 const auto subres_idx = mip * info.resources.layers + layer;
-                ASSERT(subres_idx < subresource_states.size());
+                // bbport: a garbage T# (stale resource table) can ask for mips the image does
+                // not have; its view is clamped (ImageView), the barrier skips them.
+                if (subres_idx >= subresource_states.size()) {
+                    continue;
+                }
                 auto& state = subresource_states[subres_idx];
 
                 constexpr auto write_flags = vk::AccessFlagBits2::eTransferWrite |

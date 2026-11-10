@@ -10,20 +10,25 @@
 #include <cpuid.h>
 #include "runtime.h"
 #include "gpu/bbgpu.h"
-#include "cpu_check.h"
-#include "isa_rewrite.h"
+/* BB_TIME_SCALE: rdtsc instructions of the game patched to ud2 (patch_rdtsc). */
+static int is_patched_rdtsc(uintptr_t rip);
+uint64_t runtime_guest_tsc(void);
 #ifdef _WIN32
 #include "red_zone.h"
 #endif
+#include "cpu_check.h"
+#include "isa_rewrite.h"
 #if !defined(__x86_64__) || !defined(__GNUC__)
 #error This prototype requires x86-64 GCC or Clang (including MinGW).
 #endif
 #ifdef _WIN32
 #include <windows.h>
+#include <tlhelp32.h>
 #else
 #include <sys/mman.h>
 #include <malloc.h>
 #include <unistd.h>
+#include <sched.h>
 #include <signal.h>
 #include <ucontext.h>
 #include <fcntl.h>
@@ -233,41 +238,117 @@ static void describe_address(char *out, size_t size, uintptr_t address) {
     }
     snprintf(out,size,"%p",(void *)address);
 }
+/* For the hitch report (gpu/shim/bbport_sampler.cpp): guest offset, red-zone thunk or module+offset. */
+void bb_describe_address(char *out, size_t size, uintptr_t address) { describe_address(out,size,address); }
+/* Every thread's stack into the log, once a session: called when the GPU stall report fires (a
+ * wait for a tick nobody submits is a deadlock between the port's threads; a player's log then
+ * shows which threads wait where). Each thread is suspended only while its registers and frames
+ * are collected, without allocating or printing (it may hold the heap or stdout lock); frames
+ * with unwind data are unwound by RtlVirtualUnwind, guest code by its frame-pointer chain. */
+enum { DUMP_THREADS=192, DUMP_FRAMES=40 };
+typedef struct { DWORD tid; char name[64]; int frames; DWORD64 pc[DUMP_FRAMES]; } ThreadStack;
+static int dump_readable(DWORD64 address, size_t size) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!address || !VirtualQuery((const void *)(uintptr_t)address,&mbi,sizeof(mbi))) return 0;
+    if (mbi.State!=MEM_COMMIT || (mbi.Protect&(PAGE_NOACCESS|PAGE_GUARD))) return 0;
+    return address+size<=(DWORD64)(uintptr_t)mbi.BaseAddress+mbi.RegionSize;
+}
+static void dump_walk(CONTEXT c, ThreadStack *t) {
+    t->frames=0;
+    while (t->frames<DUMP_FRAMES && c.Rip) {
+        t->pc[t->frames++]=c.Rip;
+        const int guest=image && c.Rip-(DWORD64)(uintptr_t)image<0x20000000;
+        DWORD64 base=0;
+        PRUNTIME_FUNCTION function=guest ? NULL : RtlLookupFunctionEntry(c.Rip,&base,NULL);
+        if (function) {
+            void *handler_data; DWORD64 frame;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER,base,c.Rip,function,&c,&handler_data,&frame,NULL);
+        } else if (guest) {
+            if (!dump_readable(c.Rbp,16)) break;
+            const DWORD64 *fp=(const DWORD64 *)(uintptr_t)c.Rbp;
+            if (fp[0]<=c.Rbp) { if (t->frames<DUMP_FRAMES) t->pc[t->frames++]=fp[1]; break; }
+            c.Rsp=c.Rbp+16; c.Rip=fp[1]; c.Rbp=fp[0];
+        } else {                                       /* a leaf function: return address at rsp */
+            if (!dump_readable(c.Rsp,8)) break;
+            c.Rip=*(const DWORD64 *)(uintptr_t)c.Rsp; c.Rsp+=8;
+        }
+    }
+}
+void runtime_dump_thread_stacks(const char *reason) {
+    static LONG done;
+    if (InterlockedExchange(&done,1)) return;
+    static ThreadStack stacks[DUMP_THREADS];
+    int count=0;
+    typedef HRESULT (WINAPI *GetDescription)(HANDLE,PWSTR *);
+    const GetDescription describe=(GetDescription)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"),"GetThreadDescription");
+    const DWORD self=GetCurrentThreadId(), pid=GetCurrentProcessId();
+    HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
+    THREADENTRY32 entry={.dwSize=sizeof(entry)};
+    for (BOOL ok=Thread32First(snapshot,&entry); ok && count<DUMP_THREADS; ok=Thread32Next(snapshot,&entry)) {
+        if (entry.th32OwnerProcessID!=pid) continue;
+        ThreadStack *t=&stacks[count];
+        t->tid=entry.th32ThreadID; t->name[0]=0; t->frames=0;
+        if (t->tid==self) {
+            CONTEXT c; RtlCaptureContext(&c);
+            dump_walk(c,t);
+            snprintf(t->name,sizeof(t->name),"(reporting thread)");
+            ++count;
+            continue;
+        }
+        HANDLE thread=OpenThread(THREAD_SUSPEND_RESUME|THREAD_GET_CONTEXT|THREAD_QUERY_LIMITED_INFORMATION,FALSE,t->tid);
+        if (!thread) continue;
+        PWSTR description=NULL;                        /* before suspending: it allocates */
+        if (describe && SUCCEEDED(describe(thread,&description)) && description) {
+            WideCharToMultiByte(CP_UTF8,0,description,-1,t->name,sizeof(t->name),NULL,NULL);
+            LocalFree(description);
+        }
+        if (SuspendThread(thread)!=(DWORD)-1) {
+            CONTEXT c={.ContextFlags=CONTEXT_FULL};
+            if (GetThreadContext(thread,&c)) dump_walk(c,t);
+            ResumeThread(thread);
+        }
+        CloseHandle(thread);
+        ++count;
+    }
+    CloseHandle(snapshot);
+    printf("Thread stacks (%s): %d threads\n",reason,count);
+    for (int i=0;i<count;++i) {
+        const ThreadStack *t=&stacks[i];
+        printf("  thread %lu '%s':",t->tid,t->name);
+        for (int f=0;f<t->frames;++f) {
+            char where[MAX_PATH+64];
+            describe_address(where,sizeof(where),(uintptr_t)t->pc[f]);
+            printf(" %s%s",where,f+1<t->frames ? " <" : "");
+        }
+        printf("\n");
+    }
+    fflush(stdout);
+}
+static DWORD WINAPI stack_dump_after(void *unused) {
+    (void)unused;
+    Sleep((DWORD)(strtoul(getenv("BB_STACK_DUMP_AFTER"),NULL,10)*1000u));
+    runtime_dump_thread_stacks("BB_STACK_DUMP_AFTER");
+    return 0;
+}
 /* An address in committed executable memory (a return address candidate). */
 static int executable_address(uintptr_t address) {
     MEMORY_BASIC_INFORMATION m;
     if (address<0x10000 || !VirtualQuery((const void *)address,&m,sizeof(m)) || m.State!=MEM_COMMIT) return 0;
     return (m.Protect&(PAGE_EXECUTE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY))!=0;
 }
-/* After the report: the stack as a list of addresses in executable memory (return address
- * candidates, not a verified call chain: rbp is not a frame pointer in drivers and optimised
- * host code, and a call to a bad pointer leaves only [rsp]). Bounded by the TEB stack (fibers
- * set it to their own) and by what can be read. */
-static void scan_stack(uintptr_t sp) {
-    uintptr_t top, limit; /* NT_TIB StackBase, StackLimit (gs:[8], gs:[16]; NtCurrentTeb trips -Warray-bounds) */
-    __asm__ volatile("mov %%gs:8,%0\n mov %%gs:16,%1" : "=r"(top), "=r"(limit));
-    if (sp<limit || sp>=top || top-sp>32768) top=sp+32768;
-    char where[MAX_PATH+64];
-    uintptr_t last=0;
-    int shown=0;
-    for (uintptr_t at=sp&~(uintptr_t)7; at<top && shown<24; at+=8) {
-        uint64_t value;
-        SIZE_T got=0;
-        if (!ReadProcessMemory(GetCurrentProcess(),(const void *)at,&value,sizeof(value),&got) || got!=sizeof(value)) break;
-        if (value==last || !executable_address((uintptr_t)value)) continue;
-        describe_address(where,sizeof(where),(uintptr_t)value);
-        fprintf(stderr,"  stack+0x%04" PRIxPTR " %s\n",at-sp,where);
-        last=value; ++shown;
-    }
-}
-/* user/crash.dmp (threads, modules, stacks and the memory they point at): a later crash can be
- * read with a debugger. dbghelp is loaded at start (not in a crashed process); the dump is
- * written by a helper thread that gets 15 s: a lock held by the faulting code (heap, loader)
- * then costs the dump, never a hung process. BB_NO_CRASH_DUMP=1: none. */
+/* user/crash.dmp (threads, modules, stacks and the memory they point at, no full memory: the
+ * guest maps gigabytes; about 2-5 MB): a player's crash can be read with a debugger. dbghelp is
+ * loaded at start (not in a crashed process); a helper thread writes the dump and gets 15 s, so
+ * a lock held by the faulting code (heap, loader) costs the dump, never a hung process.
+ * BB_NO_CRASH_DUMP=1: none. (Upstream 0.3.12, Jhojan Jimenez.) */
 typedef BOOL (WINAPI *MiniDumpWriteDumpFn)(HANDLE,DWORD,HANDLE,int,const void *,const void *,const void *);
 static MiniDumpWriteDumpFn crash_dump_write;
 static char crash_dump_path[MAX_PATH];
+/* MINIDUMP_EXCEPTION_INFORMATION is 4-byte packed (dbghelp.h, pshpack4): with natural alignment
+ * the pointer sits 4 bytes off and MiniDumpWriteDump fails. */
+#pragma pack(push,4)
 static struct { DWORD thread; EXCEPTION_POINTERS *pointers; BOOL client; } crash_exception;
+#pragma pack(pop)
 static void crash_dump_configure(const char *user) {
     if (getenv("BB_NO_CRASH_DUMP")) return;
     snprintf(crash_dump_path,sizeof(crash_dump_path),"%s\\crash.dmp",user);
@@ -278,8 +359,7 @@ static DWORD WINAPI crash_dump_thread(void *unused) {
     (void)unused;
     HANDLE file=CreateFileA(crash_dump_path,GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
     if (file==INVALID_HANDLE_VALUE) return 1;
-    /* MiniDumpWithIndirectlyReferencedMemory | WithUnloadedModules | WithProcessThreadData |
-     * WithThreadInfo: no full memory (the guest maps gigabytes). */
+    /* MiniDumpWithIndirectlyReferencedMemory | WithUnloadedModules | WithProcessThreadData | WithThreadInfo */
     const BOOL ok=crash_dump_write(GetCurrentProcess(),GetCurrentProcessId(),file,0x40|0x20|0x100|0x1000,&crash_exception,NULL,NULL);
     CloseHandle(file);
     return ok ? 0 : 2;
@@ -300,6 +380,7 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
     const CONTEXT *c=info->ContextRecord;
     char where[MAX_PATH+64];
     describe_address(where,sizeof(where),(uintptr_t)c->Rip);
+    /* The guest thread and fiber the fault ran on, or "host" (from upstream PR #743, marks-jhojan). */
     char thread[96];
     const char *guest=runtime_thread_name_here(), *fiber=runtime_fiber_name_here();
     if (fiber) snprintf(thread,sizeof(thread),"thread %lu '%s', fiber '%s'",GetCurrentThreadId(),guest ? guest : "?",fiber);
@@ -322,7 +403,57 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
                              isa_kind_name(isa_table->sites[site].kind));
         isa_rewrite_report(isa_table,stderr);
     }
-    if (gpu_enabled) bbgpu_dump_recent_checkpoints();
+    /* The code bytes around rip: shows a jump into the middle of an instruction or a stub. */
+    {
+        unsigned char code[64];
+        SIZE_T got=0;
+        if (ReadProcessMemory(GetCurrentProcess(),(void *)(uintptr_t)(c->Rip-48),code,sizeof(code),&got) && got==sizeof(code)) {
+            fprintf(stderr,"  code at rip-48:");
+            for (int i=0;i<64;++i) fprintf(stderr,"%s%02x",i==48?" |":" ",code[i]);
+            fprintf(stderr,"\n");
+        }
+    }
+    /* BB_FAULT_TABLE=1 (diagnosis, U1 EU 0x33972d: a bit-array pointer read from a 48-byte table
+     * entry was garbage under VRAM give-back stress, 2026-10-27): the chain the game followed
+     * (rsi+0x600 -> index at +0x118; [rbp-0x68]+0x10 -> entries; entry + 0x20 -> pointer). */
+    if (getenv("BB_FAULT_TABLE") && image && c->Rip-(uint64_t)(uintptr_t)image==0x33972d) {
+        uint64_t d=0,p=0,e=0; uint32_t idx=0; unsigned char entry[48]; SIZE_T got=0;
+        HANDLE self=GetCurrentProcess();
+        ReadProcessMemory(self,(void *)(uintptr_t)(c->Rsi+0x600),&d,8,&got);
+        ReadProcessMemory(self,(void *)(uintptr_t)(d+0x118),&idx,4,&got);
+        ReadProcessMemory(self,(void *)(uintptr_t)(c->Rbp-0x68),&p,8,&got);
+        ReadProcessMemory(self,(void *)(uintptr_t)(p+0x10),&e,8,&got);
+        const uint64_t at=e+(uint64_t)idx*48;
+        fprintf(stderr,"  Table: object %016llx index %u, table %016llx entries %016llx, entry %016llx:",
+                (unsigned long long)d,idx,(unsigned long long)p,(unsigned long long)e,(unsigned long long)at);
+        if (ReadProcessMemory(self,(void *)(uintptr_t)at,entry,sizeof(entry),&got) && got==sizeof(entry))
+            for (int i=0;i<48;++i) fprintf(stderr,"%s%02x",i%8?"":" ",entry[i]);
+        fprintf(stderr,"\n");
+    }
+    /* The stack words at rsp that point into code, guest or host (drivers, the port): a jump to a
+     * bad address leaves its caller's return address there, which the rbp chain below skips, and
+     * host code without frame pointers has no chain. Return address candidates, not a verified
+     * call chain; bounded by the thread's stack (fibers set the TEB's to their own). Host part
+     * from upstream 0.3.12 (Jhojan Jimenez). */
+    {
+        uintptr_t top, limit; /* NT_TIB StackBase, StackLimit */
+        __asm__ volatile("mov %%gs:8,%0\n mov %%gs:16,%1" : "=r"(top), "=r"(limit));
+        const uintptr_t sp=(uintptr_t)c->Rsp&~(uintptr_t)7;
+        if (sp<limit || sp>=top || top-sp>32768) top=sp+32768;
+        uint64_t last=0;
+        int shown=0;
+        for (uintptr_t at=sp; at<top && shown<24; at+=8) {
+            uint64_t word=0;
+            SIZE_T got=0;
+            if (!ReadProcessMemory(GetCurrentProcess(),(void *)at,&word,8,&got) || got!=8) break;
+            if (word==last) continue;
+            const int guest=image && word-(uint64_t)(uintptr_t)image<0x4000000;
+            if (!guest && !executable_address((uintptr_t)word)) continue;
+            describe_address(where,sizeof(where),(uintptr_t)word);
+            fprintf(stderr,"  [rsp+%#llx] %s\n",(unsigned long long)(at-(uintptr_t)c->Rsp),where);
+            last=word; ++shown;
+        }
+    }
     /* rbp chain (guest and host code keep frame pointers). */
     uintptr_t rbp=(uintptr_t)c->Rbp;
     for (int depth=0; depth<24 && rbp; ++depth) {
@@ -341,7 +472,6 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
             fprintf(stderr,"  [rsp] %s%s\n",where,executable_address((uintptr_t)slot) ? "" : " (not code)");
         }
     }
-    scan_stack((uintptr_t)c->Rsp);
     fflush(NULL);
     write_crash_dump(info);
     fflush(NULL);
@@ -411,12 +541,22 @@ static int emulate_movbe(CONTEXT *c) {
     InterlockedIncrement64(&movbe_emulated);
     return 1;
 }
+/* runtime_memory.c (declared here, beside its only caller): also retries a fault raised in a
+ * carve that ended before the handler ran, when the page now allows the access. */
+int runtime_memory_carve_retry(uintptr_t address, int access);
 static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
     const EXCEPTION_RECORD *record=info->ExceptionRecord;
     DWORD code=record->ExceptionCode;
     if (code==EXCEPTION_ACCESS_VIOLATION && record->NumberParameters>=2 &&
-        runtime_memory_wait_carve((uintptr_t)record->ExceptionInformation[1]))
+        runtime_memory_carve_retry((uintptr_t)record->ExceptionInformation[1],(int)record->ExceptionInformation[0]))
         return EXCEPTION_CONTINUE_EXECUTION; /* the page was briefly remapped (runtime_memory.c) */
+    if (code==EXCEPTION_ILLEGAL_INSTRUCTION && is_patched_rdtsc((uintptr_t)info->ContextRecord->Rip)) {
+        const uint64_t tsc=runtime_guest_tsc();
+        info->ContextRecord->Rax=(uint32_t)tsc;
+        info->ContextRecord->Rdx=tsc>>32;
+        info->ContextRecord->Rip+=2;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (code==EXCEPTION_ACCESS_VIOLATION && record->NumberParameters>=2) {
         /* GPU page tracking (write-protected guest pages) is resolved first. */
         if (gpu_enabled && bbgpu_handle_fault(info,(void *)record->ExceptionInformation[1])) {
@@ -650,6 +790,38 @@ typedef struct { volatile uint64_t calls, rdi, rsi, rdx, rcx, r8, r15; uint64_t 
 static GuestHook *guest_hooks;
 static size_t guest_hook_count;
 static uint64_t guest_image_size;
+uintptr_t runtime_image_base(void) { return (uintptr_t)image; }
+size_t runtime_image_size(void) { return (size_t)guest_image_size; }
+#ifdef _WIN32
+/* BB_KEEP_BYTES=offset=value,... (cheats.py, from BB_CHEATS and BB_UNLOCK_REWARDS): guest image bytes kept at a
+ * value (hex offsets), written every 100 ms: Naughty Dog's debug-menu switches ("No Reload", "One Hit Kills",
+ * "Give all Store Items", "Give All Movies") live in memory the games create and may reset; their menu is
+ * unreachable, so the runtime holds them. Offsets past the image are ignored. */
+static DWORD WINAPI keep_bytes_thread(void *argument) {
+    struct { uint64_t offset; unsigned char value; } keep[16];
+    int count=0;
+    for (const char *p=argument; p && *p && count<16; ) {
+        char *end; uint64_t offset=strtoull(p,&end,16);
+        if (*end!='=') break;
+        unsigned long value=strtoul(end+1,&end,0);
+        if (offset<guest_image_size) {
+            keep[count].offset=offset;
+            keep[count].value=(unsigned char)value;
+            ++count;
+        }
+        p=*end==',' ? end+1 : NULL;
+    }
+    printf("Debug switches kept set (cheats, unlock all rewards): %d\n", count);
+    for (;;) {
+        for (int i=0; i<count; ++i) {
+            volatile unsigned char *at=image+keep[i].offset;
+            if (*at!=keep[i].value) *at=keep[i].value;
+        }
+        Sleep(100);
+    }
+    return 0;
+}
+#endif
 /* A pointer argument into the image (or guest memory the tracker knows) shown as text. */
 static void print_hook_string(const char *name, uint64_t value) {
     const unsigned char *p=(const unsigned char *)(uintptr_t)value;
@@ -850,7 +1022,62 @@ static size_t find_pattern(Segment *segments, uint64_t ns, const char *pattern, 
 _Thread_local volatile uint64_t guest_callback_rsp;
 static void __attribute__((ms_abi)) set_guest_callback_rsp(uint64_t rsp) { guest_callback_rsp=rsp; }
 volatile int runtime_u3_game;           /* 1 once a U3 callback was installed: the U3 menus mark their selected row differently */
-uint64_t runtime_image_base(void) { return (uint64_t)(uintptr_t)image; }
+/* A thunk that calls `callback` (Microsoft x64: rdi, rsi, the image base, r14) with the guest's
+ * registers and flags kept, runs the `moved` bytes of position-independent instructions from `f`
+ * and jumps back; `f` jumps to it. 0 without thunk memory. */
+#define CALLBACK_THUNK_BYTES 16384 /* ~170 bytes per thunk (saves, red-zone step, xmm spills): about 90 hooks */
+static unsigned char *callback_thunks;
+static size_t callback_thunks_used;
+static int callback_thunk(unsigned char *f, size_t moved, const void *callback) {
+    if (!callback_thunks && !(callback_thunks=near_image_memory(CALLBACK_THUNK_BYTES))) {
+        printf("Callbacks: no thunk memory\n");
+        return 0;
+    }
+    if (callback_thunks_used+256>CALLBACK_THUNK_BYTES) {
+        printf("Callbacks: thunk memory full\n");
+        return 0;
+    }
+    unsigned char *t=callback_thunks+callback_thunks_used;
+    size_t k=0;
+    /* lea rsp, [rsp-0x80] (a hook inside a leaf function must not touch the 128 bytes below rsp
+     * it keeps locals in; after drakolordx7, upstream PR #396); pushfq; push rax rcx rdx r8-r11 rbx;
+     * mov rbx, rsp; and rsp, -16; sub rsp, 0xb0; mov [rsp+0x20], rbx (works at a function's start
+     * and inside it). The callback's 5th argument is rbx: the saved registers rbx r11 r10 r9 r8
+     * rdx rcx rax rflags (Umar-Qayyum-dev's raw mouse), then the 128-byte red-zone step, then (at
+     * a function's start) the return address: regs[9 + 16]. */
+    static const unsigned char save[]={0x48,0x8d,0x64,0x24,0x80,0x9c,0x50,0x51,0x52,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53,0x53,
+                                       0x48,0x89,0xe3,0x48,0x83,0xe4,0xf0,0x48,0x81,0xec,0xb0,0x00,0x00,0x00,
+                                       0x48,0x89,0x5c,0x24,0x20};
+    memcpy(t+k,save,sizeof(save)); k+=sizeof(save);
+    for (int x=0;x<8;++x) {                                     /* movdqu [rsp+0x30+16x], xmmx */
+        const uint32_t disp=0x30u+16u*(uint32_t)x;
+        t[k++]=0xf3; t[k++]=0x0f; t[k++]=0x7f; t[k++]=(unsigned char)(0x84|x<<3); t[k++]=0x24;
+        memcpy(t+k,&disp,4); k+=4;
+    }
+    t[k++]=0x48; t[k++]=0x89; t[k++]=0xf9;                      /* mov rcx, rdi */
+    t[k++]=0x48; t[k++]=0x89; t[k++]=0xf2;                      /* mov rdx, rsi */
+    const uintptr_t base=(uintptr_t)image, host=(uintptr_t)callback;
+    t[k++]=0x49; t[k++]=0xb8; memcpy(t+k,&base,8); k+=8;        /* movabs r8, image */
+    t[k++]=0x4d; t[k++]=0x89; t[k++]=0xf1;                      /* mov r9, r14 */
+    t[k++]=0x48; t[k++]=0xb8; memcpy(t+k,&host,8); k+=8;        /* movabs rax, callback */
+    t[k++]=0xff; t[k++]=0xd0;                                   /* call rax */
+    for (int x=0;x<8;++x) {                                     /* movdqu xmmx, [rsp+0x30+16x] */
+        const uint32_t disp=0x30u+16u*(uint32_t)x;
+        t[k++]=0xf3; t[k++]=0x0f; t[k++]=0x6f; t[k++]=(unsigned char)(0x84|x<<3); t[k++]=0x24;
+        memcpy(t+k,&disp,4); k+=4;
+    }
+    /* mov rsp, rbx; pop rbx r11-r8 rdx rcx rax; popfq; lea rsp, [rsp+0x80] */
+    static const unsigned char restore[]={0x48,0x89,0xdc,0x5b,0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,
+                                          0x5a,0x59,0x58,0x9d,0x48,0x8d,0xa4,0x24,0x80,0x00,0x00,0x00};
+    memcpy(t+k,restore,sizeof(restore)); k+=sizeof(restore);
+    memcpy(t+k,f,moved); k+=moved;                              /* the moved instructions */
+    int32_t back=(int32_t)((int64_t)(uintptr_t)(f+moved)-(int64_t)(uintptr_t)(t+k+5));
+    t[k++]=0xe9; memcpy(t+k,&back,4); k+=4;
+    int32_t to=(int32_t)((int64_t)(uintptr_t)t-(int64_t)(uintptr_t)(f+5));
+    f[0]=0xe9; memcpy(f+1,&to,4); memset(f+5,0x90,moved-5);
+    callback_thunks_used+=(k+15)&~(size_t)15;
+    return 1;
+}
 static void install_game_callbacks(Segment *segments, uint64_t ns, uint64_t image_size) {
     size_t count=0;
     const RuntimeGuestCallback *callbacks=runtime_guest_callbacks(&count);
@@ -860,7 +1087,7 @@ static void install_game_callbacks(Segment *segments, uint64_t ns, uint64_t imag
      * without a word, and 8 KiB of thunks about 25 hooks). */
     const size_t thunk_bytes=(count ? count : 1)*320;
     uint8_t installed[count ? count : 1];
-    uint64_t hook_offsets[count ? count : 1]; size_t hooks_done=0;
+    uint64_t hook_offsets[count ? count : 1], hook_ends[count ? count : 1]; size_t hooks_done=0;
     memset(installed,0,sizeof(installed));
     guest_image_size=image_size;
     /* A/B tests: BB_CALLBACKS=0 installs none, BB_CALLBACKS_SKIP=<text> none whose name contains the text */
@@ -878,9 +1105,32 @@ static void install_game_callbacks(Segment *segments, uint64_t ns, uint64_t imag
         for (size_t i=0;i<count;++i) verified[i]=!callbacks[i].pattern && callbacks[i].signature && AT_OFFSET(&callbacks[i]);
         runtime_guest_callbacks_verified(verified,count);
     }
+    /* A patch in two parts (a stub in a dead path, ", stub)", then the jump or call to it, ", jump)" or ", call)",
+     * the next entry): the jump goes in only after its stub did. */
+    int stub_in=0;
     for (size_t i=0;i<count;++i) {
         const RuntimeGuestCallback *c=&callbacks[i];
+        const int is_stub=strstr(c->name,", stub)")!=NULL;
+        const int needs_stub=strstr(c->name,", jump)")!=NULL || strstr(c->name,", call)")!=NULL;
+        if (is_stub) stub_in=0;
         if (skip && *skip && strstr(c->name,skip)) continue;
+        /* BB_SKIP_CALLBACKS=<text;text>: leave out the callbacks and patches whose name contains one of them (tests) */
+        const char *skip_list=getenv("BB_SKIP_CALLBACKS");
+        if (skip_list && *skip_list) {
+            char list[512];
+            snprintf(list,sizeof(list),"%s",skip_list);
+            int skipped=0;
+            for (char *tok=strtok(list,";"); tok; tok=strtok(NULL,";")) if (*tok && strstr(c->name,tok)) skipped=1;
+            if (skipped) { printf("Callbacks: %s SKIPPED (BB_SKIP_CALLBACKS)\n",c->name); continue; }
+        }
+        /* Single fixes with a switch of their own (name contains the text, the variable is 0: left out). */
+        static const struct { const char *text, *env; } switches[]={{"light ortho guard","BB_LIGHT_ORTHO_GUARD"}};
+        const char *switched_off=NULL;
+        for (size_t k=0;k<sizeof(switches)/sizeof(*switches);++k) {
+            const char *e=getenv(switches[k].env);
+            if (strstr(c->name,switches[k].text) && e && e[0]=='0') switched_off=switches[k].env;
+        }
+        if (switched_off) { printf("Callbacks: %s off (%s=0)\n",c->name,switched_off); continue; }
         if (!runtime_guest_callback_wanted(c,0)) continue;              /* switched off (launcher setting) */
         if ((is_u1 || getenv("BB_SKIP_U2_WIDGET")) && strstr(c->name,"U2 list widget")) continue;
         if (!runtime_u3_game && strstr(c->name,"U3 list widget")) continue;   /* only once an unmistakable U3 hook (the text probe) is in */
@@ -895,14 +1145,26 @@ static void install_game_callbacks(Segment *segments, uint64_t ns, uint64_t imag
             if (!c->signature || !AT_OFFSET(c)) continue;
             offset=c->offset;
         }
+        if (needs_stub && !stub_in) {
+            printf("Callbacks: %s at %#" PRIx64 " left out (its stub did not go in)\n",c->name,offset);
+            continue;
+        }
+        /* An earlier entry took this site, or bytes of it (drakolordx7's and Mevlock's hooks side by side):
+         * code already moved or patched there is not hooked again. */
+        const uint64_t end=offset+(c->moved>5 ? c->moved : 5);
         int hooked=0;
-        for (size_t j=0;j<hooks_done;++j) if (hook_offsets[j]==offset) hooked=1;
-        if (hooked) continue;                                          /* an earlier entry took this site */
-        hook_offsets[hooks_done++]=offset;
+        for (size_t j=0;j<hooks_done;++j) {
+            if (hook_offsets[j]==offset) hooked=1;
+            else if (offset<hook_ends[j] && hook_offsets[j]<end) hooked=2;
+        }
+        if (hooked==2) printf("Callbacks: %s at %#" PRIx64 " overlaps an earlier hook, not installed\n",c->name,offset);
+        if (hooked) continue;
+        hook_offsets[hooks_done]=offset; hook_ends[hooks_done++]=end;
         runtime_guest_callback_wanted(c,offset);
         if (!c->pattern && !strncmp(c->name,"U3 ",3)) runtime_u3_game=1;
         if (!c->callback) {
             memcpy(image+offset,c->patch,c->moved);
+            if (is_stub) stub_in=1;
             installed[i]=1;
             runtime_guest_callback_installed(c);
             printf("Callbacks: %s at %#" PRIx64 " (patch)\n",c->name,offset);
@@ -939,7 +1201,12 @@ static void install_game_callbacks(Segment *segments, uint64_t ns, uint64_t imag
         const uintptr_t base=(uintptr_t)image, host=(uintptr_t)c->callback;
         t[k++]=0x49; t[k++]=0xb8; memcpy(t+k,&base,8); k+=8;        /* movabs r8, image */
         t[k++]=0x4d; t[k++]=0x89; t[k++]=0xf1;                      /* mov r9, r14 */
-        t[k++]=0x48; t[k++]=0x89; t[k++]=0x5c; t[k++]=0x24; t[k++]=0x20; /* mov [rsp+0x20], rbx (regs) */
+        if (c->flat_regs) {                                          /* lea rax, [rbx+0x18]: from the saved rbx on (Mevlock's block) */
+            t[k++]=0x48; t[k++]=0x8d; t[k++]=0x43; t[k++]=0x18;
+            t[k++]=0x48; t[k++]=0x89; t[k++]=0x44; t[k++]=0x24; t[k++]=0x20; /* mov [rsp+0x20], rax (regs) */
+        } else {
+            t[k++]=0x48; t[k++]=0x89; t[k++]=0x5c; t[k++]=0x24; t[k++]=0x20; /* mov [rsp+0x20], rbx (regs) */
+        }
         t[k++]=0x48; t[k++]=0xb8; memcpy(t+k,&host,8); k+=8;        /* movabs rax, callback */
         t[k++]=0xff; t[k++]=0xd0;                                   /* call rax */
         for (int x=0;x<8;++x) {                                     /* movdqu xmmx, [rsp+0x30+16x] */
@@ -977,75 +1244,6 @@ static void install_game_callbacks(Segment *segments, uint64_t ns, uint64_t imag
         if (!seen && !ok && group) printf("Callbacks: %s not found\n",callbacks[i].name);
     }
     if (!any) printf("Callbacks: none of the known camera and pad code was found (unknown build?)\n");
-}
-/* A thunk that calls `callback` (Microsoft x64: rdi, rsi, the image base, r14) with the guest's
- * registers and flags kept, runs the `moved` bytes of position-independent instructions from `f`
- * and jumps back; `f` jumps to it. 0 without thunk memory. (Mevlock's helper, after
- * Umar-Qayyum-dev's job idle yield; the camera callbacks above build their own thunks.) */
-static unsigned char *callback_thunks;
-static size_t callback_thunks_used;
-static int callback_thunk(unsigned char *f, size_t moved, const void *callback) {
-    if (!callback_thunks && !(callback_thunks=near_image_memory(4096))) {
-        printf("Callbacks: no thunk memory\n");
-        return 0;
-    }
-    if (callback_thunks_used+256>4096) return 0;
-    unsigned char *t=callback_thunks+callback_thunks_used;
-    size_t k=0;
-    /* lea rsp, [rsp-0x80] (the red zone of a leaf function); pushfq; push rax rcx rdx r8-r11 rbx;
-     * mov rbx, rsp; and rsp, -16; sub rsp, 0xa0 (works at a function's start and inside it) */
-    static const unsigned char save[]={0x48,0x8d,0x64,0x24,0x80,0x9c,0x50,0x51,0x52,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53,0x53,
-                                       0x48,0x89,0xe3,0x48,0x83,0xe4,0xf0,0x48,0x81,0xec,0xa0,0x00,0x00,0x00};
-    memcpy(t+k,save,sizeof(save)); k+=sizeof(save);
-    for (int x=0;x<8;++x) {                                     /* movdqu [rsp+0x20+16x], xmmx */
-        const uint32_t disp=0x20u+16u*(uint32_t)x;
-        t[k++]=0xf3; t[k++]=0x0f; t[k++]=0x7f; t[k++]=(unsigned char)(0x84|x<<3); t[k++]=0x24;
-        memcpy(t+k,&disp,4); k+=4;
-    }
-    t[k++]=0x48; t[k++]=0x89; t[k++]=0xf9;                      /* mov rcx, rdi */
-    t[k++]=0x48; t[k++]=0x89; t[k++]=0xf2;                      /* mov rdx, rsi */
-    const uintptr_t base=(uintptr_t)image, host=(uintptr_t)callback;
-    t[k++]=0x49; t[k++]=0xb8; memcpy(t+k,&base,8); k+=8;        /* movabs r8, image */
-    t[k++]=0x4d; t[k++]=0x89; t[k++]=0xf1;                      /* mov r9, r14 */
-    t[k++]=0x48; t[k++]=0xb8; memcpy(t+k,&host,8); k+=8;        /* movabs rax, callback */
-    t[k++]=0xff; t[k++]=0xd0;                                   /* call rax */
-    for (int x=0;x<8;++x) {                                     /* movdqu xmmx, [rsp+0x20+16x] */
-        const uint32_t disp=0x20u+16u*(uint32_t)x;
-        t[k++]=0xf3; t[k++]=0x0f; t[k++]=0x6f; t[k++]=(unsigned char)(0x84|x<<3); t[k++]=0x24;
-        memcpy(t+k,&disp,4); k+=4;
-    }
-    /* mov rsp, rbx; pop rbx r11-r8 rdx rcx rax; popfq; lea rsp, [rsp+0x80] */
-    static const unsigned char restore[]={0x48,0x89,0xdc,0x5b,0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,
-                                          0x5a,0x59,0x58,0x9d,0x48,0x8d,0xa4,0x24,0x80,0x00,0x00,0x00};
-    memcpy(t+k,restore,sizeof(restore)); k+=sizeof(restore);
-    memcpy(t+k,f,moved); k+=moved;                              /* the moved instructions */
-    int32_t back=(int32_t)((int64_t)(uintptr_t)(f+moved)-(int64_t)(uintptr_t)(t+k+5));
-    t[k++]=0xe9; memcpy(t+k,&back,4); k+=4;
-    int32_t to=(int32_t)((int64_t)(uintptr_t)t-(int64_t)(uintptr_t)(f+5));
-    f[0]=0xe9; memcpy(f+1,&to,4); memset(f+5,0x90,moved-5);
-    callback_thunks_used+=(k+15)&~(size_t)15;
-    return 1;
-}
-/* The single offset of a byte pattern ("4d8d7001 74??", ?? = any byte) in the image: -1 none,
- * -2 several. */
-static int64_t find_masked(const char *hex, uint64_t size) {
-    unsigned char bytes[64], mask[64];
-    int n=0;
-    for (const char *p=hex; *p && n<64;) {
-        if (*p==' ') { ++p; continue; }
-        if (p[0]=='?') { bytes[n]=0; mask[n++]=0; p+=2; continue; }
-        unsigned v; sscanf(p,"%2x",&v); bytes[n]=(unsigned char)v; mask[n++]=1; p+=2;
-    }
-    int64_t found=-1;
-    for (uint64_t i=0; i+n<=size; ++i) {
-        if (image[i]!=bytes[0]) continue;
-        int k=1;
-        while (k<n && (!mask[k] || image[i+k]==bytes[k])) ++k;
-        if (k<n) continue;
-        if (found>=0) return -2; /* not unique */
-        found=(int64_t)i;
-    }
-    return found;
 }
 /* Render command contexts (ndgi): Begin and End are hooked to keep a per-thread flag, set while a
  * job worker has a context open (runtime_ndgi_open, cleared too when a fiber leaves the thread,
@@ -1107,6 +1305,72 @@ static void install_ndgi_hooks(uint64_t image_size) {
         printf("Render contexts: begin hook failed\n");
 }
 #endif
+/* Naughty Dog's job system: a worker with no job checks the queues again after a pause and only
+ * sleeps (scePthreadCondTimedwait) when a flag of the scheduler allows it, which it does not here:
+ * U2's museum, standing, 4-5 workers at 75-93 % CPU spun there on Umar's 4-core/8-thread PC
+ * (CPU at 98 %), and the game's main thread and the port's GPU threads got less of it. On the
+ * PS4 every worker has a core of its own. At the point both idle paths meet (mov r8, r14; cmp
+ * r13d, 3; ja; ...; rdtsc), found by its code in any version of the three games, the worker now
+ * yields its CPU to a thread that wants one (SwitchToThread: no wait when none does).
+ * BB_JOB_YIELD=0: off; BB_TOGGLE_FILE bit 61: off while running. */
+extern uint64_t runtime_disabled_optimizations;
+static void __attribute__((ms_abi)) job_idle_yield(uint64_t rdi, uint64_t rsi, uint64_t base,
+                                                   uint64_t r14) {
+    (void)rdi; (void)rsi; (void)base; (void)r14;
+    if (__atomic_load_n(&runtime_disabled_optimizations,__ATOMIC_RELAXED) & (UINT64_C(1)<<61)) return;
+#ifdef _WIN32
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+}
+/* Windows' Meltdown mitigation (kernel VA shadow, on Intel CPUs before about the 8th generation)
+ * makes every kernel call much dearer, and the idle workers call SwitchToThread thousands of times
+ * a second: an i7-7700K player's U3 (CPU-bound, ~1900 draws) ran ~50 FPS with the yield and ~55
+ * without it, while newer CPUs gain ~4 % from it (2026-10-26). */
+static int kernel_va_shadow_on(void) {
+#ifdef _WIN32
+    typedef LONG (WINAPI *QuerySystem)(ULONG,void *,ULONG,ULONG *);
+    const QuerySystem query=(QuerySystem)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"),"NtQuerySystemInformation");
+    ULONG flags=0;
+    /* SystemKernelVaShadowInformation (196): bit 0 = KvaShadowEnabled */
+    return query && query(196,&flags,sizeof(flags),NULL)>=0 && (flags&1);
+#else
+    return 0;
+#endif
+}
+static void install_job_idle_yield(uint64_t image_size) {
+    const char *env=getenv("BB_JOB_YIELD");
+    if (env && env[0]=='0') { printf("Job workers: idle ones do not yield (BB_JOB_YIELD=0)\n"); return; }
+    if (!(env && env[0]=='1') && kernel_va_shadow_on()) {
+        printf("Job workers: idle ones do not yield (kernel VA shadow on: kernel calls are slow; BB_JOB_YIELD=1 yields)\n");
+        return;
+    }
+    /* US / EU-Russian 1.02: mov r8,r14; cmp r13d,3; ja; mov rax,[r15]; mov rcx,[rax+r12*8+d32]; rdtsc.
+     * EU 1.02 (CUSA02343): the same with other registers: cmp r12d,3; mov rax,[r13]. */
+    static const struct { unsigned char head[7]; unsigned char tail[8]; size_t tail_len; } forms[]={
+        {{0x4d,0x89,0xf0,0x41,0x83,0xfd,0x03},{0x49,0x8b,0x07,0x4a,0x8b,0x8c,0xe0},7},
+        {{0x4d,0x89,0xf0,0x41,0x83,0xfc,0x03},{0x49,0x8b,0x45,0x00,0x4a,0x8b,0x8c,0xe0},8},
+    };
+    int hooked=0;
+    for (uint64_t at=0;at+32<=image_size;++at) {
+        const unsigned char *c=image+at;
+        if (c[0]!=0x4d) continue;
+        int form=-1;
+        for (int f=0;f<2 && form<0;++f) if (!memcmp(c,forms[f].head,7)) form=f;
+        if (form<0) continue;
+        size_t j=7;
+        if (c[j]==0x0f && c[j+1]==0x87) j+=6;       /* ja rel32 */
+        else if (c[j]==0x77) j+=2;                  /* ja rel8 */
+        else continue;
+        const size_t tl=forms[form].tail_len;
+        if (memcmp(c+j,forms[form].tail,tl) || c[j+tl+4]!=0x0f || c[j+tl+5]!=0x31) continue;
+        if (!callback_thunk(image+at,sizeof(forms[form].head),(const void *)job_idle_yield)) break;
+        printf("Job workers: the idle check at %#" PRIx64 " yields the CPU\n",at);
+        ++hooked;
+    }
+    if (!hooked) printf("Job workers: idle check not found\n");
+}
 /* Naughty Dog's FrameBegin (ndlib/render/fg-draw-mgr.cpp) asserts that the frame it recycles,
  * three back, has its GPU end-of-pipe tick (set by the game's EOP interrupt handler). It never
  * waits: on PS4 the GPU always keeps up. Here the GPU side can fall behind (shaders building on a
@@ -1158,170 +1422,432 @@ static void patch_eop_tick_wait(uint64_t image_size) {
     }
     if (!patched) printf("Frame pacing: EOP tick check not found\n");
 }
-/* The single offset in the image where a byte pattern ("4d8d7001 74??", ?? = any byte) occurs,
- * else -1 (none or several). */
-static int64_t find_unique_pattern(uint64_t image_size, const char *pattern) {
+/* U1 without the collection menu (BB_SKIP_COLLECTION_MENU=1, the launcher's Drake's Fortune card).
+ * eboot.bin holds the collection's front end and U1 in one menu host (menuhost.cpp). After the
+ * logos a menu callback (image+0x65d540) opens the collection's front end (host mode 0, its title
+ * page: image+0x14b0b0); the carousel's U1 card later opens U1's (mode 1: image+0x14ae00). Its
+ * final jump goes through a thunk that takes U1's front end the first time, so the collection's
+ * title never shows; later calls open the collection as before. */
+/* BB_TIME_SCALE (runtime_kernel.c) slows the clocks the guest reads through the kernel; U2 and U3
+ * also read the TSC themselves. Their rdtsc instructions become ud2 (same length) and the fault
+ * handler returns the scaled TSC (vectored_fault). All sites of a list must match, else nothing
+ * is patched. */
+#include "u2_rdtsc_sites.h"
+#include "u3_rdtsc_sites.h"
+#include "u2_us_rdtsc_sites.h"
+#include "u3_us_rdtsc_sites.h"
+static const uint32_t *rdtsc_sites;
+static size_t rdtsc_count;
+uint64_t runtime_guest_tsc(void);
+int runtime_time_scaled(void);
+static int rdtsc_patched;
+void runtime_patch_ultrawide(unsigned char *code, uint64_t size, uint64_t image_end);
+void runtime_patch_resolution(unsigned char *code, uint64_t size, uint64_t image_end);
+static void patch_rdtsc(uint64_t image_size) {
+#ifndef _WIN32
+    (void)image_size;
+    return; /* the ud2 handler is in the Windows exception handler only */
+#endif
+    if (!runtime_time_scaled()) return;
+    static const struct { const uint32_t *sites; size_t count; } lists[]={
+        {u3_rdtsc_sites,sizeof(u3_rdtsc_sites)/sizeof(u3_rdtsc_sites[0])},
+        {u2_rdtsc_sites,sizeof(u2_rdtsc_sites)/sizeof(u2_rdtsc_sites[0])},
+        {u2_us_rdtsc_sites,sizeof(u2_us_rdtsc_sites)/sizeof(u2_us_rdtsc_sites[0])},
+        {u3_us_rdtsc_sites,sizeof(u3_us_rdtsc_sites)/sizeof(u3_us_rdtsc_sites[0])},
+    };
+    for (size_t l=0;l<sizeof(lists)/sizeof(lists[0]) && !rdtsc_sites;++l) {
+        size_t i=0;
+        while (i<lists[l].count) {
+            const uint32_t at=lists[l].sites[i];
+            if (at+2>image_size || image[at]!=0x0f || image[at+1]!=0x31) break;
+            ++i;
+        }
+        if (i==lists[l].count) { rdtsc_sites=lists[l].sites; rdtsc_count=lists[l].count; }
+    }
+    if (!rdtsc_sites) {
+        printf("Time scale: this game's rdtsc sites are not known, its own TSC reads stay unscaled\n");
+        return;
+    }
+    for (size_t i=0;i<rdtsc_count;++i) image[rdtsc_sites[i]+1]=0x0b; /* 0f 31 rdtsc -> 0f 0b ud2 */
+    rdtsc_patched=1;
+    printf("Time scale: %zu rdtsc instructions in the game scaled\n",rdtsc_count);
+}
+static int is_patched_rdtsc(uintptr_t rip) {
+    if (!rdtsc_patched || !image || rip<(uintptr_t)image) return 0;
+    const uint64_t off=rip-(uintptr_t)image;
+    size_t lo=0, hi=rdtsc_count;
+    while (lo<hi) {
+        size_t mid=(lo+hi)/2;
+        if (rdtsc_sites[mid]<off) lo=mid+1; else hi=mid;
+    }
+    return lo<rdtsc_count && rdtsc_sites[lo]==off;
+}
+
+static int64_t find_masked(const char *hex, uint64_t size);
+static void patch_collection_skip(uint64_t image_size) {
+    const char *skip=getenv("BB_SKIP_COLLECTION_MENU");
+    if (!skip || skip[0]!='1') return;
+    /* The menu callback, found by its code: push rbp; mov rbp, rsp; lea rax, [rip + ...];
+     * cmp byte [rax + 0x39c0], 0; je; mov rax, [rdi]; pop rbp; jmp [rax + 0x90]; call ...;
+     * mov rdi, rax; pop rbp; jmp (the collection). EU 1.02: image+0x65d540 (collection 0x14b0b0,
+     * U1 0x14ae00); US 1.02 (CUSA02320, as CUSA02344): image+0x6734a0 (0x14b570, 0x14b2c0). U1's
+     * front end is 0x2b0 bytes before the collection's in both. */
+    static const char decide[]="55 48 89 e5 48 8d 05 ?? ?? ?? ?? 80 b8 c0 39 00 00 00 74 0a 48 8b 07 5d ff a0 90 00 00 00 "
+                               "e8 ?? ?? ?? ?? 48 89 c7 5d e9 ?? ?? ?? ??";
+    static const unsigned char open_u1[]={
+        0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x78,0x49,0x89,0xfd,
+    };
+    const int64_t at=find_masked(decide,image_size);
+    uint64_t jump=0, collection=0, u1=0;
+    if (at>=0) {
+        int32_t to;
+        jump=(uint64_t)at+44-5;
+        memcpy(&to,image+jump+1,4);
+        collection=jump+5+(uint64_t)(int64_t)to;
+        u1=collection-0x2b0;
+    }
+    if (at<0 || collection<0x2b0 || collection>=image_size || memcmp(image+u1,open_u1,sizeof(open_u1))) {
+        printf("Collection menu: not found, the menu stays\n");
+        return;
+    }
+    unsigned char *t=near_image_memory(64);
+    if (!t) { printf("Collection menu: no thunk memory, the menu stays\n"); return; }
+    unsigned char *flag=t+32;
+    size_t k=0;
+    int32_t rel;
+    t[k++]=0x80; t[k++]=0x3d; rel=(int32_t)(flag-(t+k+5)); memcpy(t+k,&rel,4); k+=4; t[k++]=0x00; /* cmp byte [flag], 0 */
+    t[k++]=0x74; t[k++]=12;                                                                         /* je collection */
+    t[k++]=0xc6; t[k++]=0x05; rel=(int32_t)(flag-(t+k+5)); memcpy(t+k,&rel,4); k+=4; t[k++]=0x00; /* mov byte [flag], 0 */
+    t[k++]=0xe9; rel=(int32_t)((int64_t)(uintptr_t)(image+u1)-(int64_t)(uintptr_t)(t+k+4)); memcpy(t+k,&rel,4); k+=4;
+    t[k++]=0xe9; rel=(int32_t)((int64_t)(uintptr_t)(image+collection)-(int64_t)(uintptr_t)(t+k+4)); memcpy(t+k,&rel,4); k+=4;
+    *flag=1;
+    rel=(int32_t)((int64_t)(uintptr_t)t-(int64_t)(uintptr_t)(image+jump+5));
+    memcpy(image+jump+1,&rel,4);
+    printf("Collection menu: skipped once, U1's front end opens first\n");
+}
+/* Every chapter in Chapter Select and Brutal from the start (BB_UNLOCK_CHAPTERS=1, all three
+ * games). From BilalReloaded's Uncharted port (tools/probe_uncharted.py UNLOCK_PATCHES,
+ * GPL-2.0-or-later, made for CUSA02344 1.02); the EU release keeps the same code with other field
+ * offsets and two copies of it. The games keep Bluepoint's tweak flags "Crushing", "Brutal" and
+ * "Chapter Select" unlocked by default as three bytes; a constructor clears them (mov byte
+ * [rbx+F],1 / [rbx+F+1],0 / [rbx+F+2],0) and the tweak table read fills Crushing and Chapter
+ * Select (U2/U3: setne from [rax] and [rax+4]; U1: bytes [rax] and [rax+1]). Chapter Select is
+ * now set where the table is read, Brutal where it is cleared. Saves are not touched. */
+static int patch_unlock_one(int64_t at, unsigned field) {
+    /* Brutal: mov byte [rbx+field-1], 0 just after mov byte [rbx+field-2], 1 before the read. */
+    for (int64_t b=at-0x100; b<at; ++b) {
+        if (b<0 || image[b]!=0xc6 || image[b+1]!=0x83) continue;
+        uint32_t f0, f1;
+        memcpy(&f0,image+b+2,4); memcpy(&f1,image+b+9,4);
+        if (f0==field-2 && image[b+6]==1 && image[b+7]==0xc6 && image[b+8]==0x83 && f1==field-1 && image[b+13]==0) {
+            image[b+13]=1;
+            return 1;
+        }
+    }
+    return 0;
+}
+/* Uncharted 1 (EU and US 1.02): the rigid-body integrator holds still any body slower than "Sticky Speed
+ * (nothing-moves speed)" or "Sticky Omega (nothing-rotates omega)", both 0.1 (EU 0x988674 / 0x988670, the game's own
+ * names). A body at rest gains g*dt per step: 0.16 m/s at 60 FPS gets it moving, 0.07 m/s at 144 FPS does not, so
+ * above 60 FPS bodies that should tip or drop off a ledge stay put and fall asleep (jet ski river barrels hanging in
+ * mid-air). The world step (EU 0x235350, dt in xmm0) scales both thresholds by min(1, 60*dt), so every step behaves
+ * as at 60 FPS. BB_U1_STICKY=0 keeps the game's values.
+ * The same step also scales "Max Stop Frames" (10) and "Max Crawl Frames" (30): a body that stays that slow for that many
+ * steps comes to rest (step counters at body+0x136 / +0x138), 0.17 s / 0.5 s at 60 FPS but 0.07 s / 0.21 s at 144, so
+ * objects and ragdolls settled early. They become N / min(1, 60*dt) steps, the same time at any rate. BB_U1_SETTLE=0:
+ * the game's counts. */
+static float *u1_sticky_omega, *u1_sticky_speed, u1_sticky_omega0, u1_sticky_speed0;
+static uint32_t *u1_settle_stop, *u1_settle_crawl, u1_settle_stop0, u1_settle_crawl0;
+/* "Artificial Damping V" / "W" (0.9998) multiply the velocities every step: 0.9998^(60*dt) per step is the 60 FPS loss
+ * per second at any rate. BB_U1_DAMPING=0: the game's factors. */
+static float *u1_damp_v, *u1_damp_w, u1_damp_v0, u1_damp_w0;
+static ABI void u1_sticky_step(float dt) {
+    if (!(dt>0.0f)) return;
+    const float scale=dt*60.0f<1.0f ? dt*60.0f : 1.0f;
+    if (u1_sticky_omega) {
+        *u1_sticky_omega=u1_sticky_omega0*scale;
+        *u1_sticky_speed=u1_sticky_speed0*scale;
+    }
+    if (u1_settle_stop) {
+        *u1_settle_stop=(uint32_t)((float)u1_settle_stop0/scale+0.5f);
+        *u1_settle_crawl=(uint32_t)((float)u1_settle_crawl0/scale+0.5f);
+    }
+    if (u1_damp_w) {
+        *u1_damp_v=powf(u1_damp_v0,scale);
+        *u1_damp_w=powf(u1_damp_w0,scale);
+    }
+}
+static void patch_u1_sticky(uint64_t image_size) {
+    const char *env=getenv("BB_U1_STICKY"), *settle_env=getenv("BB_U1_SETTLE"), *damping_env=getenv("BB_U1_DAMPING");
+    const int sticky=!(env && env[0]=='0'), settle=!(settle_env && settle_env[0]=='0'),
+              damping=!(damping_env && damping_env[0]=='0');
+    if (!sticky && !settle && !damping) return;
+    /* push rbp; mov rbp,rsp; push r14 | push rbx; sub rsp,0x10; mov r14,rsi; vmovss [rbp-0x14],xmm0; mov rbx,rdi;
+     * mov dword [rbx+0x14eb4],0 */
+    const int64_t at=find_masked("554889e5 4156 53 4883ec10 4989f6 c5fa1145ec 4889fb c783b44e010000000000",image_size);
+    if (at<0) return; /* not Uncharted 1 */
+    /* the integrator's tests: vaddss; lea rax,[omega]; vucomiss xmm0,[rax]; jae; mov qword [r15],0 and
+     * vmulss xmm3,xmm3,xmm3; vmulss xmm2,xmm2,xmm3; lea rax,[speed]; vmovss xmm3,[rax]; vmulss xmm3,xmm3,xmm3 */
+    const int64_t o=find_masked("c5f258c0 488d05???????? c5f82e00 73?? 49c70700000000",image_size);
+    const int64_t v=find_masked("c5e259db c5ea59d3 488d05???????? c5fa1018 c5e259db",image_size);
+    /* the settle test: movzx eax,word [rcx+0x136]; lea rdx,[stop]; cmp eax,[rdx]; ja; movzx eax,word [rcx+0x138];
+     * lea rcx,[crawl]; cmp eax,[rcx]; ja (EU 0x1c7b63, US 0x1c80d3) */
+    const int64_t c=find_masked("0fb78136010000 488d15???????? 3b02 77?? 0fb78138010000 488d0d???????? 3b01 77",image_size);
+    /* the artificial damping: vmovss xmm4,[rbp-0x2c]; lea rsi,[W]; vmulss xmm2,xmm4,[rsi] (EU 0x1c1e20, US 0x1c2390)
+     * and lea rsi,[V]; vmulss xmm2,xmm4,[rsi]; vmulss xmm0,xmm0,xmm2 (EU 0x1c1e50, US 0x1c23c0) */
+    const int64_t dw=find_masked("c5fa1065d4 488d35???????? c5da5916",image_size);
+    const int64_t dv=find_masked("488d35???????? c5da5916 c5fa59c2",image_size);
+    unsigned char *t=near_image_memory(512);
+    int32_t d;
+    if (damping && dw>=0 && dv>=0) {
+        memcpy(&d,image+dw+8,4); u1_damp_w=(float *)(image+dw+12+d);
+        memcpy(&d,image+dv+3,4); u1_damp_v=(float *)(image+dv+7+d);
+        u1_damp_w0=*u1_damp_w; u1_damp_v0=*u1_damp_v;
+        if (!(u1_damp_w0>0.9f && u1_damp_w0<=1.0f && u1_damp_v0>0.9f && u1_damp_v0<=1.0f)) u1_damp_w=NULL;
+    }
+    if (damping && !u1_damp_w) printf("U1 physics: artificial damping not found, not scaled\n");
+    if (sticky && o>=0 && v>=0) {
+        memcpy(&d,image+o+7,4); u1_sticky_omega=(float *)(image+o+11+d);
+        memcpy(&d,image+v+11,4); u1_sticky_speed=(float *)(image+v+15+d);
+        u1_sticky_omega0=*u1_sticky_omega; u1_sticky_speed0=*u1_sticky_speed;
+    } else if (sticky) {
+        printf("U1 physics: sticky thresholds not found, not scaled\n");
+    }
+    if (settle && c>=0) {
+        memcpy(&d,image+c+10,4); u1_settle_stop=(uint32_t *)(image+c+14+d);
+        memcpy(&d,image+c+28,4); u1_settle_crawl=(uint32_t *)(image+c+32+d);
+        u1_settle_stop0=*u1_settle_stop; u1_settle_crawl0=*u1_settle_crawl;
+        if (!u1_settle_stop0 || !u1_settle_crawl0 || u1_settle_stop0>1000 || u1_settle_crawl0>1000) u1_settle_stop=NULL;
+    }
+    if (settle && !u1_settle_stop) printf("U1 physics: settle frame counts not found, not scaled\n");
+    if ((!u1_sticky_omega && !u1_settle_stop && !u1_damp_w) || !t) return;
+    unsigned char *p=image+at;
+    size_t k=0;
+    static const unsigned char save[]={0x57,0x56,0x50,0x51,0x52,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53}; /* push rdi rsi rax rcx rdx r8-r11 */
+    memcpy(t+k,save,sizeof(save)); k+=sizeof(save);
+    /* The world step's float arguments (dt in xmm0, read right after the prologue) and every other XMM register are
+     * live here and caller-saved for u1_sticky_step: sub rsp,0x100; movdqu [rsp+16*n],xmmN for N = 0..15 (13 pushes
+     * on the entry's rsp-8 leave rsp 16-byte aligned). */
+    static const unsigned char sub_rsp[]={0x48,0x81,0xec,0x00,0x01,0x00,0x00}, add_rsp[]={0x48,0x81,0xc4,0x00,0x01,0x00,0x00};
+    memcpy(t+k,sub_rsp,sizeof(sub_rsp)); k+=sizeof(sub_rsp);
+    for (int n=0;n<16;++n) {
+        const int32_t disp=n*16;
+        t[k++]=0xf3; if (n>=8) t[k++]=0x44; t[k++]=0x0f; t[k++]=0x7f;  /* movdqu [rsp+disp32], xmmN */
+        t[k++]=(unsigned char)(0x84|((n&7)<<3)); t[k++]=0x24; memcpy(t+k,&disp,4); k+=4;
+    }
+    const uintptr_t host=(uintptr_t)u1_sticky_step;
+    t[k++]=0x48; t[k++]=0xb8; memcpy(t+k,&host,8); k+=8; /* movabs rax, u1_sticky_step */
+    t[k++]=0xff; t[k++]=0xd0;                            /* call rax: u1_sticky_step(xmm0) */
+    for (int n=0;n<16;++n) {
+        const int32_t disp=n*16;
+        t[k++]=0xf3; if (n>=8) t[k++]=0x44; t[k++]=0x0f; t[k++]=0x6f;  /* movdqu xmmN, [rsp+disp32] */
+        t[k++]=(unsigned char)(0x84|((n&7)<<3)); t[k++]=0x24; memcpy(t+k,&disp,4); k+=4;
+    }
+    memcpy(t+k,add_rsp,sizeof(add_rsp)); k+=sizeof(add_rsp);
+    static const unsigned char restore[]={0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5a,0x59,0x58,0x5e,0x5f};
+    memcpy(t+k,restore,sizeof(restore)); k+=sizeof(restore);
+    memcpy(t+k,p,6); k+=6;                               /* push rbp; mov rbp,rsp; push r14 */
+    const uint64_t back=(uint64_t)(uintptr_t)(p+6);
+    t[k++]=0xff; t[k++]=0x25; memset(t+k,0,4); k+=4; memcpy(t+k,&back,8); k+=8; /* jmp [rip]: p+6 */
+    const int32_t to=(int32_t)((int64_t)(uintptr_t)t-(int64_t)(uintptr_t)(p+5));
+    p[0]=0xe9; memcpy(p+1,&to,4); p[5]=0x90;
+    if (u1_sticky_omega)
+        printf("U1 physics: sticky speed %.3f and omega %.3f scale with the step (world step %#" PRIx64 ")\n",
+               u1_sticky_speed0,u1_sticky_omega0,(uint64_t)at);
+    if (u1_settle_stop)
+        printf("U1 physics: bodies settle after %u / %u steps at 60 FPS, the same time at any rate (counts at %#" PRIx64 ")\n",
+               u1_settle_stop0,u1_settle_crawl0,(uint64_t)c);
+    if (u1_damp_w)
+        printf("U1 physics: artificial damping %.4f / %.4f per 60 FPS step, the same loss per second at any rate\n",
+               u1_damp_v0,u1_damp_w0);
+}
+static void patch_unlock_chapters(uint64_t image_size) {
+    const char *on=getenv("BB_UNLOCK_CHAPTERS");
+    if (!on || on[0]!='1') return;
+    int chapters=0, brutal=0;
+    for (uint64_t i=0; i+27<=image_size; ++i) {
+        const unsigned char *p=image+i;
+        uint32_t field;
+        /* U2/U3: cmp dword [rax],0; setne [rbx+F-2]; cmp dword [rax+4],0; setne [rbx+F] */
+        if (p[0]==0x83 && p[1]==0x38 && p[2]==0 && p[3]==0x0f && p[4]==0x95 && p[5]==0x83 &&
+            !memcmp(p+10,"\x83\x78\x04\x00\x0f\x95\x83",7)) {
+            memcpy(&field,p+17,4);
+            uint32_t crushing; memcpy(&crushing,p+6,4);
+            if (crushing+2!=field) continue;
+            static const unsigned char set[11]={0xc6,0x83,0,0,0,0,1,0x0f,0x1f,0x40,0x00};
+            unsigned char *q=image+i+10;
+            memcpy(q,set,11); memcpy(q+2,&field,4);
+            ++chapters; brutal+=patch_unlock_one((int64_t)i,field);
+            continue;
+        }
+        /* U1: test rax,rax; je +0x11; mov cl,[rax]; mov [rbx+F-2],cl; mov al,[rax+1]; mov [rbx+F],al */
+        if (p[0]==0x48 && p[1]==0x85 && p[2]==0xc0 && p[3]==0x74 && p[4]==0x11 && p[5]==0x8a && p[6]==0x08 &&
+            p[7]==0x88 && p[8]==0x8b && !memcmp(p+13,"\x8a\x40\x01\x88\x83",5)) {
+            memcpy(&field,p+18,4);
+            uint32_t crushing; memcpy(&crushing,p+9,4);
+            if (crushing+2!=field) continue;
+            unsigned char *q=image+i+13;
+            q[0]=0xc6; q[1]=0x83; memcpy(q+2,&field,4); q[6]=1; q[7]=0x66; q[8]=0x90;
+            ++chapters; brutal+=patch_unlock_one((int64_t)i,field);
+        }
+    }
+    printf("Unlock all chapters: %d chapter select and %d Brutal flags set\n",chapters,brutal);
+}
+/* Idle job workers sleep (all three games). From BilalReloaded's Uncharted port
+ * (github.com/bc160201983/Uncharted-The-Nathan-Drake-Collection-PC-port, GPL-2.0-or-later,
+ * tools/probe_uncharted.py JOB_SLEEP_PATCHES, made for CUSA02344 1.02), with the EU release's
+ * encodings (CUSA02343 1.02: other registers, short jumps) added. The engine's six job worker
+ * threads spin on their queues unless the job manager's sleep flag (byte +0x59, the
+ * engine's own SetSleepMode) is set; with it, an idle worker waits on the manager's condition
+ * variable after 1000 spins (10 ms timeout) and each job submission wakes them. On the PS4 every
+ * worker owns a core and the flag stays off; on a PC the spinning workers take cores from the
+ * GPU command thread. The flag is treated as set in the worker loop, its re-check before
+ * waiting and the submission path: all three or none. BB_JOB_SLEEP=0 keeps the original. */
+struct masked_pattern { const char *hex; int at; int len; const unsigned char *with; };
+static int64_t find_masked(const char *hex, uint64_t size) {
     unsigned char bytes[64], mask[64];
-    size_t n=0;
-    for (const char *p=pattern;*p && n<sizeof(bytes);) {
+    int n=0;
+    for (const char *p=hex; *p && n<64;) {
         if (*p==' ') { ++p; continue; }
-        mask[n]=p[0]!='?';
-        bytes[n]=mask[n] ? (unsigned char)strtoul((char[]){p[0],p[1],0},NULL,16) : 0;
-        ++n;
-        p+=2;
+        if (p[0]=='?') { bytes[n]=0; mask[n++]=0; p+=2; continue; }
+        unsigned v; sscanf(p,"%2x",&v); bytes[n]=(unsigned char)v; mask[n++]=1; p+=2;
     }
     int64_t found=-1;
-    for (uint64_t at=0;at+n<=image_size;++at) {
-        if (image[at]!=bytes[0]) continue;
-        size_t i=1;
-        while (i<n && (!mask[i] || image[at+i]==bytes[i])) ++i;
-        if (i<n) continue;
-        if (found>=0) return -1;
-        found=(int64_t)at;
+    for (uint64_t i=0; i+n<=size; ++i) {
+        if (image[i]!=bytes[0]) continue;
+        int k=1;
+        while (k<n && (!mask[k] || image[i+k]==bytes[k])) ++k;
+        if (k<n) continue;
+        if (found>=0) return -2; /* not unique */
+        found=(int64_t)i;
     }
     return found;
 }
-/* Naughty Dog's job manager (all three games): the six NdJobWorkerThreads spin on their queues
- * with `pause` unless the manager's sleep flag (byte +0x59, set by its own SetSleepMode) is on.
- * With it on, an idle worker waits on the manager's condition variable after 1000 spins (10 ms
- * timeout) and every job submission wakes them. On the PS4 each worker owns a core and the flag
- * stays off; on a 4-core CPU (Steam Deck) the spinning workers starve the GPU command thread.
- * The flag is treated as on in the worker loop, in its re-check before waiting and in the submit
- * path: all three or none. Found by BilalReloaded
- * (github.com/bc160201983/Uncharted-The-Nathan-Drake-Collection-PC-port, JOB_SLEEP_PATCHES in
- * tools/probe_uncharted.py) on 01.09. The retail 01.02 (the EU dump) has the same three sites:
- * its worker loop is identical, but its re-check loads the manager through r13 (not r15) and its
- * submit path tests rdi and jumps with a short je. A build that matches no set keeps spinning.
- * BB_JOB_SLEEP=0 keeps the spinning workers. */
+/* Sticky wake-ups (docs/investigations/sticky_wakeups.md). An idle worker checks the job queues,
+ * then takes the job manager's mutex and waits on its condition variable; a job submitted between
+ * the check and the wait signalled nobody, and the worker slept the whole timeout with work queued
+ * (a frame's work a frame late: U3's flashlight light missing for a frame). Both the submission's
+ * signal and the worker's wait run with the manager's mutex held: the signal now also sets a flag,
+ * and a worker about to wait while it is set clears it and returns at once instead (a spurious
+ * wake-up, which the worker loop allows: it looks at the queues again). */
+static volatile unsigned char job_signal_pending;
+static int install_job_sticky(int64_t recheck, int64_t submission) {
+    /* The wait: the first call after the re-check (mov rsi, rax; call at +0x19). The signal: EU, the
+     * call after "add rsi, 0x60" (rsi = the mutex at +0x60, rdi = the condition at +0x80), +0x22;
+     * US 1.02 (as CUSA02344), the call after "sub rdi, -0x80" (rdi = the condition), +0x9c, past the
+     * lock's inlined error checks. */
+    int64_t wait_call=-1, signal_call=-1;
+    for (int64_t o=recheck+6;o<recheck+48;++o) if (image[o]==0xe8) { wait_call=o; break; }
+    for (int64_t o=submission+6;o<submission+0x100;++o)
+        if (!memcmp(image+o,"\x48\x83\xc6\x60\xe8",5) || !memcmp(image+o,"\x48\x83\xef\x80\xe8",5)) { signal_call=o+4; break; }
+    if (wait_call<0 || signal_call<0) {
+        printf("Job workers: sticky wake-ups not installed (%s call not found)\n",wait_call<0 ? "wait" : "signal");
+        return 0;
+    }
+    unsigned char *t=near_image_memory(64);
+    if (!t) { printf("Job workers: sticky wake-ups not installed (no thunk memory)\n"); return 0; }
+    int32_t rel;
+    memcpy(&rel,image+wait_call+1,4);
+    const uint64_t wait_fn=(uint64_t)(uintptr_t)(image+wait_call+5+rel);
+    memcpy(&rel,image+signal_call+1,4);
+    const uint64_t signal_fn=(uint64_t)(uintptr_t)(image+signal_call+5+rel);
+    const uint64_t flag=(uint64_t)(uintptr_t)&job_signal_pending;
+    size_t k=0;
+    /* wait: mov rax, &flag; xor ecx, ecx; xchg [rax], cl; test cl, cl; jz +3; xor eax, eax; ret;
+     * jmp [rip] wait */
+    unsigned char *wait_stub=t+k;
+    t[k++]=0x48; t[k++]=0xb8; memcpy(t+k,&flag,8); k+=8;
+    t[k++]=0x31; t[k++]=0xc9; t[k++]=0x86; t[k++]=0x08; t[k++]=0x84; t[k++]=0xc9;
+    t[k++]=0x74; t[k++]=0x03; t[k++]=0x31; t[k++]=0xc0; t[k++]=0xc3;
+    t[k++]=0xff; t[k++]=0x25; memset(t+k,0,4); k+=4; memcpy(t+k,&wait_fn,8); k+=8;
+    /* signal: mov rax, &flag; mov byte [rax], 1; jmp [rip] signal */
+    unsigned char *signal_stub=t+k;
+    t[k++]=0x48; t[k++]=0xb8; memcpy(t+k,&flag,8); k+=8;
+    t[k++]=0xc6; t[k++]=0x00; t[k++]=0x01;
+    t[k++]=0xff; t[k++]=0x25; memset(t+k,0,4); k+=4; memcpy(t+k,&signal_fn,8); k+=8;
+    rel=(int32_t)((int64_t)(uintptr_t)wait_stub-(int64_t)(uintptr_t)(image+wait_call+5));
+    memcpy(image+wait_call+1,&rel,4);
+    rel=(int32_t)((int64_t)(uintptr_t)signal_stub-(int64_t)(uintptr_t)(image+signal_call+5));
+    memcpy(image+signal_call+1,&rel,4);
+    printf("Job workers: sticky wake-ups (wait call 0x%" PRIx64 ", signal call 0x%" PRIx64 ")\n",
+           (uint64_t)wait_call,(uint64_t)signal_call);
+    return 1;
+}
 static void patch_job_sleep(uint64_t image_size) {
     const char *env=getenv("BB_JOB_SLEEP");
-    if (env && env[0]=='0') { printf("Job workers: spin while idle (BB_JOB_SLEEP=0)\n"); return; }
+    if (env && env[0]=='0') { printf("Job workers: idle ones spin (BB_JOB_SLEEP=0)\n"); return; }
+    /* Sleeping workers make the camera judder: U1-U3 run their camera and pad work in jobs, and
+     * the main thread waits for each job phase, so a frame's work starts late by a varying
+     * amount and the game, which times frames with the real clock, turns the camera unevenly per
+     * shown frame (a steady turn: every ~4th frame a third of the others; measured 2026-10-24
+     * with BB_CAMERA_LOG; mouse or stick alike). They spin unless the CPU is small: BB_JOB_SLEEP
+     * unset or "auto" sleeps up to 8 hardware threads (as SuperMedo's 0.3.7), 1 always. Spinning
+     * costs about 5 cores and 3-5% FPS on 16 threads (U3 square 120 -> 114-117). */
+    if (!env || !*env || !strcmp(env,"auto")) {
+        long threads=0;
 #ifdef _WIN32
-    /* Sleeping workers free the cores of small CPUs, but cost ~8% in busy scenes on a 16-thread
-     * one (U3 Cartagena square: 87 vs 94 FPS). By default up to 12 hardware threads (6-core CPUs
-     * such as the i5-10400 doubled their CPU load without it, fork issue #3);
-     * BB_JOB_SLEEP=1 forces it. */
-    const DWORD threads=GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    if (!env && threads>12) { printf("Job workers: spin while idle (%lu hardware threads)\n",(unsigned long)threads); return; }
+        DWORD_PTR mask=0, system_mask=0;
+        if (GetProcessAffinityMask(GetCurrentProcess(),&mask,&system_mask)) threads=__builtin_popcountll((unsigned long long)mask);
+#else
+        threads=sysconf(_SC_NPROCESSORS_ONLN);
 #endif
-    struct Patch {
-        const char *name, *pattern;
-        unsigned offset, original_size, size;
-        unsigned char original[2], replacement[6];
-    };
-    static const struct Patch builds[][3]={
-        {
-            /* je past the sleep -> nop nop */
-            {"worker loop","4d8d7001 807f5900 74?? 4981f8e8030000 7c??",8,1,2,{0x74},{0x90,0x90}},
-            {"re-check before waiting","498b07 80785900 74?? 4889c7 4883ef80",7,1,2,{0x74},{0x90,0x90}},
-            /* je rel32 past the wake-up -> 6-byte nop */
-            {"job submission wakes them","80785900 0f84????0000 4883c060",4,2,6,{0x0f,0x84},
-             {0x66,0x0f,0x1f,0x44,0x00,0x00}},
-        },
-        {
-            /* 01.02: same sites, r13 in the re-check and a short je through rdi in the submit */
-            {"worker loop","4d8d7001 807f5900 74?? 4981f8e8030000 7c??",8,1,2,{0x74},{0x90,0x90}},
-            {"re-check before waiting","498b4500 80785900 74?? 4889c7 4883ef80",8,1,2,{0x74},{0x90,0x90}},
-            {"job submission wakes them","807f5900 74?? 4883c760 beffffffff",4,1,2,{0x74},{0x90,0x90}},
-        },
-    };
-    const size_t nbuilds=sizeof(builds)/sizeof(builds[0]);
-    for (size_t b=0;b<nbuilds;++b) {
-        int64_t at[3];
-        size_t i;
-        for (i=0;i<3;++i) {
-            at[i]=find_unique_pattern(image_size,builds[b][i].pattern);
-            if (at[i]<0 || memcmp(image+at[i]+builds[b][i].offset,builds[b][i].original,
-                                  builds[b][i].original_size))
-                break;
-        }
-        if (i<3) {
-            if (b+1<nbuilds) continue;
-            printf("Job workers: %s not found, idle workers keep spinning\n",builds[b][i].name);
+        if (threads>8) {
+            printf("Job workers: idle ones spin (%ld hardware threads; BB_JOB_SLEEP=1 sleeps)\n",threads);
             return;
         }
-        for (i=0;i<3;++i) {
-            memcpy(image+at[i]+builds[b][i].offset,builds[b][i].replacement,builds[b][i].size);
-            printf("Job workers: %s at %#" PRIx64 " (idle workers sleep)\n",builds[b][i].name,
-                   (uint64_t)at[i]+builds[b][i].offset);
-        }
-        /* Based on Mevlock@5d519ad. A sleeping worker starts a job only once the host has woken it:
-         * work a frame does not wait for could miss it (U3's mine: the flashlight's light missing
-         * for a frame). BB_JOB_SLEEP_SPINS (default the game's 1000; Mevlock used 50000: cmp r8, 1000 in the
-         * worker loop) keeps a worker spinning through a frame's bursts of jobs; it sleeps when the
-         * game is idle. The worker then waits up to 10 ms without looking at the queue again: a job
-         * submitted after its last look waited for the timeout. The wait after the re-check
-         * (mov edx, 10 in 1.00, mov edx, 10000 in 1.02: microseconds) becomes BB_JOB_SLEEP_MS
-         * (default the game's 10; Mevlock used 1). Both edits apply only where the expected old value is. */
-        const char *ms_env=getenv("BB_JOB_SLEEP_MS");
-        const int ms=ms_env ? atoi(ms_env) : 10;
-        int wait_ms=-1, spins_now=-1;
-        for (unsigned o=builds[b][1].offset; o<48; ++o) {
-            unsigned char *w=image+at[1]+o;
-            int32_t v;
-            memcpy(&v,w+1,4);
-            if (w[0]!=0xba) continue;
-            if (v==10 || v==10000) {
-                const int unit=(v==10000) ? 1000 : 1;
-                if (ms>0 && ms<128) { v=ms*unit; memcpy(w+1,&v,4); }
-                wait_ms=v/unit;
-            }
-            break;
-        }
-        const char *spins_env=getenv("BB_JOB_SLEEP_SPINS");
-        const long spins=spins_env ? atol(spins_env) : 1000;
-        for (unsigned o=0; o<24; ++o) {
-            unsigned char *c=image+at[0]+o;
-            int32_t v;
-            memcpy(&v,c+3,4);
-            if (c[0]==0x49 && c[1]==0x81 && c[2]==0xf8 && v==1000) {
-                if (spins>0 && spins<=0x7fffffff) { v=(int32_t)spins; memcpy(c+3,&v,4); }
-                spins_now=v;
-                break;
-            }
-        }
-        printf("Job workers: wait %d ms after %d spins\n",wait_ms,spins_now);
-        return;
     }
-}
-/* The shader resource binding loop (U1 0x63e260) calls a handler per bound input through a
- * pointer-to-member table indexed by the input's type; only a few types have handlers and the rest
- * are null. An input of an unhandled type (a zeroed entry) called address 0 and stopped the game in
- * the jungle chapters. The call now skips a null handler. Same code in all three games:
- *   test cl,1; je +8; mov rdx,[rdi]; mov rcx,[rcx+rdx-1]; movzx esi,byte [rax+2]; <set rdx>; call rcx
- * where <set rdx> is `mov rdx, r15` (1.02, 3 bytes) or `lea rdx,[rbp-0x60]` (1.00, 4 bytes).
- * Found by soni424; the 1.00 variant is ours (same loop, checked in all three 1.00 images). */
-static void patch_null_binding_handler(uint64_t image_size) {
-    static const unsigned char head[]={0xf6,0xc1,0x01,0x74,0x08,0x48,0x8b,0x17,0x48,0x8b,0x4c,0x11,0xff,
-                                       0x0f,0xb6,0x70,0x02};      /* 17 bytes, common to both */
-    struct Variant { unsigned char tail[6]; unsigned tail_len; unsigned char guard[16]; unsigned guard_len; };
-    static const struct Variant variants[]={
-        /* 1.02: mov rdx, r15; call rcx -> call thunk (thunk: mov rdx, r15; test rcx, rcx; je ret;
-         * jmp rcx (returns to the game's call site); ret) */
-        {{0x4c,0x89,0xfa,0xff,0xd1},5,{0x4c,0x89,0xfa,0x48,0x85,0xc9,0x74,0x02,0xff,0xe1,0xc3},11},
-        /* 1.00: lea rdx,[rbp-0x60]; call rcx -> call thunk + nop */
-        {{0x48,0x8d,0x55,0xa0,0xff,0xd1},6,{0x48,0x8d,0x55,0xa0,0x48,0x85,0xc9,0x74,0x02,0xff,0xe1,0xc3},12},
+    static const unsigned char nop2[]={0x66,0x90}, nop6[]={0x66,0x0f,0x1f,0x44,0x00,0x00};
+    /* Each site: alternatives (EU CUSA02343, CUSA02344); the first one found exactly once is used. */
+    static const struct masked_pattern sites[3][2]={
+        {{"80 7f 59 00 74 ?? 49 81 f8 e8 03 00 00",4,2,nop2}, {0}},                   /* worker loop */
+        {{"80 78 59 00 74 ?? 48 89 c7 48 83 ef 80",4,2,nop2}, {0}},                   /* re-check */
+        {{"80 7f 59 00 74 ?? 48 83 c7 60 be ff ff ff ff e8",4,2,nop2},                 /* submission, EU */
+         {"80 78 59 00 0f 84 ?? ?? 00 00 48 83 c0 60",4,6,nop6}},                      /* submission, CUSA02344 */
     };
-    unsigned char *thunk=NULL;
-    int patched=0;
-    for (uint64_t at=0;at+sizeof(head)+6<=image_size;++at) {
-        if (image[at]!=0xf6 || memcmp(image+at,head,sizeof(head))) continue;
-        for (size_t v=0;v<sizeof(variants)/sizeof(variants[0]);++v) {
-            const struct Variant *var=&variants[v];
-            if (memcmp(image+at+sizeof(head),var->tail,var->tail_len)) continue;
-            if (!thunk && !(thunk=near_image_memory(4096))) { printf("Shader bindings: no thunk memory\n"); return; }
-            if (16*(patched+1)>4096) return;
-            unsigned char *t=thunk+16*patched, *f=image+at+sizeof(head);
-            memcpy(t,var->guard,var->guard_len);
-            int32_t to=(int32_t)((int64_t)(uintptr_t)t-(int64_t)(uintptr_t)(f+5));
-            f[0]=0xe8; memcpy(f+1,&to,4);                        /* call thunk */
-            if (var->tail_len>5) f[5]=0x90;
-            printf("Shader bindings: null handler guard at %#" PRIx64 "\n",(uint64_t)(f-image));
-            ++patched;
-            break;
+    int64_t at[3];
+    const struct masked_pattern *use[3];
+    for (int s=0; s<3; ++s) {
+        at[s]=-1;
+        for (int a=0; a<2 && sites[s][a].hex && at[s]<0; ++a) {
+            const int64_t f=find_masked(sites[s][a].hex,image_size);
+            if (f>=0) { at[s]=f; use[s]=&sites[s][a]; }
         }
+        if (at[s]<0) { printf("Job workers: site %d not found, they keep spinning\n",s); return; }
     }
-    if (!patched) printf("Shader bindings: null handler call site not found\n");
+    for (int s=0; s<3; ++s) memcpy(image+at[s]+use[s]->at,use[s]->with,(size_t)use[s]->len);
+    /* The worker then waits up to 10 ms without looking at the queue again: a job submitted after
+     * its last look (the wake-up already given) waited for the timeout, and a frame's work finished
+     * a frame late (U3's mine: the flashlight's light missing for a frame). The wait after the
+     * re-check (mov edx, 10) is shortened to BB_JOB_SLEEP_MS (default 1, 10 the game's). */
+    /* The wake-up is not lost instead (install_job_sticky below), so the worker can keep the game's
+     * 1000 spins and 10 ms wait. BB_JOB_STICKY=0: off (the 50000 spins and 1 ms waits). */
+    const char *sticky_env=getenv("BB_JOB_STICKY");
+    const int sticky=!(sticky_env && sticky_env[0]=='0') && install_job_sticky(at[1],at[2]);
+    const char *ms_env=getenv("BB_JOB_SLEEP_MS");
+    const int ms=ms_env ? atoi(ms_env) : sticky ? 10 : 1;
+    /* EU: mov edx, 10 (milliseconds); US 1.02 (as CUSA02344): mov edx, 10000 (microseconds, another
+     * timed wait). */
+    unsigned char *wait=image+at[1]+17;
+    int32_t wait_value=0;
+    if (wait[0]==0xba) memcpy(&wait_value,wait+1,4);
+    const int is_wait=wait_value==10, is_wait_us=wait_value==10000;
+    if (is_wait && ms>0 && ms<128) wait[1]=(unsigned char)ms;
+    if (is_wait_us && ms>0 && ms<128) { const int32_t us=ms*1000; memcpy(wait+1,&us,4); }
+    /* A sleeping worker starts a job only once the host has woken it: work a frame does not wait for
+     * could then miss it. BB_JOB_SLEEP_SPINS (default 50000, the game's 1000: cmp r8, 1000) keeps a
+     * worker spinning through a frame's bursts of jobs; it sleeps when the game is idle. */
+    const char *spin_env=getenv("BB_JOB_SLEEP_SPINS");
+    const long spins=spin_env ? atol(spin_env) : sticky ? 1000 : 50000;
+    unsigned char *spin=image+at[0]+6;
+    int32_t old_spins=0;
+    memcpy(&old_spins,spin+3,4);
+    const int is_spin=spin[0]==0x49 && spin[1]==0x81 && spin[2]==0xf8 && old_spins==1000;
+    if (is_spin && spins>0 && spins<=0x7fffffff) { const int32_t v=(int32_t)spins; memcpy(spin+3,&v,4); }
+    int32_t now_spins=-1;
+    if (is_spin) memcpy(&now_spins,spin+3,4);
+    printf("Job workers: idle ones sleep (0x%" PRIx64 ", 0x%" PRIx64 ", 0x%" PRIx64 "), wait %d ms after %d spins\n",
+           at[0],at[1],at[2],is_wait ? wait[1] : is_wait_us ? (int)(((uint32_t)wait[1]|(uint32_t)wait[2]<<8)/1000) : -1,
+           (int)now_spins);
 }
 /* The job system's counter wait (corelib job scheduling: until [counter+0x20] == or <= a target):
  * a job worker that finds the counter not there yet suspends its job (SuspendJob) and retries when
@@ -1545,120 +2071,77 @@ static void patch_texture_heap_top(uint64_t image_size) {
     memcpy(call+1,&to,4);
     printf("Display: texture heap allocation at %#" PRIx64 " goes to the top of system memory\n",site);
 }
-/* Uncharted 1 (EU and US 1.02): the rigid-body integrator holds still any body slower than "Sticky Speed
- * (nothing-moves speed)" or "Sticky Omega (nothing-rotates omega)", both 0.1 (EU 0x988674 / 0x988670, the game's own
- * names). A body at rest gains g*dt per step: 0.16 m/s at 60 FPS gets it moving, 0.07 m/s at 144 FPS does not, so
- * above 60 FPS bodies that should tip or drop off a ledge stay put and fall asleep (jet ski river barrels hanging in
- * mid-air). The world step (EU 0x235350, dt in xmm0) scales both thresholds by min(1, 60*dt), so every step behaves
- * as at 60 FPS. BB_U1_STICKY=0 keeps the game's values.
- * The same step also scales "Max Stop Frames" (10) and "Max Crawl Frames" (30): a body that stays that slow for that many
- * steps comes to rest (step counters at body+0x136 / +0x138), 0.17 s / 0.5 s at 60 FPS but 0.07 s / 0.21 s at 144, so
- * objects and ragdolls settled early. They become N / min(1, 60*dt) steps, the same time at any rate. BB_U1_SETTLE=0:
- * the game's counts. */
-static float *u1_sticky_omega, *u1_sticky_speed, u1_sticky_omega0, u1_sticky_speed0;
-static uint32_t *u1_settle_stop, *u1_settle_crawl, u1_settle_stop0, u1_settle_crawl0;
-/* "Artificial Damping V" / "W" (0.9998) multiply the velocities every step: 0.9998^(60*dt) per step is the 60 FPS loss
- * per second at any rate. BB_U1_DAMPING=0: the game's factors. */
-static float *u1_damp_v, *u1_damp_w, u1_damp_v0, u1_damp_w0;
-static ABI void u1_sticky_step(float dt) {
-    if (!(dt>0.0f)) return;
-    const float scale=dt*60.0f<1.0f ? dt*60.0f : 1.0f;
-    if (u1_sticky_omega) {
-        *u1_sticky_omega=u1_sticky_omega0*scale;
-        *u1_sticky_speed=u1_sticky_speed0*scale;
+/* The shader resource binding loop (U1 0x63e260) calls a handler per bound input through a
+ * pointer-to-member table indexed by the input's type; only a few types have handlers and the rest
+ * are null. An input of an unhandled type (a zeroed entry) called address 0 and stopped the game in
+ * the jungle chapters. The call now skips a null handler. Same code in all three games:
+ *   test cl,1; je +8; mov rdx,[rdi]; mov rcx,[rcx+rdx-1]; movzx esi,byte [rax+2]; <set rdx>; call rcx
+ * where <set rdx> is `mov rdx, r15` (1.02, 3 bytes) or `lea rdx,[rbp-0x60]` (1.00, 4 bytes).
+ * By soni424, with drakolordx7's 1.00 variant (their community fork, cbeb43e6 + 9e2ab8fd). */
+static void patch_null_binding_handler(uint64_t image_size);
+/* BB_DEV_MENU=1 (experiment, Uncharted 3 EU 1.02): the debug camera manager (Manual Camera, ...) is created at start
+ * only when a check at guest offset 0x160527 says a heap (0x152b310, apparently the debug memory pool) exists, which
+ * retail lacks: the je at 0x16052e that skips it is removed. Its menu items are attached to a "Camera..." item the
+ * retail Dev Menu does not have: the name looked up at 0x12c22b is pointed at "Player Menu..." (0xf60afe), an item
+ * the root has and leaves empty. */
+static void patch_dev_menu_camera(uint64_t image_size) {
+    const char *env = getenv("BB_DEV_MENU");
+    if (!env || env[0] != '1' || image_size < 0x1000000) return;
+    static const unsigned char skip_je[] = {0x74, 0x2c};                               /* je 0x16055c */
+    static const unsigned char camera_name[] = {0x48, 0x8d, 0x35, 0x5b, 0x0f, 0xe3, 0x00}; /* lea rsi, "Camera..." */
+    if (memcmp(image + 0x16052e, skip_je, sizeof(skip_je)) || memcmp(image + 0x12c22b, camera_name, sizeof(camera_name)) ||
+        memcmp(image + 0xf5d18d, "Camera...", 10) || memcmp(image + 0xf60afe, "Player Menu...", 15)) {
+        printf("Dev menu: camera items not patched (not Uncharted 3 EU 1.02)\n");
+        return;
     }
-    if (u1_settle_stop) {
-        *u1_settle_stop=(uint32_t)((float)u1_settle_stop0/scale+0.5f);
-        *u1_settle_crawl=(uint32_t)((float)u1_settle_crawl0/scale+0.5f);
+    /* It allocates in memory context 8 (the debug pool, absent in retail: a null pool at the first allocation);
+     * the menus' own context 0x13 (the Debug DMENU pool, as the menu builder at 0x160046 uses) instead, at the
+     * three context switches on its path (mov dword [rbp-..], 8). */
+    static const unsigned int context_imm[] = {0x160536, 0x12be5c, 0x12c1e4};
+    for (unsigned i = 0; i < 3; ++i) {
+        if (memcmp(image + context_imm[i], "\x08\x00\x00\x00", 4)) {
+            printf("Dev menu: camera items not patched (context switch %#x differs)\n", context_imm[i]);
+            return;
+        }
     }
-    if (u1_damp_w) {
-        *u1_damp_v=powf(u1_damp_v0,scale);
-        *u1_damp_w=powf(u1_damp_w0,scale);
-    }
+    for (unsigned i = 0; i < 3; ++i) image[context_imm[i]] = 0x13;
+    image[0x16052e] = 0x66; /* 2-byte nop: the camera manager is always created */
+    image[0x16052f] = 0x90;
+    const int32_t disp = (int32_t)(0xf60afe - (0x12c22b + 7));
+    memcpy(image + 0x12c22b + 3, &disp, 4);
+    printf("Dev menu: debug camera manager created (menu memory), its items under Player Menu...\n");
 }
-static void patch_u1_sticky(uint64_t image_size) {
-    const char *env=getenv("BB_U1_STICKY"), *settle_env=getenv("BB_U1_SETTLE"), *damping_env=getenv("BB_U1_DAMPING");
-    const int sticky=!(env && env[0]=='0'), settle=!(settle_env && settle_env[0]=='0'),
-              damping=!(damping_env && damping_env[0]=='0');
-    if (!sticky && !settle && !damping) return;
-    /* push rbp; mov rbp,rsp; push r14 | push rbx; sub rsp,0x10; mov r14,rsi; vmovss [rbp-0x14],xmm0; mov rbx,rdi;
-     * mov dword [rbx+0x14eb4],0 */
-    const int64_t at=find_masked("554889e5 4156 53 4883ec10 4989f6 c5fa1145ec 4889fb c783b44e010000000000",image_size);
-    if (at<0) return; /* not Uncharted 1 */
-    /* the integrator's tests: vaddss; lea rax,[omega]; vucomiss xmm0,[rax]; jae; mov qword [r15],0 and
-     * vmulss xmm3,xmm3,xmm3; vmulss xmm2,xmm2,xmm3; lea rax,[speed]; vmovss xmm3,[rax]; vmulss xmm3,xmm3,xmm3 */
-    const int64_t o=find_masked("c5f258c0 488d05???????? c5f82e00 73?? 49c70700000000",image_size);
-    const int64_t v=find_masked("c5e259db c5ea59d3 488d05???????? c5fa1018 c5e259db",image_size);
-    /* the settle test: movzx eax,word [rcx+0x136]; lea rdx,[stop]; cmp eax,[rdx]; ja; movzx eax,word [rcx+0x138];
-     * lea rcx,[crawl]; cmp eax,[rcx]; ja (EU 0x1c7b63, US 0x1c80d3) */
-    const int64_t c=find_masked("0fb78136010000 488d15???????? 3b02 77?? 0fb78138010000 488d0d???????? 3b01 77",image_size);
-    /* the artificial damping: vmovss xmm4,[rbp-0x2c]; lea rsi,[W]; vmulss xmm2,xmm4,[rsi] (EU 0x1c1e20, US 0x1c2390)
-     * and lea rsi,[V]; vmulss xmm2,xmm4,[rsi]; vmulss xmm0,xmm0,xmm2 (EU 0x1c1e50, US 0x1c23c0) */
-    const int64_t dw=find_masked("c5fa1065d4 488d35???????? c5da5916",image_size);
-    const int64_t dv=find_masked("488d35???????? c5da5916 c5fa59c2",image_size);
-    unsigned char *t=near_image_memory(512);
-    int32_t d;
-    if (damping && dw>=0 && dv>=0) {
-        memcpy(&d,image+dw+8,4); u1_damp_w=(float *)(image+dw+12+d);
-        memcpy(&d,image+dv+3,4); u1_damp_v=(float *)(image+dv+7+d);
-        u1_damp_w0=*u1_damp_w; u1_damp_v0=*u1_damp_v;
-        if (!(u1_damp_w0>0.9f && u1_damp_w0<=1.0f && u1_damp_v0>0.9f && u1_damp_v0<=1.0f)) u1_damp_w=NULL;
+static void patch_null_binding_handler(uint64_t image_size) {
+    static const unsigned char head[]={0xf6,0xc1,0x01,0x74,0x08,0x48,0x8b,0x17,0x48,0x8b,0x4c,0x11,0xff,
+                                       0x0f,0xb6,0x70,0x02};      /* 17 bytes, common to both */
+    struct Variant { unsigned char tail[6]; unsigned tail_len; unsigned char guard[16]; unsigned guard_len; };
+    static const struct Variant variants[]={
+        /* 1.02: mov rdx, r15; call rcx -> call thunk (thunk: mov rdx, r15; test rcx, rcx; je ret;
+         * jmp rcx (returns to the game's call site); ret) */
+        {{0x4c,0x89,0xfa,0xff,0xd1},5,{0x4c,0x89,0xfa,0x48,0x85,0xc9,0x74,0x02,0xff,0xe1,0xc3},11},
+        /* 1.00: lea rdx,[rbp-0x60]; call rcx -> call thunk + nop */
+        {{0x48,0x8d,0x55,0xa0,0xff,0xd1},6,{0x48,0x8d,0x55,0xa0,0x48,0x85,0xc9,0x74,0x02,0xff,0xe1,0xc3},12},
+    };
+    unsigned char *thunk=NULL;
+    int patched=0;
+    for (uint64_t at=0;at+sizeof(head)+6<=image_size;++at) {
+        if (image[at]!=0xf6 || memcmp(image+at,head,sizeof(head))) continue;
+        for (size_t v=0;v<sizeof(variants)/sizeof(variants[0]);++v) {
+            const struct Variant *var=&variants[v];
+            if (memcmp(image+at+sizeof(head),var->tail,var->tail_len)) continue;
+            if (!thunk && !(thunk=near_image_memory(4096))) { printf("Shader bindings: no thunk memory\n"); return; }
+            if (16*(patched+1)>4096) return;
+            unsigned char *t=thunk+16*patched, *f=image+at+sizeof(head);
+            memcpy(t,var->guard,var->guard_len);
+            int32_t to=(int32_t)((int64_t)(uintptr_t)t-(int64_t)(uintptr_t)(f+5));
+            f[0]=0xe8; memcpy(f+1,&to,4);                        /* call thunk */
+            if (var->tail_len>5) f[5]=0x90;
+            printf("Shader bindings: null handler guard at %#" PRIx64 "\n",(uint64_t)(f-image));
+            ++patched;
+            break;
+        }
     }
-    if (damping && !u1_damp_w) printf("U1 physics: artificial damping not found, not scaled\n");
-    if (sticky && o>=0 && v>=0) {
-        memcpy(&d,image+o+7,4); u1_sticky_omega=(float *)(image+o+11+d);
-        memcpy(&d,image+v+11,4); u1_sticky_speed=(float *)(image+v+15+d);
-        u1_sticky_omega0=*u1_sticky_omega; u1_sticky_speed0=*u1_sticky_speed;
-    } else if (sticky) {
-        printf("U1 physics: sticky thresholds not found, not scaled\n");
-    }
-    if (settle && c>=0) {
-        memcpy(&d,image+c+10,4); u1_settle_stop=(uint32_t *)(image+c+14+d);
-        memcpy(&d,image+c+28,4); u1_settle_crawl=(uint32_t *)(image+c+32+d);
-        u1_settle_stop0=*u1_settle_stop; u1_settle_crawl0=*u1_settle_crawl;
-        if (!u1_settle_stop0 || !u1_settle_crawl0 || u1_settle_stop0>1000 || u1_settle_crawl0>1000) u1_settle_stop=NULL;
-    }
-    if (settle && !u1_settle_stop) printf("U1 physics: settle frame counts not found, not scaled\n");
-    if ((!u1_sticky_omega && !u1_settle_stop && !u1_damp_w) || !t) return;
-    unsigned char *p=image+at;
-    size_t k=0;
-    static const unsigned char save[]={0x57,0x56,0x50,0x51,0x52,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53}; /* push rdi rsi rax rcx rdx r8-r11 */
-    memcpy(t+k,save,sizeof(save)); k+=sizeof(save);
-    /* The world step's float arguments (dt in xmm0, read right after the prologue) and every other XMM register are
-     * live here and caller-saved for u1_sticky_step: sub rsp,0x100; movdqu [rsp+16*n],xmmN for N = 0..15 (13 pushes
-     * on the entry's rsp-8 leave rsp 16-byte aligned). */
-    static const unsigned char sub_rsp[]={0x48,0x81,0xec,0x00,0x01,0x00,0x00}, add_rsp[]={0x48,0x81,0xc4,0x00,0x01,0x00,0x00};
-    memcpy(t+k,sub_rsp,sizeof(sub_rsp)); k+=sizeof(sub_rsp);
-    for (int n=0;n<16;++n) {
-        const int32_t disp=n*16;
-        t[k++]=0xf3; if (n>=8) t[k++]=0x44; t[k++]=0x0f; t[k++]=0x7f;  /* movdqu [rsp+disp32], xmmN */
-        t[k++]=(unsigned char)(0x84|((n&7)<<3)); t[k++]=0x24; memcpy(t+k,&disp,4); k+=4;
-    }
-    const uintptr_t host=(uintptr_t)u1_sticky_step;
-    t[k++]=0x48; t[k++]=0xb8; memcpy(t+k,&host,8); k+=8; /* movabs rax, u1_sticky_step */
-    t[k++]=0xff; t[k++]=0xd0;                            /* call rax: u1_sticky_step(xmm0) */
-    for (int n=0;n<16;++n) {
-        const int32_t disp=n*16;
-        t[k++]=0xf3; if (n>=8) t[k++]=0x44; t[k++]=0x0f; t[k++]=0x6f;  /* movdqu xmmN, [rsp+disp32] */
-        t[k++]=(unsigned char)(0x84|((n&7)<<3)); t[k++]=0x24; memcpy(t+k,&disp,4); k+=4;
-    }
-    memcpy(t+k,add_rsp,sizeof(add_rsp)); k+=sizeof(add_rsp);
-    static const unsigned char restore[]={0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5a,0x59,0x58,0x5e,0x5f};
-    memcpy(t+k,restore,sizeof(restore)); k+=sizeof(restore);
-    memcpy(t+k,p,6); k+=6;                               /* push rbp; mov rbp,rsp; push r14 */
-    const uint64_t back=(uint64_t)(uintptr_t)(p+6);
-    t[k++]=0xff; t[k++]=0x25; memset(t+k,0,4); k+=4; memcpy(t+k,&back,8); k+=8; /* jmp [rip]: p+6 */
-    const int32_t to=(int32_t)((int64_t)(uintptr_t)t-(int64_t)(uintptr_t)(p+5));
-    p[0]=0xe9; memcpy(p+1,&to,4); p[5]=0x90;
-    if (u1_sticky_omega)
-        printf("U1 physics: sticky speed %.3f and omega %.3f scale with the step (world step %#" PRIx64 ")\n",
-               u1_sticky_speed0,u1_sticky_omega0,(uint64_t)at);
-    if (u1_settle_stop)
-        printf("U1 physics: bodies settle after %u / %u steps at 60 FPS, the same time at any rate (counts at %#" PRIx64 ")\n",
-               u1_settle_stop0,u1_settle_crawl0,(uint64_t)c);
-    if (u1_damp_w)
-        printf("U1 physics: artificial damping %.4f / %.4f per 60 FPS step, the same loss per second at any rate\n",
-               u1_damp_v0,u1_damp_w0);
+    if (!patched) printf("Shader bindings: null handler call site not found\n");
 }
 /* U2 chapter 21 (convoy), issue #638: assertion IsFinite(m_targetSpeed_mps) in SetTargetSpeed_mps
  * (game/vehicle/rail-vehicle.cpp:1941). The convoy's rail controller divides the change of its
@@ -1817,6 +2300,7 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
         crash_dump_configure(user_dir ? user_dir : "user");
 #endif
+        _putenv_s("BB_APP0_DIR", app0); /* the GPU side reads shader code from the game files (variant replay) */
         char sfo[4096], id[16]="";
         snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0);
         if (sfo_value(sfo,"INSTALL_DIR_SAVEDATA",id,sizeof(id),NULL) || sfo_value(sfo,"TITLE_ID",id,sizeof(id),NULL))
@@ -2012,6 +2496,27 @@ int main(int argc, char **argv) {
         if (procparam) memcpy(&sdk,image+procparam+16,8); /* procparam: size, magic, count, sdk_version */
         BbGpuConfig gpu={title,serial,user_dir ? user_dir : "user",(uint32_t)sdk,attributes,1920,1080};
         gpu_enabled=1; /* page tracking starts while the rasterizer registers guest memory */
+#ifdef _WIN32
+        bbgpu_thread_stack_dump=runtime_dump_thread_stacks;
+        /* Never in Windows' efficiency mode (EcoQoS): it slows and moves the threads of processes
+         * it judges to be in the background, onto efficiency cores on hybrid CPUs (BB_PCORES=0:
+         * left to Windows; bbport_threads.h keeps the render threads on performance cores). */
+        if (!getenv("BB_PCORES") || strcmp(getenv("BB_PCORES"),"0")) {
+            PROCESS_POWER_THROTTLING_STATE power={PROCESS_POWER_THROTTLING_CURRENT_VERSION,PROCESS_POWER_THROTTLING_EXECUTION_SPEED,0};
+            SetProcessInformation(GetCurrentProcess(),ProcessPowerThrottling,&power,sizeof(power));
+        }
+        /* BB_TIMER_RES=<100 ns units> (test, e.g. 5000 = 0.5 ms): the Windows timer resolution, so
+         * timed waits (the job workers' idle waits) end closer to when they should. */
+        if (getenv("BB_TIMER_RES")) {
+            typedef LONG (NTAPI *SetRes)(ULONG, BOOLEAN, PULONG);
+            const SetRes set=(SetRes)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"),"NtSetTimerResolution");
+            ULONG actual=0;
+            if (set) set((ULONG)strtoul(getenv("BB_TIMER_RES"),NULL,10),TRUE,&actual);
+            printf("Timer resolution: %.3f ms (BB_TIMER_RES)\n",actual/10000.0);
+        }
+        /* BB_STACK_DUMP_AFTER=<seconds> (diagnosis): the thread stacks once, that long after start. */
+        if (getenv("BB_STACK_DUMP_AFTER")) CloseHandle(CreateThread(NULL,0,stack_dump_after,NULL,0,NULL));
+#endif
         if (bbgpu_init(&gpu)) fail("GPU initialization failed");
         printf("GPU: window and Vulkan presenter ready; SDK 0x%08x, %u HLE symbols\n",(unsigned)sdk,bbgpu_symbol_count());
     }
@@ -2053,27 +2558,26 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
         install_ndgi_hooks(image_end);
 #endif
+        install_job_idle_yield(image_end);
         patch_eop_tick_wait(image_end);
+        patch_collection_skip(image_end);
+        patch_unlock_chapters(image_end);
+        patch_u1_sticky(image_end);
         patch_job_sleep(image_end);
-        patch_null_binding_handler(image_end);
         patch_job_lock_wait(image_end);
         patch_particle_spawner_null(image_end);
         patch_texture_heap_top(image_end);
-        patch_u1_sticky(image_end);
+        patch_null_binding_handler(image_end);
+        patch_dev_menu_camera(image_end);
+        patch_rdtsc(image_end);
+        /* Ultrawide and field of view (runtime_ultrawide.c): the code segment at address 0. */
+        for (uint64_t s=0;s<ns;++s)
+            if ((segments[s].flags&1) && segments[s].address==0) { runtime_patch_ultrawide(image, segments[s].size, image_end); runtime_patch_resolution(image, segments[s].size, image_end); break; }
         patch_u2_convoy_ticks(image_end);
         patch_u2_convoy_sink(image_end);
     }
-#ifdef _WIN32
-    printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
-    /* Last code patch: Windows exception frames and the red zone of leaf functions (red_zone.c). */
-    {
-        RedZoneSegment *loaded=calloc(ns ? ns : 1,sizeof(*loaded));
-        if (!loaded) fail("allocation failed");
-        for (uint64_t s=0;s<ns;++s) loaded[s]=(RedZoneSegment){segments[s].address,segments[s].size,segments[s].flags};
-        red_zone_patch(image, size, loaded, ns);
-        free(loaded);
-    }
-#endif
+    /* Before the red-zone patch (red_zone.c moves code into thunks; the table holds the original
+     * places). The stubs step 256 bytes below rsp before saving anything, past the red zone. */
     if (isa_table) {
         unsigned char *stubs = image + round_page(size);
         IsaReport r = isa_rewrite_apply(isa_table, image, stubs, isa_sets);
@@ -2088,6 +2592,17 @@ int main(int argc, char **argv) {
         if (getenv("BB_ISA_STATS")) CloseHandle(CreateThread(NULL, 0, isa_stats_thread, NULL, 0, NULL));
 #endif
     }
+#ifdef _WIN32
+    printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
+    /* Last code patch: Windows exception frames and the red zone of leaf functions (red_zone.c). */
+    {
+        RedZoneSegment *loaded=calloc(ns ? ns : 1,sizeof(*loaded));
+        if (!loaded) fail("allocation failed");
+        for (uint64_t s=0;s<ns;++s) loaded[s]=(RedZoneSegment){segments[s].address,segments[s].size,segments[s].flags};
+        red_zone_patch(image, size, loaded, ns);
+        free(loaded);
+    }
+#endif
     protect(traps, round_page((import_count + 1) * 32), 5);
     protect(image, round_page(size), 0);
     int executable_entry = 0;
@@ -2125,13 +2640,13 @@ int main(int argc, char **argv) {
     printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);
     entered_game=1;
 #ifdef _WIN32
+    SetThreadDescription(GetCurrentThread(),L"bb:GuestMain");   /* found by name by the sampler (BB_HITCH_MS) */
     if (getenv("BB_WATCH")) CloseHandle(CreateThread(NULL,0,watch_thread,getenv("BB_WATCH"),0,NULL));
+    if (getenv("BB_KEEP_BYTES") && *getenv("BB_KEEP_BYTES"))
+        CloseHandle(CreateThread(NULL,0,keep_bytes_thread,getenv("BB_KEEP_BYTES"),0,NULL));
 #endif
     /* argv: the executable and, after sceSystemServiceLoadExec, the arguments it was given
-     * (--guest-argv: one per line, the guest path first). The caller's list is argv as is, its
-     * first element argv[0] (execve): the collection menu passes "eboot.bin"
-     * "ispartofuccollection", and U2 took an "eboot.bin" in argv[1] for an option and stayed
-     * on a grey screen. The path is argv[0] only when no arguments were given. */
+     * as its argv (--guest-argv: one per line, argv[0] first). */
     struct { uint64_t argc; const char *argv[34]; } params = {1, {"/app0/eboot.bin", NULL}};
     if (guest_argv_file) {
         FILE *list=fopen(guest_argv_file,"rb");

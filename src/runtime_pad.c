@@ -15,18 +15,21 @@
  *       lefttrigger righttrigger leftstick rightstick back start dpup dpdown dpleft dpright
  *       touchpad misc1 paddle1..paddle4) or "none", for the button actions above.
  *   mouse_look=1  mouse_sensitivity=1.0  mouse_invert_y=0  pad_invert_y=0
- *   pad_vibration=1  pad_vibration_strength=100  walk_speed=45 (walk key deflection, percent)
- *   mouse_aim_sensitivity=1.0  free_view_smoothing=0 (U1: 1 keeps the game's smoothing of the walking camera)
+ *   pad_vibration=1  pad_vibration_strength=100  walk_speed=65 (walk key deflection, percent)
+ *   mouse_aim_sensitivity=1.0 (times the sensitivity while aiming)  mouse_vertical=1.0 (times it for up/down)
+ *   free_view_smoothing=0 (U1: 1 keeps the game's smoothing of the walking camera)
  *   aim_raw=0 (U1: 1 = no smoothing while aiming)
  *
  * Defaults (no file): WASD move, mouse look, left button R2 (fire), right button L2 (aim),
  * Space Cross, C Circle, F Square, E Triangle, Q L1, G R1, Left Shift L3, V R3, Escape/Enter
  * Options, Tab touchpad, arrow keys and the wheel the d-pad, IJKL the right stick, R and T
- * turn the left stick round counter-clockwise and clockwise, Left Ctrl walks. */
+ * turn the left stick round counter-clockwise and clockwise, Left Ctrl walks (the rotate and
+ * walk keys by drakolordx7, from his fork: 46aec0d3, 6455d6bb). */
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "gpu/bbgpu.h"
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -97,6 +100,7 @@ static bool SDLCALL pad_tap_watch(void *unused, SDL_Event *event) {
 static size_t reads;
 static uint8_t connected_count;
 
+uint64_t runtime_guest_monotonic_us(void);
 static uint64_t now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (uint64_t)t.tv_sec*1000000u+(uint64_t)t.tv_nsec/1000u; }
 static uint8_t axis(int16_t v) { int x=(v+32768)>>8; return (uint8_t)(x<0 ? 0 : x>255 ? 255 : x); }
 static uint8_t trigger(int16_t v) { int x=v>>7; return (uint8_t)(x<0 ? 0 : x>255 ? 255 : x); }
@@ -215,7 +219,7 @@ static struct {
     int mouse_look, mouse_invert_y, pad_invert_y, pad_vibration, pad_vibration_strength, walk_speed, walk_min;
     int free_view_smoothing;   /* 1: keep the game's own smoothing of the walking camera (U1) */
     int aim_raw;               /* 1: no smoothing of the mouse while aiming / looking around (U1) */
-    float mouse_sensitivity, mouse_aim_sensitivity;
+    volatile float mouse_sensitivity, mouse_aim_sensitivity, mouse_vertical; /* (the in-game menu changes them: runtime_mouse_set) */
 } input;
 
 /* Whether `name` is one of the keys in `defaults` ("Escape|Return"). */
@@ -294,9 +298,9 @@ static void load_input(void) {
         set_keys(a,actions[a].keys);
         if (a<16) input.pad[a]=parse_pad(actions[a].pad);
     }
-    input.mouse_look=1; input.mouse_sensitivity=1.0f; input.mouse_aim_sensitivity=1.0f;
+    input.mouse_look=1; input.mouse_sensitivity=1.0f; input.mouse_aim_sensitivity=1.0f; input.mouse_vertical=1.0f;
     input.free_view_smoothing=0; input.aim_raw=0;
-    input.pad_vibration=1; input.pad_vibration_strength=100; input.walk_speed=45;
+    input.pad_vibration=1; input.pad_vibration_strength=100; input.walk_speed=65;
     {   /* BB_WALK_MIN=<percent>: the least deflection the walk key gives (run.py sets it for Uncharted 1) */
         const char *m=getenv("BB_WALK_MIN");
         const int v=m ? atoi(m) : 0;
@@ -315,6 +319,7 @@ static void load_input(void) {
             if (!strcmp(key,"mouse_look")) input.mouse_look=atoi(value)!=0;
             else if (!strcmp(key,"mouse_sensitivity")) input.mouse_sensitivity=(float)atof(value);
             else if (!strcmp(key,"mouse_aim_sensitivity")) input.mouse_aim_sensitivity=(float)atof(value);
+            else if (!strcmp(key,"mouse_vertical")) input.mouse_vertical=(float)atof(value);
             else if (!strcmp(key,"free_view_smoothing")) input.free_view_smoothing=atoi(value)!=0;
             else if (!strcmp(key,"aim_raw")) input.aim_raw=atoi(value)!=0;
             else if (!strcmp(key,"mouse_invert_y")) input.mouse_invert_y=atoi(value)!=0;
@@ -331,16 +336,29 @@ static void load_input(void) {
             }
         }
         fclose(f);
-        printf("Runtime: controls from %s (mouse look %s, sensitivity %.2f)\n",path,
-               input.mouse_look ? "on" : "off",input.mouse_sensitivity);
+        printf("Runtime: controls from %s (mouse look %s, sensitivity %.2f, aiming x%.2f, vertical x%.2f)\n",path,
+               input.mouse_look ? "on" : "off",input.mouse_sensitivity,input.mouse_aim_sensitivity,input.mouse_vertical);
     }
     configure_overlay_keys();
     configure_share_keys();
     if (input.mouse_sensitivity<=0.0f) input.mouse_sensitivity=1.0f;
     if (input.mouse_aim_sensitivity<=0.0f) input.mouse_aim_sensitivity=1.0f;
+    if (input.mouse_vertical<=0.0f) input.mouse_vertical=1.0f;
     if (input.pad_vibration_strength<0) input.pad_vibration_strength=0;
     if (input.pad_vibration_strength>100) input.pad_vibration_strength=100;
     bbgpu_mouse_configure(input.mouse_look);
+}
+/* The in-game menu: the current values (any pointer may be NULL) and changes (applied at once, for
+ * this session; values <= 0 are left as they are). */
+void runtime_mouse_get(float *look, float *aim, float *vertical) {
+    if (look) *look=input.mouse_sensitivity;
+    if (aim) *aim=input.mouse_aim_sensitivity;
+    if (vertical) *vertical=input.mouse_vertical;
+}
+void runtime_mouse_set(float look, float aim, float vertical) {
+    if (look>0.0f) input.mouse_sensitivity=look;
+    if (aim>0.0f) input.mouse_aim_sensitivity=aim;
+    if (vertical>0.0f) input.mouse_vertical=vertical;
 }
 
 /* Mouse motion as a right stick: the filtered speed (pixels per second) scaled to a deflection,
@@ -361,7 +379,11 @@ static uint8_t mouse_axis(float rate) {
 }
 static int bind_down(const Bind *b, const bool *k, uint32_t mouse, uint64_t now) {
     switch (b->kind) {
-    case BIND_KEY: return k && k[b->code];
+    case BIND_KEY:
+        /* Alt+Enter switches window <-> fullscreen (window.cpp): that Enter is not a game key. */
+        if (k && (b->code==SDL_SCANCODE_RETURN || b->code==SDL_SCANCODE_KP_ENTER) &&
+            (k[SDL_SCANCODE_LALT] || k[SDL_SCANCODE_RALT] || bbgpu_window_enter_swallowed())) return 0;
+        return k && k[b->code];
     case BIND_LAYOUT: {
         const SDL_Scancode code=k ? SDL_GetScancodeFromKey((SDL_Keycode)b->code,NULL) : SDL_SCANCODE_UNKNOWN;
         return code!=SDL_SCANCODE_UNKNOWN && k[code];
@@ -658,7 +680,7 @@ static void follow_camera(uint64_t camera, uint32_t dir_offset, uint32_t arc_off
     }
     if (dy!=0.0f && arc_offset) {
         float *arc=(float *)(uintptr_t)(camera+arc_offset);
-        float v=*arc+(input.mouse_invert_y ? -dy : dy)*(MOUSE_DEGREES_PER_PIXEL/arc_degrees)*input.mouse_sensitivity;
+        float v=*arc+(input.mouse_invert_y ? -dy : dy)*input.mouse_vertical*(MOUSE_DEGREES_PER_PIXEL/arc_degrees)*input.mouse_sensitivity;
         *arc=v<0.0f ? 0.0f : v>follow_arc_max ? follow_arc_max : v;
         follow_arc_moved=1;
     }
@@ -956,7 +978,7 @@ static int u2_mouse_turn(U2Turn *t, int queue, uint64_t camera, float dt, float 
     camera_take(queue,&dx,&dy);
     if (!(dt>0.0f)) { t->pending_yaw=t->pending_pitch=0.0f; return 0; }
     t->pending_yaw+=dx*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity*scale;
-    t->pending_pitch+=(input.mouse_invert_y ? -dy : dy)*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity*scale;
+    t->pending_pitch+=(input.mouse_invert_y ? -dy : dy)*input.mouse_vertical*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity*scale;
     if (!(dt>0.0005f && dt<0.05f)) dt=1.0f/60.0f;
     const float follow=smooth<0.0f ? aim_follow(dt,t->pending_yaw,t->pending_pitch) : smooth>0.0f ? 1.0f-SDL_expf(-dt/smooth) : 1.0f;
     *yaw=t->pending_yaw*follow; *pitch=t->pending_pitch*follow;
@@ -1872,7 +1894,7 @@ static void __attribute__((ms_abi)) u1b_aim_camera(uint64_t unused0, uint64_t un
         if (!(dt>0.0005f && dt<0.05f)) dt=1.0f/60.0f;
         aim_resample(now,dt,&dx,&dy);
         aim_pending_degrees+=dx*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity*input.mouse_aim_sensitivity;
-        aim_pending_pitch+=(input.mouse_invert_y ? -dy : dy)*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity*input.mouse_aim_sensitivity;
+        aim_pending_pitch+=(input.mouse_invert_y ? -dy : dy)*input.mouse_vertical*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity*input.mouse_aim_sensitivity;
         static float test_rate=-1.0f; if (test_rate<0.0f) { const char *e=getenv("BB_AIM_TEST"); test_rate=e ? (float)atof(e) : 0.0f; }   /* BB_AIM_TEST=<degrees per second>: a steady turn on top of the mouse (to see whether the unevenness is made after our code) */
         if (test_rate>0.0f) aim_pending_degrees+=test_rate*dt;
         const float follow=aim_follow(dt,aim_pending_degrees,aim_pending_pitch);
@@ -2088,7 +2110,7 @@ static void __attribute__((ms_abi)) u1b_look_camera(uint64_t unused0, uint64_t u
         camera_take(2,&dx,&dy);
         if (camera_stopped(image,U1B_CAMERA_DT)) { look_pending_yaw=look_pending_pitch=0.0f; return; } /* paused */
         look_pending_yaw+=dx*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity*input.mouse_aim_sensitivity;
-        look_pending_pitch+=(input.mouse_invert_y ? -dy : dy)*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity*input.mouse_aim_sensitivity;
+        look_pending_pitch+=(input.mouse_invert_y ? -dy : dy)*input.mouse_vertical*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity*input.mouse_aim_sensitivity;
         float dt=*(const volatile float *)(uintptr_t)(image+U1B_CAMERA_DT);
         if (!(dt>0.0005f && dt<0.05f)) dt=1.0f/60.0f;
         const float follow=aim_follow(dt,look_pending_yaw,look_pending_pitch);
@@ -2126,7 +2148,7 @@ static void __attribute__((ms_abi)) u1b_cover_camera(uint64_t camera, uint64_t u
         camera_take(3,&dx,&dy);
         if (camera_stopped(image,U1B_CAMERA_DT)) { cover_pending_yaw=cover_pending_pitch=0.0f; return; } /* paused */
         cover_pending_yaw+=dx*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity;
-        cover_pending_pitch+=(input.mouse_invert_y ? -dy : dy)*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity;
+        cover_pending_pitch+=(input.mouse_invert_y ? -dy : dy)*input.mouse_vertical*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity;
         float dt=*(const volatile float *)(uintptr_t)(image+U1B_CAMERA_DT);
         if (!(dt>0.0005f && dt<0.05f)) dt=1.0f/60.0f;
         (void)dt;   /* no smoothing, as in U2's cover camera: the whole motion of the frame is applied at once */
@@ -2198,7 +2220,7 @@ static void __attribute__((ms_abi)) u1b_turret_camera(uint64_t camera, uint64_t 
         camera_take(3,&dx,&dy);
         if (camera_stopped(image,U1B_CAMERA_DT)) { turret_pending_yaw=turret_pending_pitch=0.0f; return; } /* paused */
         turret_pending_yaw+=dx*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity;
-        turret_pending_pitch+=(input.mouse_invert_y ? -dy : dy)*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity;
+        turret_pending_pitch+=(input.mouse_invert_y ? -dy : dy)*input.mouse_vertical*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity;
         float dt=*(const volatile float *)(uintptr_t)(image+U1B_CAMERA_DT);
         if (!(dt>0.0005f && dt<0.05f)) dt=1.0f/60.0f;
         const float follow=1.0f-SDL_expf(-dt/0.02f);
@@ -2297,7 +2319,7 @@ static void __attribute__((ms_abi)) u1_joypad_sticks(uint64_t unused0, uint64_t 
         float (*curve)(float)=aim_like ? aim_stick : follow_stick;
         /* following through the joypad: the shortfall is made up within about a quarter second */
         const float extra=!aim_like && following && !follow_direct ? follow_correction*4.0f : 0.0f;
-        float rate_x=dx*scale+extra, rate_y=(input.mouse_invert_y ? -dy : dy)*scale;
+        float rate_x=dx*scale+extra, rate_y=(input.mouse_invert_y ? -dy : dy)*input.mouse_vertical*scale;
         if (aim_like) {
             /* the mouse reports a pixel or two now and then: at low speeds that is one-frame pulses and
              * the aim moved in steps. The turn rate is smoothed over about 30 ms (the angle turned stays
@@ -3204,8 +3226,9 @@ static void __attribute__((ms_abi)) u1_add_keys_row(uint64_t unused0, uint64_t u
 static const unsigned char u1_add_keys_row_code[]={0xbf,0x08,0x01,0x00,0x00,0xe8};
 static volatile uint64_t u1_menu_last;   /* the menu object last given an item (see menu objects below) */
 static void __attribute__((ms_abi)) u1_menu_add_item(uint64_t menu, uint64_t item, uint64_t image, uint64_t r14) {
-    (void)item; (void)image; (void)r14;
     u1_menu_last=menu;
+    /* the same AddToPage hook as Mevlock's "U1 main menu Quit (1.02)" (one hook per site): its Quit row too */
+    runtime_exit_menu_u1_us_add(menu,item,image,r14,NULL);
 }
 static const unsigned char u1_menu_add_item_code[]={0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x49,0x89,0xf6,0x48,0x89,0xfb};
 /* U1 1.02: the menu's event handler (0x1336c0: rdi the menu, rsi the event {context ptr, type (1 up, 2 down), float}). Up and down
@@ -4071,7 +4094,7 @@ static void __attribute__((ms_abi)) u3_aim_out(uint64_t rdi,uint64_t rsi, uint64
         camera_take(2,&dx,&dy);
         u3_dbg_dx=dx; u3_dbg_dy=dy;
         u3_aim_total_yaw+=dx*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity*input.mouse_aim_sensitivity;
-        u3_aim_total_pitch+=(input.mouse_invert_y ? -dy : dy)*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity*input.mouse_aim_sensitivity;
+        u3_aim_total_pitch+=(input.mouse_invert_y ? -dy : dy)*input.mouse_vertical*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity*input.mouse_aim_sensitivity;
         u3_aim_frame_us=now;
     }
     const float look[3]={0.0f,0.0f,1.0f};
@@ -4261,7 +4284,7 @@ static void u3_cover_layer(uint64_t r14) {
     if (!(frame_us && now-frame_us<1500)) {
         float dx, dy;
         camera_take(0,&dx,&dy);
-        dyaw=dx*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity; dpitch=(input.mouse_invert_y ? -dy : dy)*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity;
+        dyaw=dx*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity; dpitch=(input.mouse_invert_y ? -dy : dy)*input.mouse_vertical*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity;
         u3_cover_yaw+=dyaw; u3_cover_pitch+=dpitch;
         abs_h=wrap_degrees(abs_h-dyaw); abs_e-=dpitch;
         frame_us=now;
@@ -4608,7 +4631,7 @@ static void __attribute__((ms_abi)) u3_layer_blend(uint64_t rdi, uint64_t rsi, u
                 float dx, dy;
                 camera_take(2,&dx,&dy);
                 u3_aim_total_yaw+=dx*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity*input.mouse_aim_sensitivity;
-                u3_aim_total_pitch+=(input.mouse_invert_y ? -dy : dy)*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity*input.mouse_aim_sensitivity;
+                u3_aim_total_pitch+=(input.mouse_invert_y ? -dy : dy)*input.mouse_vertical*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity*input.mouse_aim_sensitivity;
                 if (u3_aim_e0-u3_aim_total_pitch>80.0f) u3_aim_total_pitch=u3_aim_e0-80.0f;
                 if (u3_aim_e0-u3_aim_total_pitch<-80.0f) u3_aim_total_pitch=u3_aim_e0+80.0f;
                 u2_native_us=tn; gone_us=tn;
@@ -4677,7 +4700,7 @@ static void __attribute__((ms_abi)) u3_layer_blend(uint64_t rdi, uint64_t rsi, u
             float dx, dy;
             camera_take(2,&dx,&dy);
             u3_aim_total_yaw+=dx*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity;
-            u3_aim_total_pitch+=(input.mouse_invert_y ? -dy : dy)*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity;
+            u3_aim_total_pitch+=(input.mouse_invert_y ? -dy : dy)*input.mouse_vertical*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity;
             frame_us=now;
         }
     } else if (!(u3_aim_frame_us && now-u3_aim_frame_us<25000)) {   /* aim held, the aiming camera is not running (roll): the mouse is taken here, with the aim's sensitivity */
@@ -4685,7 +4708,7 @@ static void __attribute__((ms_abi)) u3_layer_blend(uint64_t rdi, uint64_t rsi, u
         camera_take(2,&dx,&dy);
         u3_roll_us=now;
         u3_aim_total_yaw+=dx*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity*input.mouse_aim_sensitivity;
-        u3_aim_total_pitch+=(input.mouse_invert_y ? -dy : dy)*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity*input.mouse_aim_sensitivity;
+        u3_aim_total_pitch+=(input.mouse_invert_y ? -dy : dy)*input.mouse_vertical*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity*input.mouse_aim_sensitivity;
         u2_native_us=now;
     }
     const RuntimeGuestRegs *g=(const RuntimeGuestRegs *)(uintptr_t)(guest_callback_rsp-0x60);
@@ -5300,6 +5323,287 @@ static void __attribute__((ms_abi)) tagged_heap_block(uint64_t rdi, uint64_t rsi
            name,(unsigned long long)regs->r13);
     fflush(stdout);
 }
+/* U2 Chapter Select weapons (issue #16, 2026-11-06): the menu's Chapter Select plays the chapter's
+ * task group (PlayTask, mode 1). PlayTask first resets the player's settings to the default set
+ * (459d0e4e: only the .45 Defender, 40 rounds) and then applies the weapon set of the task it played
+ * or its parents; a group has none. The chapter's first checkpoint applies its own set when it
+ * activates only if its tasks.bin flags carry 0x20, and the first checkpoints of chapters 8 and 13
+ * (war-temple-1-inside-temple, valley-start) do not: Nate starts with the Defender, whose model
+ * those levels never load, so it is invisible and silent (the overlay's checkpoint jump plays the
+ * checkpoint itself and gets its Beretta, rifle and grenade). Here, after PlayTask(mode 1) of a task
+ * without data (a group), the first playable task that activates gets its set as flag 0x20 would
+ * give it (when the set has a gun); once. Continue (mode 2), checkpoint restarts and jumps to a
+ * checkpoint do not arm it. Chapters it changes: 6-10, 13, 14, 18, 20, 23, 24, 26.
+ * BB_CHAPTER_WEAPONS=0: off. */
+typedef void (__attribute__((sysv_abi)) *U2ApplySettings)(uint32_t set);
+static _Atomic int u2_chapter_start; /* armed by a group's PlayTask(mode 1) */
+static int u2_chapter_weapons_on(void) {
+    static int on=-1;
+    if (on<0) { const char *e=getenv("BB_CHAPTER_WEAPONS"); on=!(e && e[0]=='0'); }
+    return on;
+}
+static void u2_chapter_play(uint64_t task, uint64_t mode) {
+    if (!u2_chapter_weapons_on() || task<0x10000) return;
+    const int group=*(const uint64_t *)(uintptr_t)(task+0x50)==0;
+    atomic_store(&u2_chapter_start,(uint32_t)mode==1 && group);
+}
+static const unsigned char u2_apply_settings_eu[]={0x55,0x48,0x89,0xe5,0x31,0xf6,0xe8,0x25,0x2c,0xfd,0xff,0x48,0x85,
+                                                   0xc0,0x74,0x12,0x48,0x8d,0x3d,0xf1,0xd9,0xb9,0x00,0xb9};
+static const unsigned char u2_apply_settings_us[]={0x55,0x48,0x89,0xe5,0xe8,0x97,0x4e,0xfb,0xff,0x48,0x85,0xc0,0x74,
+                                                   0x17,0x48,0x8b,0x30,0x48,0x85,0xf6,0x74,0x0f,0x48,0x8d};
+static void u2_chapter_activate(uint64_t task, uint64_t image, uint64_t apply, const unsigned char *code, size_t size) {
+    if (!atomic_load(&u2_chapter_start) || task<0x10000) return;
+    if (memcmp((const void *)(uintptr_t)(image+apply),code,size)) {
+        atomic_store(&u2_chapter_start,0);
+        printf("Chapter weapons: the settings function is not where expected; nothing applied\n");
+        return;
+    }
+    const unsigned char *t=(const unsigned char *)(uintptr_t)task;
+    const unsigned char *data=*(const unsigned char *const *)(t+0x50);
+    if (!data || !(*(const uint32_t *)(data+0xd0)&6)) return; /* not playable (a group): wait */
+    atomic_store(&u2_chapter_start,0);
+    const uint32_t flags=*(const uint32_t *)(t+0x48), set=*(const uint32_t *)(data+0xc8);
+    if (flags&0x20 || !set) return; /* the game applies it itself */
+    /* Only a set with a gun: some first checkpoints name the empty set (65759d0e, the unarmed openings'),
+     * where the Defender is better than nothing (chapter 12, war-escape-watertower-fight). The set: five
+     * slots {name, weapon id +8, ammo +0x10} of 0x18 bytes; guns in the first three, f114b39d = none.
+     * The lookup is the one the settings function calls (EU: (id, 0) -> set; 1.02: (id) -> &set). */
+    const unsigned char *found=NULL;
+    if (apply==0x43b7e0) {
+        found=((const unsigned char *(__attribute__((sysv_abi)) *)(uint32_t, int))(uintptr_t)(image+0x40e410))(set,0);
+    } else {
+        const unsigned char *const *p=
+            ((const unsigned char *const *(__attribute__((sysv_abi)) *)(uint32_t))(uintptr_t)(image+0xa15300))(set);
+        found=p ? *p : NULL;
+    }
+    int gun=0;
+    for (int i=0;found && i<3;++i) {
+        const uint32_t weapon=*(const uint32_t *)(found+8+0x18*i);
+        if (weapon && weapon!=0xf114b39du) gun=1;
+    }
+    if (!gun) {
+        printf("Chapter weapons: Chapter Select start at task %08x: its set %08x has no gun; the game's "
+               "default kept\n",*(const uint32_t *)(t+8),set);
+        return;
+    }
+    printf("Chapter weapons: Chapter Select start at task %08x: its weapon set %08x applied (the game "
+           "leaves the default .45 Defender there)\n",*(const uint32_t *)(t+8),set);
+    fflush(stdout);
+    ((U2ApplySettings)(uintptr_t)(image+apply))(set);
+}
+static void __attribute__((ms_abi)) u2_chapter_play_hook(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                       const uint64_t *regs) {
+    (void)image; (void)r14; (void)regs;
+    u2_chapter_play(rdi,rsi);
+}
+static void __attribute__((ms_abi)) u2_chapter_activate_eu(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                           const uint64_t *regs) {
+    (void)rsi; (void)r14; (void)regs;
+    u2_chapter_activate(rdi,image,0x43b7e0,u2_apply_settings_eu,sizeof(u2_apply_settings_eu));
+}
+static void __attribute__((ms_abi)) u2_chapter_activate_us(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                           const uint64_t *regs) {
+    (void)rsi; (void)r14; (void)regs;
+    u2_chapter_activate(rdi,image,0xa60460,u2_apply_settings_us,sizeof(u2_apply_settings_us));
+}
+/* PlayTask and TaskActivate: their first 40 bytes in each release (the settings function is checked
+ * before it is called). */
+static const unsigned char u2_play_task_eu[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,
+    0x81,0xe4,0xe0,0xff,0xff,0xff,0x48,0x81,0xec,0x60,0x01,0x00,0x00,0x89,0xf3,0x49,0x89,0xfd,0x4c,0x8b,0x3d,0x11,
+    0xc0,0xa2,0x00,0x49};
+static const unsigned char u2_play_task_us[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,
+    0x81,0xe4,0xe0,0xff,0xff,0xff,0x48,0x81,0xec,0x80,0x01,0x00,0x00,0x41,0x89,0xf6,0x48,0x89,0xfb,0x4c,0x8b,0x3d,
+    0x18,0x2e,0x5f,0x00};
+static const unsigned char u2_task_activate_eu[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
+    0x48,0x81,0xe4,0xe0,0xff,0xff,0xff,0x48,0x81,0xec,0xa0,0x02,0x00,0x00,0x49,0x89,0xfd,0x48,0x8b,0x05,0x73,0x81,
+    0xa2,0x00,0x48,0x8b,0x00};
+static const unsigned char u2_task_activate_us[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
+    0x48,0x81,0xe4,0xe0,0xff,0xff,0xff,0x48,0x81,0xec,0xa0,0x02,0x00,0x00,0x48,0x89,0xfb,0x48,0x8b,0x05,0xbb,0xe8,
+    0x5e,0x00,0x48,0x8b,0x00};
+
+/* U3's heap free (corelib memory-new-malloc, image+0x494a70: rdi the heap, rsi the block's data;
+ * its size, header included, at data-0xc). The game frees a cloth simulation's buffers right
+ * after its last dispatch and reuses the memory at once (its free list goes into the block):
+ * the free is noted (a few stores, no lock: a level change frees thousands of blocks) and the
+ * GPU's read-backs leave the heap's own bytes in free blocks alone (BufferCache, FreedNotes). */
+static const unsigned char u3_heap_free_code[]={
+    0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x28,0x49,0x89,0xf6,
+    0x49,0x89,0xfc,0x48,0x8d,0x05,0xaa,0x3d,0xf6,0x00,
+};
+/* The same free in US 1.02 (CUSA02320, as CUSA02344): image+0xd9ce70, the block in rsi and its
+ * header at -0xc/-0x10 as in EU. */
+static const unsigned char u3_heap_free_us_code[]={
+    0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x18,0x49,0x89,0xf4,
+    0x49,0x89,0xfe,0x48,0x8d,0x05,0x9a,0xa2,0x94,0x00,
+};
+static void __attribute__((ms_abi)) u3_heap_free(uint64_t heap, uint64_t data, uint64_t image, uint64_t r14, const uint64_t *regs) {
+    (void)regs;
+    (void)heap; (void)image; (void)r14;
+    static int hook=-1; /* BB_U3_FREE_HOOK=0: off (A/B tests) */
+    if (hook<0) { const char *e=getenv("BB_U3_FREE_HOOK"); hook=!(e && e[0]=='0'); }
+    if (!hook || !data) return;
+    int32_t size;
+    memcpy(&size,(const void *)(uintptr_t)(data-0xc),4);
+    if (size<0) size=-size;
+    if (size>0x10 && size<(64<<20)) bbgpu_note_guest_free((uintptr_t)data,(uint64_t)size-0x10);
+}
+
+/* The engine's job runner copies a descriptor it reaches through the job's record
+ * (mov rax, [r10+8]; mov rcx, [rax+0x20]); a job run before its descriptor was set read address 0x20
+ * and the game stopped (BilalReloaded's port 0.8.0, its #205 #304 #326, all three games). Before the
+ * two loads a jump goes to a stub in the function's dead assert path (it keeps its int 0x41): a null
+ * pointer ends the job at the function's own exit, otherwise the loads run and it jumps back.
+ * 1.02 code (US CUSA02320, EU/Russian CUSA02344, EU 1.02): the same bytes in all three dumps. The
+ * jump's signature runs from the job record's setup through the loads, so it only goes in where the
+ * stub's site matches as well. */
+static const unsigned char u1_job_loads_code[]={0x49,0xc7,0x42,0x48,0x00,0x00,0x00,0x00,0x48,0x8b,0x05,0xa4,0xb6,0xb8,0x00,0x49,0x89,0x42,0x10,0x49,0x8b,0x42,0x08,0x48,0x8b,0x48,0x20};
+static const unsigned char u1_job_loads_jump[]={0x49,0xc7,0x42,0x48,0x00,0x00,0x00,0x00,0x48,0x8b,0x05,0xa4,0xb6,0xb8,0x00,0x49,0x89,0x42,0x10,0xe9,0xff,0x0a,0x00,0x00,0x90,0x90,0x90};
+static const unsigned char u1_job_cave_code[]={0x48,0x8b,0x05,0xef,0xe6,0xa9,0x00,0x48,0x85,0xc0,0x74,0x27,0x48,0x8d,0x3d,0x2c,0xe9,0x1e,0x00,0x48,0x8d,0x35,0xc4,0xe7};
+static const unsigned char u1_job_cave_stub[]={0xcd,0x41,0x49,0x8b,0x42,0x08,0x48,0x85,0xc0,0x0f,0x84,0x9a,0xff,0xff,0xff,0x48,0x8b,0x48,0x20,0xe9,0xee,0xf4,0xff,0xff};
+static const unsigned char u2_job_loads_code[]={0x49,0xc7,0x42,0x48,0x00,0x00,0x00,0x00,0x48,0x8b,0x05,0x14,0xe4,0x94,0x00,0x49,0x89,0x42,0x10,0x49,0x8b,0x42,0x08,0x48,0x8b,0x48,0x20};
+static const unsigned char u2_job_loads_jump[]={0x49,0xc7,0x42,0x48,0x00,0x00,0x00,0x00,0x48,0x8b,0x05,0x14,0xe4,0x94,0x00,0x49,0x89,0x42,0x10,0xe9,0xfd,0x0a,0x00,0x00,0x90,0x90,0x90};
+static const unsigned char u2_job_cave_code[]={0x48,0x8b,0x05,0x61,0x84,0x84,0x00,0x48,0x85,0xc0,0x74,0x27,0x48,0x8d,0x3d,0xfa,0x73,0x18,0x00,0x48,0x8d,0x35,0xef,0x71};
+static const unsigned char u2_job_cave_stub[]={0xcd,0x41,0x49,0x8b,0x42,0x08,0x48,0x85,0xc0,0x0f,0x84,0x9a,0xff,0xff,0xff,0x48,0x8b,0x48,0x20,0xe9,0xf0,0xf4,0xff,0xff};
+static const unsigned char u3_job_loads_code[]={0x49,0xc7,0x42,0x48,0x00,0x00,0x00,0x00,0x48,0x8b,0x05,0xc4,0xc3,0xd6,0x00,0x49,0x89,0x42,0x10,0x49,0x8b,0x42,0x08,0x48,0x8b,0x48,0x20};
+static const unsigned char u3_job_loads_jump[]={0x49,0xc7,0x42,0x48,0x00,0x00,0x00,0x00,0x48,0x8b,0x05,0xc4,0xc3,0xd6,0x00,0x49,0x89,0x42,0x10,0xe9,0xfd,0x0a,0x00,0x00,0x90,0x90,0x90};
+static const unsigned char u3_job_cave_code[]={0x48,0x8b,0x05,0x41,0x8d,0xc6,0x00,0x48,0x85,0xc0,0x74,0x27,0x48,0x8d,0x3d,0x08,0x41,0x4f,0x00,0x48,0x8d,0x35,0xfd,0x3e};
+static const unsigned char u3_job_cave_stub[]={0xcd,0x41,0x49,0x8b,0x42,0x08,0x48,0x85,0xc0,0x0f,0x84,0x9a,0xff,0xff,0xff,0x48,0x8b,0x48,0x20,0xe9,0xf0,0xf4,0xff,0xff};
+/* 1.00 code (EU CUSA02343 and US CUSA02320 1.00, the same bytes): the job function is not inlined there (U1 0x4ed260,
+ * U2 0x67b570, U3 0x629fd0: it opens the profiler scope, copies the descriptor with rbx = the record, then calls the
+ * job's work) and has the same two loads (mov rax, [rbx+8]; mov rcx, [rax+0x20]). They jump to a stub in the dead
+ * assert path of a nearby job type check ("cmp dword [rsi], 0x610ba10"; U1 0x4ed843, U2 0x67bb63, U3 0x62a5b3, kept
+ * int 0x41 first): a null pointer goes to the function's profiler scope pop and exit (U1 0x4ed41a, U2 0x67b72a,
+ * U3 0x62a18a), skipping the copy and the work as on 1.02. (Each 1.00 executable has a second, unreferenced copy of
+ * the descriptor copy, U3 0x629950: no call, jump, lea or pointer reaches it, so it is left alone.) */
+static const unsigned char u1_job_loads_code_100[]={0x48,0x89,0x53,0x48,0xe8,0x70,0xdc,0xf0,0xff,0x48,0x89,0x43,0x10,0x48,0x8b,0x43,0x08,0x48,0x8b,0x48,0x20};
+static const unsigned char u1_job_loads_jump_100[]={0x48,0x89,0x53,0x48,0xe8,0x70,0xdc,0xf0,0xff,0x48,0x89,0x43,0x10,0xe9,0x8c,0x05,0x00,0x00,0x90,0x90,0x90};
+static const unsigned char u1_job_cave_code_100[]={0xe8,0x58,0x66,0xe7,0xff,0x48,0x85,0xc0,0x74,0x27,0x48,0x8d,0x3d,0xd8,0xd0,0x32,0x00,0x48,0x8d,0x35,0xfa,0xd0,0x32,0x00};
+static const unsigned char u1_job_cave_stub_100[]={0xcd,0x41,0x48,0x8b,0x43,0x08,0x48,0x85,0xc0,0x0f,0x84,0xc8,0xfb,0xff,0xff,0x48,0x8b,0x48,0x20,0xe9,0x61,0xfa,0xff,0xff};
+static const unsigned char u2_job_loads_code_100[]={0x48,0x89,0x53,0x48,0xe8,0x10,0x9e,0xf0,0xff,0x48,0x89,0x43,0x10,0x48,0x8b,0x43,0x08,0x48,0x8b,0x48,0x20};
+static const unsigned char u2_job_loads_jump_100[]={0x48,0x89,0x53,0x48,0xe8,0x10,0x9e,0xf0,0xff,0x48,0x89,0x43,0x10,0xe9,0x9c,0x05,0x00,0x00,0x90,0x90,0x90};
+static const unsigned char u2_job_cave_code_100[]={0xe8,0x58,0xd6,0xe6,0xff,0x48,0x85,0xc0,0x74,0x27,0x48,0x8d,0x3d,0xf8,0xfd,0x56,0x00,0x48,0x8d,0x35,0x1a,0xfe,0x56,0x00};
+static const unsigned char u2_job_cave_stub_100[]={0xcd,0x41,0x48,0x8b,0x43,0x08,0x48,0x85,0xc0,0x0f,0x84,0xb8,0xfb,0xff,0xff,0x48,0x8b,0x48,0x20,0xe9,0x51,0xfa,0xff,0xff};
+static const unsigned char u3_job_loads_code_100[]={0x48,0x89,0x53,0x48,0xe8,0x30,0x6c,0xf0,0xff,0x48,0x89,0x43,0x10,0x48,0x8b,0x43,0x08,0x48,0x8b,0x48,0x20};
+static const unsigned char u3_job_loads_jump_100[]={0x48,0x89,0x53,0x48,0xe8,0x30,0x6c,0xf0,0xff,0x48,0x89,0x43,0x10,0xe9,0x8c,0x05,0x00,0x00,0x90,0x90,0x90};
+static const unsigned char u3_job_cave_code_100[]={0xe8,0xc8,0x24,0xe7,0xff,0x48,0x85,0xc0,0x74,0x27,0x48,0x8d,0x3d,0xd8,0xdf,0x9c,0x00,0x48,0x8d,0x35,0xfa,0xdf,0x9c,0x00};
+static const unsigned char u3_job_cave_stub_100[]={0xcd,0x41,0x48,0x8b,0x43,0x08,0x48,0x85,0xc0,0x0f,0x84,0xc8,0xfb,0xff,0xff,0x48,0x8b,0x48,0x20,0xe9,0x61,0xfa,0xff,0xff};
+/* U3 light camera NaN (BB_LIGHT_ORTHO_GUARD=0: off; from BilalReloaded's port 0.7.2, his #284: "Stay in the Light",
+ * the game stopped on "zscale*n+zoffset" in CreateOrthographicProjection, render-camera.h:441). The scene view's light
+ * camera (1.02 0xf3c7e0, 1.00 0x5dcc70) normalises the light direction and builds a light basis against (1,0,0) with
+ * rsqrt and no guard: a zero direction, or one exactly along +-X, makes both light matrices NaN (rbp-0x1b0 and
+ * rbp-0x170, 8 rows; a NaN or infinite far, xmm1, does the same to the box), and the ortho builder (1.02 0xf768d0,
+ * 1.00 0x618650) asserts. Its call (1.02 0xf3cad8, 1.00 0x5dcf24) now goes to a stub that checks the rows and the far
+ * value: finite -> on to the builder as before; not -> it returns past the follow-up call too (mov rdi, ...; call the
+ * camera update, 1.02 0x11c0d30, 1.00 0x80a2f0), so that light camera keeps the last good frame's matrices. The stub
+ * sits in the builder's dead far-plane assert path (1.02 0xf770b7, 171 bytes; 1.00 0x618e2e, 147 bytes), which still
+ * starts with int 0x41; the near-plane assert is unchanged. 1.02 is his stub; 1.00 has the same call site, frame
+ * offsets and follow-up (another compiler layout of the builder: a shorter path, so the rows are read through
+ * lea rax, [rbp-0x1b0]). */
+static const unsigned char u3_light_ortho_site_102[]={0xc5,0xfa,0x10,0x05,0x24,0xed,0x50,0x00,0xc5,0xfa,0x10,0x8d,0x0c,0xfe,0xff,0xff,0xe8,0xf3,0x9d,0x03,0x00,0x4c,0x89,0xe7,0xe8,0x4b,0x42,0x28,0x00};
+static const unsigned char u3_light_ortho_call_102[]={0xc5,0xfa,0x10,0x05,0x24,0xed,0x50,0x00,0xc5,0xfa,0x10,0x8d,0x0c,0xfe,0xff,0xff,0xe8,0xdc,0xa5,0x03,0x00};
+static const unsigned char u3_light_ortho_cave_102[]={0x48,0x8b,0x05,0xfa,0xb6,0xc7,0x00,0x48,0x85,0xc0,0x0f,0x84,0x99,0x00,0x00,0x00,0x48,0x8d,0x3d,0xcf,0x4c,0x53,0x00,0x48,0x8d,0x35,0x2a,0x22,0x52,0x00,0x49,0x89,0xd6,0x48,0x8d,0x15,0xa1,0x4c,0x53,0x00,0x49,0x89,0xdc,0x48,0x89,0xcb,0x48,0x8d,0x0d,0x64,0x51,0x43,0x00,0x41,0xb8,0xba,0x01,0x00,0x00,0x45,0x31,0xc9,0xc5,0x78,0x29,0xad,0xf0,0xfe,0xff,0xff,0xc5,0x78,0x29,0xb5,0xe0,0xfe,0xff,0xff,0xc5,0x78,0x29,0xbd,0xd0,0xfe,0xff,0xff,0xc5,0xf8,0x29,0x95,0xc0,0xfe,0xff,0xff,0xc5,0xf8,0x29,0xa5,0xb0,0xfe,0xff,0xff,0xc5,0xf8,0x29,0xad,0xa0,0xfe,0xff,0xff,0xff,0xd0,0xc5,0xf8,0x28,0xad,0xa0,0xfe,0xff,0xff,0xc5,0xf8,0x28,0xa5,0xb0,0xfe,0xff,0xff,0xc5,0xf8,0x28,0x95,0xc0,0xfe,0xff,0xff,0xc5,0x78,0x28,0xbd,0xd0,0xfe,0xff,0xff,0xc5,0x78,0x28,0xb5,0xe0,0xfe,0xff,0xff,0xc5,0x78,0x28,0xad,0xf0,0xfe,0xff,0xff,0x48,0x89,0xd9,0x4c,0x89,0xe3,0x4c,0x89,0xf2,0xcd,0x41};
+static const unsigned char u3_light_ortho_stub_102[]={0xcd,0x41,0xc5,0xf8,0x28,0x9d,0x50,0xfe,0xff,0xff,0xc5,0xe0,0x5c,0xdb,0xc5,0xf8,0x28,0xa5,0x60,0xfe,0xff,0xff,0xc5,0xd8,0x5c,0xe4,0xc5,0xe0,0x58,0xdc,0xc5,0xf8,0x28,0xa5,0x70,0xfe,0xff,0xff,0xc5,0xd8,0x5c,0xe4,0xc5,0xe0,0x58,0xdc,0xc5,0xf8,0x28,0xa5,0x80,0xfe,0xff,0xff,0xc5,0xd8,0x5c,0xe4,0xc5,0xe0,0x58,0xdc,0xc5,0xf8,0x28,0xa5,0x90,0xfe,0xff,0xff,0xc5,0xd8,0x5c,0xe4,0xc5,0xe0,0x58,0xdc,0xc5,0xf8,0x28,0xa5,0xa0,0xfe,0xff,0xff,0xc5,0xd8,0x5c,0xe4,0xc5,0xe0,0x58,0xdc,0xc5,0xf8,0x28,0xa5,0xb0,0xfe,0xff,0xff,0xc5,0xd8,0x5c,0xe4,0xc5,0xe0,0x58,0xdc,0xc5,0xf8,0x28,0xa5,0xc0,0xfe,0xff,0xff,0xc5,0xd8,0x5c,0xe4,0xc5,0xe0,0x58,0xdc,0xc5,0xf2,0x5c,0xe1,0xc5,0xe2,0x58,0xdc,0xc5,0xe0,0xc2,0xdb,0x03,0xc5,0xf8,0x50,0xc3,0x85,0xc0,0x75,0x05,0xe9,0x81,0xf7,0xff,0xff,0x48,0x83,0x04,0x24,0x08,0xc3,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc};
+static const unsigned char u3_light_ortho_site_100[]={0xc5,0xfa,0x10,0x05,0x28,0x49,0xa1,0x00,0xc5,0xfa,0x10,0x8d,0x04,0xfe,0xff,0xff,0xe8,0x27,0xb7,0x03,0x00,0x48,0x89,0xdf,0xe8,0xbf,0xd3,0x22,0x00};
+static const unsigned char u3_light_ortho_call_100[]={0xc5,0xfa,0x10,0x05,0x28,0x49,0xa1,0x00,0xc5,0xfa,0x10,0x8d,0x04,0xfe,0xff,0xff,0xe8,0x07,0xbf,0x03,0x00};
+static const unsigned char u3_light_ortho_cave_100[]={0xc5,0xf8,0x29,0xad,0xa0,0xfe,0xff,0xff,0xc5,0xf8,0x29,0xa5,0xb0,0xfe,0xff,0xff,0xc5,0xf8,0x29,0x95,0xc0,0xfe,0xff,0xff,0xc5,0x78,0x29,0xbd,0xd0,0xfe,0xff,0xff,0xc5,0x78,0x29,0xb5,0xe0,0xfe,0xff,0xff,0xc5,0x78,0x29,0xad,0xf0,0xfe,0xff,0xff,0xe8,0x1d,0x3c,0xe8,0xff,0x48,0x85,0xc0,0x74,0x27,0x48,0x8d,0x3d,0x5f,0xd1,0x9d,0x00,0x48,0x8d,0x35,0xf0,0xd0,0x9d,0x00,0x48,0x8d,0x15,0x34,0xd1,0x9d,0x00,0x48,0x8d,0x0d,0xed,0xcf,0x9d,0x00,0x41,0xb8,0xba,0x01,0x00,0x00,0x45,0x31,0xc9,0xff,0xd0,0xcd,0x41,0xc5,0x78,0x28,0xad,0xf0,0xfe,0xff,0xff,0xc5,0x78,0x28,0xb5,0xe0,0xfe,0xff,0xff,0xc5,0x78,0x28,0xbd,0xd0,0xfe,0xff,0xff,0xc5,0xf8,0x28,0x95,0xc0,0xfe,0xff,0xff,0xc5,0xf8,0x28,0xa5,0xb0,0xfe,0xff,0xff,0xc5,0xf8,0x28,0xad,0xa0,0xfe,0xff,0xff};
+static const unsigned char u3_light_ortho_stub_100[]={0xcd,0x41,0x48,0x8d,0x85,0x50,0xfe,0xff,0xff,0xc5,0xf8,0x28,0x18,0xc5,0xe0,0x5c,0xdb,0xc5,0xf8,0x28,0x60,0x10,0xc5,0xd8,0x5c,0xe4,0xc5,0xe0,0x58,0xdc,0xc5,0xf8,0x28,0x60,0x20,0xc5,0xd8,0x5c,0xe4,0xc5,0xe0,0x58,0xdc,0xc5,0xf8,0x28,0x60,0x30,0xc5,0xd8,0x5c,0xe4,0xc5,0xe0,0x58,0xdc,0xc5,0xf8,0x28,0x60,0x40,0xc5,0xd8,0x5c,0xe4,0xc5,0xe0,0x58,0xdc,0xc5,0xf8,0x28,0x60,0x50,0xc5,0xd8,0x5c,0xe4,0xc5,0xe0,0x58,0xdc,0xc5,0xf8,0x28,0x60,0x60,0xc5,0xd8,0x5c,0xe4,0xc5,0xe0,0x58,0xdc,0xc5,0xf8,0x28,0x60,0x70,0xc5,0xd8,0x5c,0xe4,0xc5,0xe0,0x58,0xdc,0xc5,0xf2,0x5c,0xe1,0xc5,0xe2,0x58,0xdc,0xc5,0xe0,0xc2,0xdb,0x03,0xc5,0xf8,0x50,0xc3,0x85,0xc0,0x75,0x05,0xe9,0x9c,0xf7,0xff,0xff,0x48,0x83,0x04,0x24,0x08,0xc3,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc};
+/* U3 menu manager update (the Dev Menu's per-frame update, where its Tasks jump runs): the checkpoint jump's
+ * frame point (runtime_checkpoint.c). The moved bytes are the push/sub/mov prologue before the first
+ * rip-relative lea. */
+static const unsigned char u3_menu_update_eu_code[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
+                                                     0x48,0x83,0xec,0x78,0x49,0x89,0xff,0x48,0x8d,0x1d};
+static const unsigned char u3_menu_update_us_code[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
+                                                     0x48,0x81,0xec,0xc8,0x00,0x00,0x00,0x49,0x89,0xfe,0x48,0x8d,0x05};
+/* U1 and U2 menu manager updates (same role; U1 EU 0xe8f60 and 1.02 0xe9050 share their first bytes). */
+static const unsigned char u1_menu_update_code[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x48,0x81,0xec,
+                                                  0x80,0x00,0x00,0x00,0x49,0x89,0xfe,0x4c,0x8b,0x3d};
+static const unsigned char u2_menu_update_eu_code[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
+                                                     0x48,0x83,0xec,0x78,0x49,0x89,0xfe,0x4c,0x8b,0x25};
+static const unsigned char u2_menu_update_us_code[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
+                                                     0x48,0x81,0xec,0xd8,0x00,0x00,0x00,0x49,0x89,0xfd,0x4c,0x8b,0x25};
+/* "Quit" in Uncharted 1's main menu (runtime_exit_menu.c): AddToPage (the same bytes in both code versions; the
+ * 13 moved bytes are its push/mov prologue) and the menu's item handler (EU sub rsp 0xd8, 1.02 0xc8). */
+static const unsigned char u1_add_to_page_code[]={0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x49,0x89,0xf6,0x48,0x89,0xfb,
+                                                  0x48,0x63,0x83,0x98,0x00,0x00,0x00};
+static const unsigned char u1_menu_handler_eu_code[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
+                                                      0x48,0x81,0xec,0xd8,0x00,0x00,0x00,0x89,0xf3,0x49,0x89,0xfe};
+static const unsigned char u1_menu_handler_us_code[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
+                                                      0x48,0x81,0xec,0xc8,0x00,0x00,0x00,0x89,0xf3,0x49,0x89,0xfe};
+/* U3 restart fall (BB_U3_PLATFORM_DELTA=0 = off). The character controller (1.02 0x1194ed0, 1.00 EU+US 0x7e0ce0;
+ * rbx = the controller) stores the motion of the platform its owner stands on for this frame: +0x90 = the platform's
+ * displacement / dt, +0xa0 its rotation (from the owner's attach struct). On a frame where the owner stands on a
+ * different platform than on the last frame, that "motion" is the jump between the two platforms' poses: at a cruise
+ * ship checkpoint restart Drake touches two spawn platforms in his first frames above ~70 fps and the controller reports
+ * ~3000 m/s and a 40 degree turn. The follow camera rides that delta and swings 16 m off; the level scripts test the
+ * camera against the level regions, drop the deck cargo for ~0.1 s, and Drake loses his floor and falls through the
+ * ship. Stepping onto another platform is not platform motion: the delta of such a frame is zero here (+0x90 xyz 0,
+ * +0xa0 identity). Hooked after the stores (1.02: lea r14, [rbx+0x10]; 1.00: lea r12, [rbx+0x10]; then lea r13,
+ * [rbx+0x20]). */
+static const unsigned char u3_platdelta_code[]={0x4c,0x8d,0x73,0x10,0x4c,0x8d,0x6b,0x20};
+static const unsigned char u3_platdelta_code_100[]={0x4c,0x8d,0x63,0x10,0x4c,0x8d,0x6b,0x20};
+/* U3, London Underground (spacepepperoni's 22edca79, their #63/#81; 1.00 code only, the 1.02 code differs): after Continue
+ * at the chapter's low-intensity checkpoint the title-screen music plays on into the level. The menu playlist survives
+ * level loads, loops and has no tempo; the level queues its playlist 0x0c3dd4f5 to switch at the playing track's next
+ * musical boundary, which the music manager's update finds with fmodf(position, beat length): with no tempo that is NaN,
+ * so the switch never comes. Only for that pending playlist, and only while the playing track has no tempo, the manager's
+ * wait-for-boundary flag is cleared (it switches at once, as a chapter start's music does). rbx (regs[0]) is the manager:
+ * +0x2f5 a playlist is pending, +0x224 its id, +0x22f its flags (4: wait for a boundary), +0x180 the playing track's beat
+ * length. Hooked at "cmp byte [rbx+0x2f5],0" (7 bytes moved), before the flag is read. BB_SKIP_CALLBACKS=menu music: off. */
+static const unsigned char u3_menu_music_code_100[]={0x80,0xbb,0xf5,0x02,0x00,0x00,0x00,0x74,0x61,0xf6,0x83,0x2f,
+                                                     0x02,0x00,0x00,0x04,0x0f,0x94,0xc0,0x44,0x08,0xf8,0x75,0x0a};
+static void __attribute__((ms_abi)) u3_menu_music_into_level(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                             const uint64_t *regs) {
+    (void)rdi; (void)rsi; (void)image; (void)r14;
+    unsigned char *manager=(unsigned char *)(uintptr_t)regs[0];
+    if ((uintptr_t)manager<0x10000 || !manager[0x2f5] || !(manager[0x22f] & 4)) return;
+    uint32_t pending; float beat;
+    memcpy(&pending,manager+0x224,4); memcpy(&beat,manager+0x180,4);
+    if (pending!=0x0c3dd4f5u || beat!=0.0f) return;
+    manager[0x22f]&=(unsigned char)~4;
+    static int told;
+    if (!told) { told=1; printf("U3 music: the London Underground music replaces the title music\n"); }
+}
+static void __attribute__((ms_abi)) u3_platdelta(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14, const uint64_t *regs) {
+    (void)rdi; (void)rsi; (void)r14; (void)image;
+    static int on=-1;
+    if (on<0) { const char *e=getenv("BB_U3_PLATFORM_DELTA"); on=!(e && e[0]=='0'); }
+    if (!on) return;
+    const uint64_t ctrl=regs[0];
+    if (ctrl<0x10000) return;
+    /* the owner (handle +0xc0 slot / +0xc8 id) and its platform handle (owner +0xb8 slot, +0xc0 id) */
+    const uint64_t oslot=*(const uint64_t *)(uintptr_t)(ctrl+0xc0); const uint32_t oid=*(const uint32_t *)(uintptr_t)(ctrl+0xc8);
+    const uint64_t owner=oslot>0x10000 ? *(const uint64_t *)(uintptr_t)oslot : 0;
+    if (owner<0x10000 || !oid || *(const uint32_t *)(uintptr_t)(owner+0x7c)!=oid) return;
+    const uint64_t pslot=*(const uint64_t *)(uintptr_t)(owner+0xb8); const uint32_t pid=*(const uint32_t *)(uintptr_t)(owner+0xc0);
+    /* the last platform per owner id (owners move in memory; their id does not) */
+    static struct { uint32_t oid, pid; uint64_t pslot; } last[64];
+    int i=0, free_i=-1;
+    for (;i<64;++i) { if (last[i].oid==oid) break; if (!last[i].oid && free_i<0) free_i=i; }
+    if (i==64) { if (free_i<0) free_i=(int)(oid%64u); i=free_i; last[i].oid=oid; last[i].pid=pid; last[i].pslot=pslot; return; }
+    const int changed=last[i].pid!=pid || last[i].pslot!=pslot;
+    last[i].pid=pid; last[i].pslot=pslot;
+    if (!changed) return;
+    float *d=(float *)(uintptr_t)(ctrl+0x90), *q=(float *)(uintptr_t)(ctrl+0xa0);
+    d[0]=d[1]=d[2]=0.0f; q[0]=q[1]=q[2]=0.0f; q[3]=1.0f;
+}
+/* "Quit" in Uncharted 2's and 3's main menus (runtime_exit_menu.c): the store of the menu data's pointer after its
+ * lookup (7 bytes moved) and the menu handler (13 push bytes moved), per game and code version. */
+static const unsigned char u2_eu_menu_store[]={0x49,0x89,0x86,0xa8,0x17,0x00,0x00,0x83,0x38,0x00,0x0f,0x8e};
+static const unsigned char u2_us_menu_store[]={0x48,0x89,0x83,0xa8,0x17,0x00,0x00,0x83,0x38,0x00,0x0f,0x8e};
+static const unsigned char u3_eu_menu_store[]={0x49,0x89,0x87,0x00,0x14,0x00,0x00,0x83,0x38,0x00,0x0f,0x8e};
+static const unsigned char u3_us_menu_store[]={0x49,0x89,0x86,0x00,0x14,0x00,0x00,0x83,0x38,0x00,0x0f,0x8e};
+static const unsigned char u2_eu_menu_handler[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
+                                                 0x48,0x81,0xec,0x68,0x01,0x00,0x00,0x89,0x95,0x8c,0xfe};
+static const unsigned char u2_us_menu_handler[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
+                                                 0x48,0x81,0xe4,0xe0,0xff,0xff,0xff,0x48,0x81,0xec,0x40,0x02,0x00,0x00,0x89};
+static const unsigned char u3_eu_menu_handler[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
+                                                 0x48,0x81,0xec,0x08,0x03,0x00,0x00,0x89,0x95,0xfc,0xfc};
+static const unsigned char u3_us_menu_handler[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
+                                                 0x48,0x81,0xec,0xe8,0x02,0x00,0x00,0x89,0x95,0x24,0xfd};
+/* Mevlock's hooks (fixed offsets, verified by their signature): their callbacks take the saved registers as his
+ * thunk lays them out (flat_regs: rbx first, the return address at [9+16]). */
+#define MV(name,off,sig,sig_size,moved_bytes,cb,patch_bytes) \
+    {name,NULL,0,moved_bytes,(RuntimeGuestFn)(void (*)(void))(cb),patch_bytes,off,sig,sig_size,1}
 /* antikmewzik's hooks sit at fixed offsets of CUSA02320 (pattern NULL, see RuntimeGuestCallback); their callbacks take
  * no register block. */
 #define AT(name,off,sig,sig_size,moved_bytes,cb,patch_bytes) \
@@ -5337,6 +5641,9 @@ static int fork_camera_required(const RuntimeGuestCallback *c) {
 static int ours_camera_entry(const RuntimeGuestCallback *c) {
     return c->pattern && game_index(c->name)>=0 && strstr(c->name,"pattern)");
 }
+/* The pattern entries leave flat_regs out (0: the RuntimeGuestRegs block). */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmissing-field-initializers"
 static const RuntimeGuestCallback guest_callbacks[]={
     O_GUEST_CALLBACKS
     /* U1 script native pad-get-gesture-interval (1.00 at 0x2f3130, 1.02 at 0x2f37c0) */
@@ -5475,8 +5782,54 @@ static const RuntimeGuestCallback guest_callbacks[]={
      sizeof(u1_photo_row_2_patch),NULL,u1_photo_row_2_patch),
     AT("U1 options menu without photo mode (3)",0x1452eb,u1_photo_row_3_code,sizeof(u1_photo_row_3_code),
      sizeof(u1_photo_row_3_patch),NULL,u1_photo_row_3_patch),
+    /* Mevlock: main menu Quit, checkpoint jumps, U3 heap free notes, U2 Chapter Select weapons, job descriptor guard,
+     * U3 light ortho guard, U3 platform change, U3 menu music ("U1 main menu Quit (1.02)" rides on "U1 menu add item";
+     * his mouse camera, NaN and move pool entries are covered by drakolordx7's above) */
+    MV("U2 main menu Quit (EU)",0x29d7da,u2_eu_menu_store,sizeof(u2_eu_menu_store),7,runtime_exit_menu_u2_data,NULL),
+    MV("U2 main menu Quit (1.02)",0x5c5433,u2_us_menu_store,sizeof(u2_us_menu_store),7,runtime_exit_menu_u2_data,NULL),
+    MV("U3 main menu Quit (EU)",0x1e408a,u3_eu_menu_store,sizeof(u3_eu_menu_store),7,runtime_exit_menu_u3_data,NULL),
+    MV("U3 main menu Quit (1.02)",0x6496f1,u3_us_menu_store,sizeof(u3_us_menu_store),7,runtime_exit_menu_u3_data,NULL),
+    MV("U2 main menu Quit handler (EU)",0x29e980,u2_eu_menu_handler,sizeof(u2_eu_menu_handler),13, runtime_exit_menu_u2_handler,NULL),
+    MV("U2 main menu Quit handler (1.02)",0x5c8840,u2_us_menu_handler,sizeof(u2_us_menu_handler),13, runtime_exit_menu_u2_handler,NULL),
+    MV("U3 main menu Quit handler (EU)",0x1e54b0,u3_eu_menu_handler,sizeof(u3_eu_menu_handler),13, runtime_exit_menu_u3_handler,NULL),
+    MV("U3 main menu Quit handler (1.02)",0x64ce90,u3_us_menu_handler,sizeof(u3_us_menu_handler),13, runtime_exit_menu_u3_handler,NULL),
+    MV("U1 main menu Quit (EU)",0x132d70,u1_add_to_page_code,sizeof(u1_add_to_page_code),13, runtime_exit_menu_u1_eu_add,NULL),
+    MV("U1 menu Quit handler (EU)",0x148a30,u1_menu_handler_eu_code,sizeof(u1_menu_handler_eu_code),20, runtime_exit_menu_u1_eu_handler,NULL),
+    MV("U1 menu Quit handler (1.02)",0x148e80,u1_menu_handler_us_code,sizeof(u1_menu_handler_us_code),20, runtime_exit_menu_u1_us_handler,NULL),
+    MV("U1 checkpoint jumps (EU)",0xe8f60,u1_menu_update_code,sizeof(u1_menu_update_code),21, runtime_checkpoint_frame_u1_eu,NULL),
+    MV("U1 checkpoint jumps (1.02)",0xe9050,u1_menu_update_code,sizeof(u1_menu_update_code),21, runtime_checkpoint_frame_u1_us,NULL),
+    MV("U2 checkpoint jumps (EU)",0x1cd800,u2_menu_update_eu_code,sizeof(u2_menu_update_eu_code),20, runtime_checkpoint_frame_u2_eu,NULL),
+    MV("U2 checkpoint jumps (1.02)",0x4b43f0,u2_menu_update_us_code,sizeof(u2_menu_update_us_code),23, runtime_checkpoint_frame_u2_us,NULL),
+    MV("U3 checkpoint jumps (EU)",0x6cbdb0,u3_menu_update_eu_code,sizeof(u3_menu_update_eu_code),20, runtime_checkpoint_frame_eu,NULL),
+    MV("U3 checkpoint jumps (1.02)",0x103ff10,u3_menu_update_us_code,sizeof(u3_menu_update_us_code),23, runtime_checkpoint_frame_us,NULL),
+    MV("U3 heap free (GPU data)",0x494a70,u3_heap_free_code,sizeof(u3_heap_free_code),6,u3_heap_free,NULL),
+    MV("U3 heap free (GPU data, US)",0xd9ce70,u3_heap_free_us_code,sizeof(u3_heap_free_us_code),6,u3_heap_free,NULL),
+    MV("U2 Chapter Select weapons: PlayTask (EU)",0x4354f0,u2_play_task_eu,sizeof(u2_play_task_eu),6, u2_chapter_play_hook,NULL),
+    MV("U2 Chapter Select weapons: TaskActivate (EU)",0x439390,u2_task_activate_eu,sizeof(u2_task_activate_eu),6, u2_chapter_activate_eu,NULL),
+    MV("U2 Chapter Select weapons: PlayTask (1.02)",0xa57dc0,u2_play_task_us,sizeof(u2_play_task_us),6, u2_chapter_play_hook,NULL),
+    MV("U2 Chapter Select weapons: TaskActivate (1.02)",0xa5c320,u2_task_activate_us,sizeof(u2_task_activate_us),6, u2_chapter_activate_us,NULL),
+    MV("U1 job descriptor guard (1.02, stub)",0x617602,u1_job_cave_code,sizeof(u1_job_cave_code), sizeof(u1_job_cave_stub),NULL,u1_job_cave_stub),
+    MV("U1 job descriptor guard (1.02, jump)",0x616aed,u1_job_loads_code,sizeof(u1_job_loads_code), sizeof(u1_job_loads_jump),NULL,u1_job_loads_jump),
+    MV("U2 job descriptor guard (1.02, stub)",0xd25b10,u2_job_cave_code,sizeof(u2_job_cave_code), sizeof(u2_job_cave_stub),NULL,u2_job_cave_stub),
+    MV("U2 job descriptor guard (1.02, jump)",0xd24ffd,u2_job_loads_code,sizeof(u2_job_loads_code), sizeof(u2_job_loads_jump),NULL,u2_job_loads_jump),
+    MV("U3 job descriptor guard (1.02, stub)",0xf89a70,u3_job_cave_code,sizeof(u3_job_cave_code), sizeof(u3_job_cave_stub),NULL,u3_job_cave_stub),
+    MV("U3 job descriptor guard (1.02, jump)",0xf88f5d,u3_job_loads_code,sizeof(u3_job_loads_code), sizeof(u3_job_loads_jump),NULL,u3_job_loads_jump),
+    MV("U1 job descriptor guard (1.00, stub)",0x4ed843,u1_job_cave_code_100,sizeof(u1_job_cave_code_100), sizeof(u1_job_cave_stub_100),NULL,u1_job_cave_stub_100),
+    MV("U1 job descriptor guard (1.00, jump)",0x4ed2a7,u1_job_loads_code_100,sizeof(u1_job_loads_code_100), sizeof(u1_job_loads_jump_100),NULL,u1_job_loads_jump_100),
+    MV("U2 job descriptor guard (1.00, stub)",0x67bb63,u2_job_cave_code_100,sizeof(u2_job_cave_code_100), sizeof(u2_job_cave_stub_100),NULL,u2_job_cave_stub_100),
+    MV("U2 job descriptor guard (1.00, jump)",0x67b5b7,u2_job_loads_code_100,sizeof(u2_job_loads_code_100), sizeof(u2_job_loads_jump_100),NULL,u2_job_loads_jump_100),
+    MV("U3 job descriptor guard (1.00, stub)",0x62a5b3,u3_job_cave_code_100,sizeof(u3_job_cave_code_100), sizeof(u3_job_cave_stub_100),NULL,u3_job_cave_stub_100),
+    MV("U3 job descriptor guard (1.00, jump)",0x62a017,u3_job_loads_code_100,sizeof(u3_job_loads_code_100), sizeof(u3_job_loads_jump_100),NULL,u3_job_loads_jump_100),
+    MV("U3 light ortho guard (1.02, stub)",0xf770b7,u3_light_ortho_cave_102,sizeof(u3_light_ortho_cave_102), sizeof(u3_light_ortho_stub_102),NULL,u3_light_ortho_stub_102),
+    MV("U3 light ortho guard (1.02, call)",0xf3cac8,u3_light_ortho_site_102,sizeof(u3_light_ortho_site_102), sizeof(u3_light_ortho_call_102),NULL,u3_light_ortho_call_102),
+    MV("U3 light ortho guard (1.00, stub)",0x618e2e,u3_light_ortho_cave_100,sizeof(u3_light_ortho_cave_100), sizeof(u3_light_ortho_stub_100),NULL,u3_light_ortho_stub_100),
+    MV("U3 light ortho guard (1.00, call)",0x5dcf14,u3_light_ortho_site_100,sizeof(u3_light_ortho_site_100), sizeof(u3_light_ortho_call_100),NULL,u3_light_ortho_call_100),
+    MV("U3 platform change is not platform motion (1.02)",0x1195038,u3_platdelta_code,8,8,u3_platdelta,NULL),
+    MV("U3 platform change is not platform motion (1.00)",0x7e0df8,u3_platdelta_code_100,8,8,u3_platdelta,NULL),
+    MV("U3 menu music into the London Underground (1.00)",0x69b13d,u3_menu_music_code_100,sizeof(u3_menu_music_code_100),7, u3_menu_music_into_level,NULL),
 
 };
+#pragma clang diagnostic pop
 void runtime_guest_callbacks_verified(const uint8_t *verified, size_t count) {
     int required[3]={0,0,0}, ok[3]={0,0,0};
     for (size_t i=0;i<count && i<sizeof(guest_callbacks)/sizeof(*guest_callbacks);++i) {
@@ -7945,7 +8298,7 @@ static void sample_host(PadData *d) {
     d->left_x=d->left_y=d->right_x=d->right_y=128;
     d->orientation[3]=1.0f;
     d->connected=1; d->connected_count=connected_count ? connected_count : 1;
-    d->timestamp=now_us();
+    d->timestamp=runtime_guest_monotonic_us(); /* the game's clock (BB_TIME_SCALE) */
     static int loaded;
     if (!loaded) { load_input(); loaded=1; }
     SDL_Gamepad *g=current_gamepad();
@@ -7955,6 +8308,21 @@ static void sample_host(PadData *d) {
     int wheel=0, captured=bbgpu_mouse_sample(&mdx,&mdy,&mouse,&wheel);
     /* The window tells which device was used last (keyboard / mouse, PlayStation pad, Xbox pad). With a controller, everything made for
      * the PC (keys, mouse look, menu mouse, walk key, the keyboard row) is out: the game gets what a PS4 pad gives. */
+    /* SDL delivers gamepad events in the background too (window.cpp): the game takes them
+     * only while its window is in front, unless the player chose the controller to keep working
+     * in the background (BB_PAD_BACKGROUND=1, launcher Controls page; the game on one screen,
+     * other programs on the other). The keyboard and mouse are only ever read in front. */
+    static int pad_background=-1;
+    if (pad_background<0) {
+        const char *e=getenv("BB_PAD_BACKGROUND");
+        pad_background=e && e[0]=='1';
+        if (pad_background) printf("Runtime: the controller keeps working while the game window is in the background\n");
+    }
+    const int background=!bbgpu_window_foreground();
+    if (background) {
+        if (!pad_background) g=NULL;
+        mdx=mdy=0; mouse=0; wheel=0; captured=0; wheel_until_us[0]=wheel_until_us[1]=0;
+    }
     const int pad_only=g && bbgpu_input_mode()!=0;
     { static int was_pad_only; if (was_pad_only && !pad_only && g) pad_rumble(g,0,0,0); was_pad_only=pad_only; } /* back to keyboard / mouse: stop shaking */
     pad_only_mode=pad_only;
@@ -7968,10 +8336,10 @@ static void sample_host(PadData *d) {
         scripted=file && *file && !(host && host[0]=='1');
     }
     if (scripted) return;
-    const uint64_t now=d->timestamp;
+    const uint64_t now=now_us();
     if (wheel>0) wheel_until_us[0]=now+80000;
     if (wheel<0) wheel_until_us[1]=now+80000;
-    const bool *k=SDL_WasInit(SDL_INIT_VIDEO) && !pad_only ? SDL_GetKeyboardState(NULL) : NULL;
+    const bool *k=SDL_WasInit(SDL_INIT_VIDEO) && !pad_only && !background ? SDL_GetKeyboardState(NULL) : NULL;
     static int layout_logged;
     if (k && !layout_logged) { layout_logged=1; log_layout_keys(); }
     if (g) {
@@ -8210,7 +8578,7 @@ static void sample_host(PadData *d) {
             /* turn rate in degrees/s, smoothed over 12 ms (mouse reports arrive in bursts) */
             const float alpha=1.0f-SDL_expf(-dt/0.012f), scale=MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity;
             mouse_vx+=alpha*(mdx/dt*scale-mouse_vx);
-            mouse_vy+=alpha*((input.mouse_invert_y ? -mdy : mdy)/dt*scale-mouse_vy);
+            mouse_vy+=alpha*((input.mouse_invert_y ? -mdy : mdy)*input.mouse_vertical/dt*scale-mouse_vy);
             if (mdx==0 && mouse_vx>-1.0f && mouse_vx<1.0f) mouse_vx=0;
             if (mdy==0 && mouse_vy>-1.0f && mouse_vy<1.0f) mouse_vy=0;
             /* U2 animations (grab, vault, ledge): the game's stick block is built by image+0x431580 with its length clamped to 1, which caps the turn at
@@ -8389,12 +8757,68 @@ static void replay_sample(PadData *d) {
     d->left_x=s->axes[0]; d->left_y=s->axes[1]; d->right_x=s->axes[2]; d->right_y=s->axes[3];
     d->l2=s->l2; d->r2=s->r2;
 }
+/* BB_DEV_MENU=1 (experiment, all three games 1.02, EU and US): F11 opens and closes Naughty Dog's developer menu,
+ * which the retail games build but give no way to open: the menu's "open" byte (the game's code checks it) is
+ * flipped. Per build, the root pointers of the menus, where their names lie (the names tell which build this
+ * is; any other game or release is left alone) and the open byte. Uncharted 1 has no Quick Menu (quick_name 0).
+ * US = CUSA02320 / CUSA02344 (one executable per game). */
+static const struct { uintptr_t dev_name, quick_name, dev_root, quick_root; unsigned open; } dev_menu_builds[]={
+    {0xf60a72,0xfacfe0,0x142ee88,0x196cdd0,0x90},   /* Uncharted 3 EU CUSA02343 */
+    {0x1458d8a,0x1470aa3,0x17b4a38,0x1ae9ef8,0x90}, /* Uncharted 3 US */
+    {0xb4eeab,0xb9700b,0xebbdc8,0xfaf1c0,0x90},     /* Uncharted 2 EU */
+    {0xe7cf5c,0xe96390,0x11160c8,0x1161ef8,0x90},   /* Uncharted 2 US */
+    {0x79eaf5,0,0xa8dbf0,0,0x88},                   /* Uncharted 1 EU */
+    {0x7962c5,0,0xa51af0,0,0x88},                   /* Uncharted 1 US */
+};
+static int dev_menu_name_at(uintptr_t base, size_t size, uintptr_t at, const char *name) {
+    const size_t n=strlen(name)+1;
+    return at && at+n<=size && !memcmp((const void *)(base+at),name,n);
+}
+static void dev_menu_key(void) {
+    static int checked, on, f11_was_down, f8_was_down;
+    if (!checked) { const char *e=getenv("BB_DEV_MENU"); on=e && e[0]=='1'; checked=1; }
+    if (!on || !sdl_ready) return;
+    const bool *k=SDL_GetKeyboardState(NULL);
+    const int f11=k && k[SDL_SCANCODE_F11], f8=k && k[SDL_SCANCODE_F8];
+    /* F8: the "Quick Menu" (player and actor tools: Invincible Player, Reset Actors, ...), the game's second
+     * debug menu, built at the same start-up step (root pointers in dev_menu_builds). (Shift is a game
+     * key, taken by the keyboard bindings, so it cannot pick the menu.) */
+    const int quick=f8 && !f8_was_down;
+    if ((f11 && !f11_was_down) || quick) {
+        const char *name=quick ? "Quick menu" : "Dev menu";
+        const uintptr_t base=runtime_image_base();
+        const size_t size=runtime_image_size();
+        int build=-1;
+        for (int b=0;base && b<(int)(sizeof(dev_menu_builds)/sizeof(dev_menu_builds[0])) && build<0;++b)
+            if (dev_menu_name_at(base,size,dev_menu_builds[b].dev_name,"Dev Menu") &&
+                (!dev_menu_builds[b].quick_name ||
+                 dev_menu_name_at(base,size,dev_menu_builds[b].quick_name,"Quick Menu"))) build=b;
+        if (build<0) {
+            printf("%s: not this game or release (the offsets are for the 1.02 games, EU and US)\n",name);
+        } else if (quick && !dev_menu_builds[build].quick_root) {
+            printf("%s: this game has none\n",name);
+        } else {
+            unsigned char *menu=*(unsigned char **)(base+(quick ? dev_menu_builds[build].quick_root
+                                                                  : dev_menu_builds[build].dev_root));
+            const unsigned open=dev_menu_builds[build].open;
+            if (!menu) printf("%s: not built yet\n",name);
+            else {
+                menu[open]^=1;
+                printf("%s: %s (menu at %p)\n",name,menu[open] ? "opened" : "closed",(void *)menu);
+            }
+        }
+        fflush(stdout);
+    }
+    f11_was_down=f11;
+    f8_was_down=f8;
+}
 /* After the menu or the text dialog closes, buttons still held (the Cross that accepted a
  * name) stay hidden until released: the game would take them as a new press. */
 static int hold_after_capture;
 static void sample(PadData *d) {
     sample_host(d);
     if (bbgpu_overlay_captures_input()) { hold_after_capture=1; return; }
+    dev_menu_key();
     record_sample(d);
     read_inject();
     /* scripted mouse motion (mx= my=) goes where the player's mouse would */
@@ -8416,6 +8840,7 @@ static void sample(PadData *d) {
     aim_held=l2_held || ((d->buttons & BTN_L1) && zoom_camera_us && now_us()-zoom_camera_us<100000) || (u2_zoom_top_us && now_us()-u2_zoom_top_us<100000) || (u3_turret_us && now_us()-u3_turret_us<100000);
     { static int prev_circle; const int c=(d->buttons & BTN_CIRCLE)!=0; if (c && !prev_circle && aim_held) u3_roll_press_us=now_us(); prev_circle=c; }   /* U3: the roll (Circle) pressed while aiming */
     { static int prev_l3; const int c=(d->buttons & BTN_L3)!=0; if (c && !prev_l3 && aim_held) u3_swap_press_us=now_us(); prev_l3=c; }   /* U3: the shoulder switch (L3) pressed while aiming */
+    if (aim_held) bbgpu_note_aiming(); /* BB_DOF=aim: no depth of field while aiming */
     if (mouse_debug()) { static int prev_aim=-1; if (aim_held!=prev_aim) printf("Mouse: aim_held=%d T=%.4f\n",aim_held,now_us()*1e-6); prev_aim=aim_held; }
     if (aim_held) aim_blend_until_us=now_us()+1300000;
     aim_native=aim_held && zoom_camera_us && now_us()-zoom_camera_us<100000 && !(u2_zoom_under_us && now_us()-u2_zoom_under_us<100000) &&
@@ -8487,6 +8912,7 @@ static ABI int32_t pad_close(int32_t handle) {
 static ABI int32_t pad_read_state(int32_t handle, PadData *data) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
     if (!data) return ERR_INVALID_ARG;
+    bbgpu_input_sample(); /* low latency mode: a new frame starts here and may wait (outside the lock) */
     pthread_mutex_lock(&lock);
     sample(data); ++reads;
     pthread_mutex_unlock(&lock);

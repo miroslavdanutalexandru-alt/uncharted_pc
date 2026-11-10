@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdio>
 #include <cstdlib>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
@@ -15,10 +16,9 @@
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_xess.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_low_latency.h"
 #include "video_core/renderer_vulkan/vk_vram.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
-#include "video_core/renderer_vulkan/vk_shader_util.h"
-#include "bbport_hostmem.h"
 
 #include <vk_mem_alloc.h>
 
@@ -186,12 +186,6 @@ Instance::Instance(const Frontend::WindowSystemInfo& window_info, s32 physical_d
     format_properties = GetFormatProperties(physical_device);
     properties = physical_device.getProperties();
     memory_properties = physical_device.getMemoryProperties();
-    // bbport: GeForce GTX 10 series (Pascal, compute capability 6.x: GP100 0x15f0-0x15ff, GP10x
-    // 0x1b00-0x1d7f; Volta starts at 0x1d81) resets the display driver on the 1024-thread x 64
-    // register compute group of Uncharted (#400, #600): those cards run it as 2 x 512.
-    SetAutomaticWorkgroupSplit(properties.vendorID == 0x10de &&
-                               ((properties.deviceID >= 0x15f0 && properties.deviceID <= 0x15ff) ||
-                                (properties.deviceID >= 0x1b00 && properties.deviceID <= 0x1d7f)));
     CollectDeviceParameters();
     ASSERT_MSG(properties.apiVersion >= TargetVulkanApiVersion,
                "Vulkan {}.{} is required, but only {}.{} is supported by device!",
@@ -315,11 +309,23 @@ bool Instance::CreateDevice() {
     custom_border_color = add_extension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     depth_clip_control = add_extension(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
     depth_clip_enable = add_extension(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
-    // bbport: Intel's Windows driver draws nothing with it (HD 630: black screen, issue #56; the
-    // God of War III port saw the same). BB_VERTEX_INPUT_DYNAMIC=1/0 forces it on or off.
+    // bbport (BB_GPL=1, pipeline library study): split-layout pipelines need the extension's feature
+    // (independent descriptor sets). Off by default: the device is created as before.
+    if (const char* gpl_env = std::getenv("BB_GPL"); gpl_env && gpl_env[0] == '1') {
+        graphics_pipeline_library = add_extension(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+                                    add_extension(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+        std::printf("Pipelines: graphics pipeline libraries %s (BB_GPL=1)\n",
+                    graphics_pipeline_library ? "on" : "not supported");
+    }
+    // bbport: Intel's Windows driver drew nothing with it on older GPUs (HD 630: black screen, issue #56; the
+    // God of War III port saw the same). Intel Arc draws correctly with it (Arc iGPU, driver 101.9175, U3,
+    // 2026-11-06): it stays on there, so the shipped pipeline keys (made without vertex formats) can be prepared;
+    // the first session after the preparation is slow while the driver builds its own vertex code, later ones
+    // run normally. BB_VERTEX_INPUT_DYNAMIC=1/0 forces it on or off.
     const char* vertex_input_env = std::getenv("BB_VERTEX_INPUT_DYNAMIC");
+    const bool intel_arc = GetVendorID() == 0x8086 && GetModelName().find("Arc") != std::string_view::npos;
     const bool vertex_input_wanted =
-        vertex_input_env ? vertex_input_env[0] == '1' : GetVendorID() != 0x8086;
+        vertex_input_env ? vertex_input_env[0] == '1' : (GetVendorID() != 0x8086 || intel_arc);
     vertex_input_dynamic_state =
         vertex_input_wanted && add_extension(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
     list_restart = add_extension(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME);
@@ -448,38 +454,28 @@ bool Instance::CreateDevice() {
             break;
         }
     }
-    // bbport: RADV (Steam Deck) has no transfer-only family and one graphics queue, so there was
-    // no side queue. An async compute family copies as well. Used for the read backs of
-    // BB_GPU_MERGE=0 only (BufferCache::DownloadOnSideQueue); the merging default keeps the
-    // device as it was.
-    const char* merge_env = std::getenv("BB_GPU_MERGE");
-    const bool accurate_gpu_memory = merge_env && merge_env[0] == '0';
-    for (u32 i = 0; accurate_gpu_memory && side_queue_family_index == queue_family_index &&
-                    i < family_properties.size();
-         ++i) {
-        const auto flags = family_properties[i].queueFlags;
-        if (!(flags & vk::QueueFlagBits::eGraphics) && (flags & vk::QueueFlagBits::eCompute) &&
-            (flags & vk::QueueFlagBits::eTransfer) && family_properties[i].queueCount > 0) {
-            side_queue_family_index = i;
-        }
-    }
     const bool side_family = side_queue_family_index != queue_family_index;
+    // bbport: sparse binds (buffer arenas) need a queue family with sparse binding; some GPUs'
+    // graphics family has none. Another family is used then, not the side queue's when another
+    // has it (that queue is used from the read-back thread). By Hugo Borges (1b2c699d, via
+    // drakolordx7's community fork).
     sparse_queue_family_index = queue_family_index;
-    if (!(family_properties[sparse_queue_family_index].queueFlags &
-          vk::QueueFlagBits::eSparseBinding)) {
-        bool found = false;
+    if (!(family_properties[queue_family_index].queueFlags & vk::QueueFlagBits::eSparseBinding)) {
+        std::optional<u32> found;
         for (u32 i = 0; i < family_properties.size(); ++i) {
             if (family_properties[i].queueCount &&
-                (family_properties[i].queueFlags & vk::QueueFlagBits::eSparseBinding)) {
-                sparse_queue_family_index = i;
-                found = true;
-                break;
+                (family_properties[i].queueFlags & vk::QueueFlagBits::eSparseBinding) &&
+                (!found || *found == side_queue_family_index)) {
+                found = i;
             }
         }
         if (!found) {
             LOG_CRITICAL(Render_Vulkan, "No queue supports sparse binding.");
             return false;
         }
+        sparse_queue_family_index = *found;
+        std::printf("GPU: sparse binds on queue family %u (the graphics family has none)\n",
+                    sparse_queue_family_index);
     }
     const u32 graphics_queues =
         side_family ? 1u : std::min<u32>(2u, family_properties[queue_family_index].queueCount);
@@ -510,7 +506,6 @@ bool Instance::CreateDevice() {
     vk12_features = feature_chain.get<vk::PhysicalDeviceVulkan12Features>();
     vk13_features = feature_chain.get<vk::PhysicalDeviceVulkan13Features>();
     // bbport: DLSS (optional bridge DLL) needs its own device extensions on NVIDIA GPUs.
-    const size_t renderer_extension_count = enabled_extensions.size();
     std::vector<const char*> dlss_extensions;
     if (Dlss* dlss = Dlss::Get()) {
         dlss->AppendDeviceExtensions(*instance, physical_device, dlss_extensions);
@@ -532,6 +527,17 @@ bool Instance::CreateDevice() {
                 enabled_extensions.size() < enabled_extensions.capacity()) {
                 enabled_extensions.push_back(name);
             }
+        }
+    }
+    // bbport: low latency mode (NVIDIA Reflex / AMD Anti-Lag 2, BB_LOW_LATENCY).
+    std::vector<const char*> latency_extensions;
+    void* latency_features =
+        LowLatency::PrepareDevice(physical_device, available_extensions, latency_extensions);
+    for (const char* name : latency_extensions) {
+        if (std::none_of(enabled_extensions.begin(), enabled_extensions.end(),
+                         [&](const char* e) { return std::string_view{e} == name; }) &&
+            enabled_extensions.size() < enabled_extensions.capacity()) {
+            enabled_extensions.push_back(name);
         }
     }
     vk::StructureChain device_chain = {
@@ -693,7 +699,13 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceAddressBindingReportFeaturesEXT{
             .reportAddressBinding = true,
         },
+        vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT{
+            .graphicsPipelineLibrary = true,
+        },
     };
+    if (!graphics_pipeline_library) {
+        device_chain.unlink<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
+    }
     if (!g_device_fault_ext) {
         device_chain.unlink<vk::PhysicalDeviceFaultFeaturesEXT>();
     }
@@ -757,38 +769,28 @@ bool Instance::CreateDevice() {
         device_chain.unlink<vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE>();
     }
 
+    if (latency_features) {
+        auto* tail = reinterpret_cast<VkBaseOutStructure*>(
+            &device_chain.get<vk::PhysicalDeviceFeatures2>());
+        while (tail->pNext) {
+            tail = tail->pNext;
+        }
+        tail->pNext = static_cast<VkBaseOutStructure*>(latency_features);
+    }
     // bbport: XeSS enables its features in the chain (and may append structures to its end).
     if (Xess* xess = Xess::Get()) {
         xess->PatchDeviceFeatures(*instance, physical_device,
                                   &device_chain.get<vk::PhysicalDeviceFeatures2>());
     }
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
-    if (device_result != vk::Result::eSuccess && enabled_extensions.size() > renderer_extension_count) {
-        // bbport: NGX can list its extensions while a driver part they need is missing or out
-        // of date. DLSS is optional: retry without its extensions, with DLSS off for this run.
-        // From parsifal295 (PR #58).
-        LOG_WARNING(Render_Vulkan, "Device creation with the DLSS extensions failed: {}; retrying "
-                                   "without DLSS", vk::to_string(device_result));
-        if (Dlss* dlss = Dlss::Get()) {
-            dlss->Disable(fmt::format("the Vulkan device failed with its extensions: {} (update "
-                                      "or reinstall the NVIDIA driver)",
-                                      vk::to_string(device_result)));
-        }
-        enabled_extensions.resize(renderer_extension_count);
-        device_chain.get().enabledExtensionCount = static_cast<u32>(enabled_extensions.size());
-        auto retry = physical_device.createDeviceUnique(device_chain.get());
-        device_result = retry.result;
-        dev = std::move(retry.value);
-    }
     if (device_result != vk::Result::eSuccess) {
         LOG_CRITICAL(Render_Vulkan, "Failed to create device: {}", vk::to_string(device_result));
         return false;
     }
     device = std::move(dev);
-    // bbport: the device-lost report reads the driver's fault info from this handle.
-    SetDeviceLostDevice(*device);
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
+    LowLatency::OnDevice(*device);
     if (Dlss* dlss = Dlss::Get()) {
         dlss->Initialize(*instance, physical_device, *device);
     }
@@ -841,6 +843,15 @@ bool Instance::CreateDevice() {
     static const Instance* vram_instance = nullptr;
     vram_instance = this;
     Vram::allows = [](u64 bytes) { return vram_instance->VramAllows(bytes); };
+    // bbport: the subgroup (lane) width the guest's 64-lane waves are split by, and whether compute shaders are held
+    // to it (FixedComputeSubgroupSize; Intel can pick 8, 16 or 32 per shader).
+    const u32 fixed = IsSubgroupSize64Supported() ? 64 : FixedComputeSubgroupSize();
+    std::printf("GPU: subgroups of %u lanes (driver range %u-%u, size control %s, compute %s); compute shaders run "
+                "with %s\n",
+                vk11_props.subgroupSize, vk13_props.minSubgroupSize, vk13_props.maxSubgroupSize,
+                vk13_features.subgroupSizeControl ? "yes" : "no",
+                (vk13_props.requiredSubgroupSizeStages & vk::ShaderStageFlagBits::eCompute) ? "yes" : "no",
+                fixed ? fmt::format("{} lanes (fixed)", fixed).c_str() : "the driver's choice");
     return true;
 }
 
@@ -901,8 +912,8 @@ void Instance::CollectDeviceParameters() {
     const std::string extensions = fmt::format("{}", fmt::join(available_extensions, ", "));
 
     // bbport: the GPU, its VRAM and the driver in every log (LOG_INFO is filtered out by
-    // default), flushed so it is there even if the device is lost right after. Idea from
-    // parsifal295 (PR #61).
+    // default), flushed so it is there even if the device is lost right after. From SuperMedo's
+    // 33e1b301 (idea from parsifal295), via drakolordx7's community fork.
     u64 vram = 0;
     const auto heaps = physical_device.getMemoryProperties();
     for (u32 i = 0; i < heaps.memoryHeapCount; ++i) {
@@ -921,6 +932,10 @@ void Instance::CollectDeviceParameters() {
     LOG_INFO(Render_Vulkan, "GPU_Vulkan_Version: {}", api_version);
     LOG_INFO(Render_Vulkan, "GPU_Vulkan_Extensions: {}", extensions);
 }
+
+// bbport: BB_VRAM_SIMULATE_MIB: the ballast held and the simulated size (0: off). The usage the
+// caches see leaves the ballast out, and the driver's budget is capped at the simulated size.
+static u64 vram_ballast_bytes = 0, vram_simulated_bytes = 0;
 
 void Instance::CollectPhysicalMemoryInfo() {
     vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
@@ -953,10 +968,46 @@ void Instance::CollectPhysicalMemoryInfo() {
         // If memory budget is not supported, use the size of the heap as the budget.
         total_memory_budget += memory_props.memoryHeaps[i].size;
     }
-    Vram::device_memory.store(Vram::TestLimit() ? Vram::TestLimit() : total_memory_budget,
-                              std::memory_order_relaxed);
     if (!IsIntegrated()) {
-        if (const u64 test_limit = Vram::TestLimit()) {
+        // bbport test setting: BB_VRAM_SIMULATE_MIB=<MiB> behaves like a card with that much VRAM.
+        // The rest is allocated as ballast (device-local memory held for the whole run, so the
+        // driver really has less room) and left out of the budget our caches size themselves by.
+        if (const char* sim = std::getenv("BB_VRAM_SIMULATE_MIB"); sim && *sim && local_memory) {
+            const u64 target = std::strtoull(sim, nullptr, 10) << 20;
+            if (target >= 1_GB && target < local_memory) {
+                u32 type = ~0u;
+                for (u32 t = 0; t < memory_props.memoryTypeCount; ++t) {
+                    const auto flags = memory_props.memoryTypes[t].propertyFlags;
+                    if ((flags & vk::MemoryPropertyFlagBits::eDeviceLocal) &&
+                        !(flags & vk::MemoryPropertyFlagBits::eHostVisible)) {
+                        type = t;
+                        break;
+                    }
+                }
+                auto& ballast = ballast_memory;
+                u64 held = 0;
+                const u64 want = local_memory - target;
+                while (type != ~0u && held < want) {
+                    const u64 chunk = std::min<u64>(want - held, 512_MB);
+                    auto [result, memory] = device->allocateMemory(
+                        vk::MemoryAllocateInfo{.allocationSize = chunk, .memoryTypeIndex = type});
+                    if (result != vk::Result::eSuccess) {
+                        break;
+                    }
+                    ballast.push_back(memory);
+                    held += chunk;
+                }
+                vram_ballast_bytes = held;
+                vram_simulated_bytes = target;
+                total_memory_budget = std::min<u64>(total_memory_budget, target);
+                std::printf("GPU: simulating %llu MiB of VRAM (BB_VRAM_SIMULATE_MIB): %llu MiB held as "
+                            "ballast, budget %llu MiB\n",
+                            static_cast<unsigned long long>(target >> 20),
+                            static_cast<unsigned long long>(held >> 20),
+                            static_cast<unsigned long long>(total_memory_budget >> 20));
+                std::fflush(stdout);
+            }
+        } else if (const u64 test_limit = Vram::TestLimit()) {
             // bbport: BB_TEST_VRAM_MB: a card of that size; the driver's budget is ~90% of it.
             total_memory_budget = test_limit / 10 * 9;
             LOG_INFO(Render_Vulkan, "Video memory simulated: {} MiB ({}), budget {} MiB",
@@ -965,6 +1016,22 @@ void Instance::CollectPhysicalMemoryInfo() {
         // We reserve some memory for the system.
         const u64 system_memory = std::min<u64>(total_memory_budget / 8, 1_GB);
         total_memory_budget -= system_memory;
+        // bbport: small cards place some buffers in system memory (Vram::SmallCard).
+        Vram::startup_budget.store(total_memory_budget, std::memory_order_relaxed);
+        if (Vram::SmallCard()) {
+            // Player logs: a small card drawing above 1920x1080 may not fit (2560x1440 on 4 GB
+            // went past the budget and ran at about half speed now and then).
+            unsigned width = 1920, height = 1080;
+            if (const char* res = std::getenv("BB_RENDER_RES")) {
+                std::sscanf(res, "%ux%u", &width, &height);
+            }
+            std::printf("GPU: small card, %llu MiB for the game, rendering %ux%u%s\n",
+                        static_cast<unsigned long long>(total_memory_budget >> 20), width, height,
+                        u64(width) * height > 1920ull * 1080 ? ": above 1920x1080 it may not fit "
+                                                               "(half speed or stutter)"
+                                                             : "");
+            std::fflush(stdout);
+        }
         return;
     }
     // Leave at least 8 GB for the system on integrated GPUs.
@@ -1030,6 +1097,18 @@ void Instance::CollectToolingInfo() const {
     }
 }
 
+// bbport: the driver's budget as the caches see it: BB_VRAM_SIMULATE_MIB leaves the ballast out and
+// caps it at the simulated size; BB_TEST_VRAM_MB caps it at ~90% of the test card.
+static u64 GameBudget(u64 budget, bool integrated) {
+    if (vram_simulated_bytes) {
+        budget = budget > vram_ballast_bytes ? budget - vram_ballast_bytes : 0;
+        budget = std::min<u64>(budget, vram_simulated_bytes);
+    } else if (const u64 test_limit = Vram::TestLimit(); test_limit && !integrated) {
+        budget = std::min<u64>(budget, test_limit / 10 * 9);
+    }
+    return budget;
+}
+
 u64 Instance::GetDeviceMemoryUsage() const {
     vk::PhysicalDeviceMemoryBudgetPropertiesEXT memory_budget_props{};
     vk::PhysicalDeviceMemoryProperties2 props = {
@@ -1041,7 +1120,7 @@ u64 Instance::GetDeviceMemoryUsage() const {
     for (const size_t heap : valid_heaps) {
         total_usage += memory_budget_props.heapUsage[heap];
     }
-    return total_usage;
+    return total_usage > vram_ballast_bytes ? total_usage - vram_ballast_bytes : 0;
 }
 
 u64 Instance::GetDeviceMemoryBudgetNow() const {
@@ -1055,10 +1134,7 @@ u64 Instance::GetDeviceMemoryBudgetNow() const {
     for (const size_t heap : valid_heaps) {
         total_budget += memory_budget_props.heapBudget[heap];
     }
-    if (const u64 test_limit = Vram::TestLimit(); test_limit && !IsIntegrated()) {
-        total_budget = std::min<u64>(total_budget, test_limit / 10 * 9);
-    }
-    return total_budget;
+    return GameBudget(total_budget, IsIntegrated());
 }
 
 void Instance::QueryMemory(u64& usage, u64& budget) const {
@@ -1071,8 +1147,37 @@ void Instance::QueryMemory(u64& usage, u64& budget) const {
         usage += memory_budget_props.heapUsage[heap];
         budget += memory_budget_props.heapBudget[heap];
     }
-    if (const u64 test_limit = Vram::TestLimit(); test_limit && !IsIntegrated()) {
-        budget = std::min<u64>(budget, test_limit / 10 * 9);
+    // BB_VRAM_SIMULATE_MIB: the ballast is not the game's (as GetDeviceMemoryUsage/Budget).
+    usage = usage > vram_ballast_bytes ? usage - vram_ballast_bytes : 0;
+    budget = GameBudget(budget, IsIntegrated());
+}
+
+void Instance::TouchBallast(vk::CommandBuffer cmdbuf) const {
+    if (ballast_memory.empty()) {
+        return;
+    }
+    if (ballast_buffers.empty()) {
+        for (const vk::DeviceMemory memory : ballast_memory) {
+            auto [result, buffer] = device->createBuffer(vk::BufferCreateInfo{
+                .size = 4096,
+                .usage = vk::BufferUsageFlagBits::eTransferDst,
+            });
+            if (result != vk::Result::eSuccess) {
+                continue;
+            }
+            if (device->bindBufferMemory(buffer, memory, 0) != vk::Result::eSuccess) {
+                device->destroyBuffer(buffer);
+                continue;
+            }
+            ballast_buffers.push_back(buffer);
+        }
+        std::printf("GPU: VRAM ballast kept resident (%zu of %zu blocks touched once a second)\n",
+                    ballast_buffers.size(), ballast_memory.size());
+    }
+    static u32 value = 0;
+    ++value;
+    for (const vk::Buffer buffer : ballast_buffers) {
+        cmdbuf.fillBuffer(buffer, 0, 4, value);
     }
 }
 
@@ -1084,8 +1189,44 @@ bool Instance::VramAllows(u64 bytes) const {
     return GetDeviceMemoryUsage() + bytes <= limit / 10 * 9;
 }
 
+Instance::VramTotals Instance::QueryVramTotals(bool with_heaps) const {
+    vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+    vk::PhysicalDeviceMemoryProperties2 props = {.pNext = &budget};
+    physical_device.getMemoryProperties2(&props);
+    VramTotals t{};
+    for (const size_t heap : valid_heaps) {
+        t.usage += budget.heapUsage[heap];
+        t.budget += budget.heapBudget[heap];
+        t.size += props.memoryProperties.memoryHeaps[heap].size;
+    }
+    t.ballast_bytes = vram_ballast_bytes;
+    t.usage = t.usage > vram_ballast_bytes ? t.usage - vram_ballast_bytes : 0;
+    t.budget = GameBudget(t.budget, IsIntegrated()); // as GetDeviceMemoryBudgetNow
+    if (allocator) {
+        VmaBudget vma[VK_MAX_MEMORY_HEAPS]{};
+        vmaGetHeapBudgets(allocator, vma);
+        for (const size_t heap : valid_heaps) {
+            t.vma_block_bytes += vma[heap].statistics.blockBytes;
+            t.vma_alloc_bytes += vma[heap].statistics.allocationBytes;
+            t.vma_blocks += vma[heap].statistics.blockCount;
+            t.vma_allocs += vma[heap].statistics.allocationCount;
+        }
+    }
+    if (with_heaps) {
+        const u32 count = props.memoryProperties.memoryHeapCount;
+        for (u32 heap = 0; heap < count && heap < VK_MAX_MEMORY_HEAPS; ++heap) {
+            const bool local = bool(props.memoryProperties.memoryHeaps[heap].flags &
+                                    vk::MemoryHeapFlagBits::eDeviceLocal);
+            t.heaps += fmt::format("{}h{}{} {}/{}/{}", t.heaps.empty() ? "" : ", ", heap,
+                                   local ? "*" : "", budget.heapUsage[heap] >> 20,
+                                   budget.heapBudget[heap] >> 20,
+                                   props.memoryProperties.memoryHeaps[heap].size >> 20);
+        }
+    }
+    return t;
+}
+
 void Instance::ReportMemory(const char* why) const {
-    bbport::hostmem::Report();
     vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
     vk::PhysicalDeviceMemoryProperties2 props = {.pNext = &budget};
     physical_device.getMemoryProperties2(&props);

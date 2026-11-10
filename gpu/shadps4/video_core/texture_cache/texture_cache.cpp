@@ -2,7 +2,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 #include <xxhash.h>
 
 #include <atomic>
@@ -57,6 +63,95 @@ static constexpr u64 NumFramesBeforeRemoval = 32;
 namespace {
 /// bbport: BB_TEX_DUMP folder for the texture export, null when the export is off.
 const char* TexDumpDir();
+/// bbport diagnosis: BB_REFRESH_LOG=1. GPU-written images whose contents are hashed to check
+/// for CPU writes (RefreshImage), and the CPU writes that marked them dirty, every 5 s: a room
+/// of U2 chapter 9 spent most of the draw recording thread re-hashing whole images.
+const bool refresh_log = std::getenv("BB_REFRESH_LOG") != nullptr;
+struct RefreshStat {
+    u64 checks = 0, bytes = 0, unchanged = 0, writes = 0, small_writes = 0, page_checks = 0;
+    u64 write_min = ~0ull, write_max = 0;
+    u32 width = 0, height = 0, size = 0;
+    bool depth = false;
+    vk::Format format{};
+};
+std::mutex refresh_mutex;
+std::unordered_map<VAddr, RefreshStat> refresh_stats;
+std::chrono::steady_clock::time_point refresh_window = std::chrono::steady_clock::now();
+
+RefreshStat& RefreshStatOf(const Image& image) {
+    auto& stat = refresh_stats[image.info.guest_address];
+    stat.width = image.info.size.width;
+    stat.height = image.info.size.height;
+    stat.size = image.info.guest_size;
+    stat.depth = image.info.props.is_depth;
+    stat.format = image.info.pixel_format;
+    return stat;
+}
+
+void PrintRefreshStats() {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - refresh_window < std::chrono::seconds(5)) {
+        return;
+    }
+    refresh_window = now;
+    std::vector<std::pair<VAddr, RefreshStat>> top(refresh_stats.begin(), refresh_stats.end());
+    refresh_stats.clear();
+    std::ranges::sort(top, std::greater{}, [](const auto& e) { return e.second.bytes; });
+    u64 total = 0;
+    for (const auto& [address, stat] : top) {
+        total += stat.bytes;
+    }
+    std::printf("Refresh checks: %.1f MiB hashed in 5 s over %zu images\n", total / 1048576.0,
+                top.size());
+    for (size_t i = 0; i < top.size() && i < 8; ++i) {
+        const auto& [address, s] = top[i];
+        std::printf("  %#llx %ux%u %s%s (%.1f MiB): %llu checks (%llu pages compared), %.1f MiB "
+                    "hashed, %llu unchanged; %llu CPU writes (%llu of 8 bytes) at offsets "
+                    "%#llx..%#llx\n",
+                    static_cast<unsigned long long>(address), s.width, s.height,
+                    vk::to_string(s.format).c_str(), s.depth ? " depth" : "", s.size / 1048576.0,
+                    static_cast<unsigned long long>(s.checks),
+                    static_cast<unsigned long long>(s.page_checks), s.bytes / 1048576.0,
+                    static_cast<unsigned long long>(s.unchanged),
+                    static_cast<unsigned long long>(s.writes),
+                    static_cast<unsigned long long>(s.small_writes),
+                    static_cast<unsigned long long>(s.writes ? s.write_min : 0),
+                    static_cast<unsigned long long>(s.write_max));
+    }
+}
+/// bbport diagnosis (BB_REFRESH_LOG): what binds of a huge image ask for, once per kind: a U2
+/// depth image came out 4096x4096 with 16 layers (1 GiB) while the game kept CPU data in it.
+void LogHugeBind(const char* kind, const Image& image, const TextureCache::ImageDesc& desc) {
+    constexpr u64 Huge = 256ull << 20;
+    if (!refresh_log || image.info.guest_size < Huge) {
+        return;
+    }
+    static std::mutex mutex;
+    static std::vector<std::array<u64, 8>> seen;
+    const auto& i = desc.info;
+    const auto& r = desc.view_info.range;
+    const std::array<u64, 8> key{reinterpret_cast<u64>(kind), i.guest_address, i.guest_size,
+                                 i.resources.layers, u64(i.size.width) << 32 | i.size.height,
+                                 u64(r.base.layer) << 32 | r.extent.layers,
+                                 u64(r.base.level) << 32 | r.extent.levels, u64(i.type)};
+    std::scoped_lock lock{mutex};
+    if (std::ranges::find(seen, key) != seen.end() || seen.size() > 64) {
+        return;
+    }
+    seen.push_back(key);
+    std::printf("Huge image %#llx (%ux%u, %u layers, %.1f MiB): %s bind asks for %#llx %ux%u "
+                "pitch %u, type %d, %u layers x %u levels (%.1f MiB, %.1f MiB per layer), view "
+                "layers %u+%u levels %u+%u, %s\n",
+                static_cast<unsigned long long>(image.info.guest_address), image.info.size.width,
+                image.info.size.height, image.info.resources.layers,
+                image.info.guest_size / 1048576.0, kind,
+                static_cast<unsigned long long>(i.guest_address), i.size.width, i.size.height,
+                i.pitch, int(i.type), i.resources.layers, i.resources.levels,
+                i.guest_size / 1048576.0,
+                i.guest_size / 1048576.0 / std::max(1u, i.resources.layers), r.base.layer,
+                r.extent.layers, r.base.level, r.extent.levels,
+                vk::to_string(desc.view_info.format).c_str());
+}
 } // namespace
 
 TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
@@ -66,6 +161,8 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
       buffer_cache{buffer_cache_}, tracker{tracker_}, blit_helper{instance, scheduler},
       tile_manager{instance, scheduler, runtime, buffer_cache.GetStreamBuffer()},
       readback_linear_images{EmulatorSettings.IsReadbackLinearImagesEnabled()} {
+    // bbport: the button prompt pictures are drawn ahead (the first prompt waited for its sheet: a hitch).
+    ButtonPrompts::Prebuild();
 
     u32 max_samplers = instance.GetMaxSamplerAllocationCount();
     trigger_gc_samplers = max_samplers * 3 / 4;
@@ -129,35 +226,34 @@ TextureCache::~TextureCache() {
 }
 
 void TextureCache::ProcessDownloadImages() {
+    if (!downloads_queued.load(std::memory_order_acquire)) {
+        return;
+    }
     std::unique_lock lk{download_images_mutex};
+    downloads_queued.store(false, std::memory_order_relaxed);
     for (const ImageId image_id : download_images) {
         DownloadImageMemory(image_id, true);
     }
     download_images.clear();
-    // bbport: copied with the work recorded so far and written to guest memory once the GPU
-    // has done it, without waiting here: the game reads them on the CPU a frame or more later.
-    for (const ImageId image_id : tiny_download_images) {
+    // bbport: tiny render targets the CPU reads, downloaded without waiting (they reach guest
+    // memory when the GPU gets there, a frame late at most).
+    for (const ImageId image_id : small_download_images) {
         DownloadImageMemory(image_id, false);
     }
-    tiny_download_images.clear();
+    small_download_images.clear();
 }
 
-// bbport: U2's aiming autofocus renders the depth under the crosshair down to a 1x1 R32F image
-// that the game reads on the CPU to set the depth of field. Render targets are not copied back
-// to guest memory (BB_READBACK_LINEAR=1 does it for linear images, waiting for the GPU at each
-// fence), so the CPU read a stale value: the focus sat at ~2 m and everything behind Drake was
-// blurred while aiming. Images of at most 4x4 pixels (1x1 of any tiling, else linear) the GPU
-// writes are now copied back after each use without waiting. BB_TINY_READBACK=0: off.
-bool TextureCache::TinyReadback(const Image& image) {
-    static const bool enabled = [] {
-        // On for Uncharted 2 (run.py): its aim blur; elsewhere it costs ~13% (U3 square).
-        const char* env = std::getenv("BB_TINY_READBACK");
-        return env && env[0] == '1';
+/// bbport (spacepepperoni's Linux fork, upstream PR #381): BB_READBACK_SMALL (default 1; 0 off):
+/// render targets and storage images of at most 8x8 pixels go back to guest memory after the
+/// GPU writes them.
+/// Uncharted 2 reduces the scene depth to a 1x1 focus distance the CPU reads for the turret's
+/// depth of field; without it the focus stays stale and the whole picture blurs.
+static bool ReadbackSmallTargets() {
+    static const bool value = [] {
+        const char* env = std::getenv("BB_READBACK_SMALL");
+        return !(env && env[0] == '0');
     }();
-    const auto& size = image.info.size;
-    return enabled && image.info.guest_address != 0 && size.depth == 1 &&
-           size.width * size.height <= 16 &&
-           (!image.info.props.is_tiled || (size.width == 1 && size.height == 1));
+    return value;
 }
 
 void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
@@ -192,11 +288,28 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
         Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(image.info.guest_address),
                                                   download.mapped, download_size);
     } else {
+        u64 id;
+        {
+            std::scoped_lock lk{small_readback_mutex};
+            id = ++small_readback_id;
+            small_readbacks.push_back({image.info.guest_address, download_size, id, false});
+        }
         scheduler.DeferPriorityOperation(
-            [this, device_addr = image.info.guest_address, download, download_size] {
+            [this, device_addr = image.info.guest_address, download, download_size, id] {
                 download.Invalidate();
-                Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(device_addr),
-                                                          download.mapped, download_size);
+                {
+                    // Skipped when UnmapMemory took the range meanwhile; written under the lock so
+                    // an unmap cannot slip in between the check and the write.
+                    std::scoped_lock lk{small_readback_mutex};
+                    const auto it = std::ranges::find(small_readbacks, id, &SmallReadback::id);
+                    if (it != small_readbacks.end()) {
+                        if (!it->cancelled) {
+                            Core::Memory::Instance()->TryWriteBacking(
+                                std::bit_cast<u8*>(device_addr), download.mapped, download_size);
+                        }
+                        small_readbacks.erase(it);
+                    }
+                }
                 runtime.GetStagingPool().FreeDeferred(download);
             });
     }
@@ -212,7 +325,45 @@ void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
     UntrackImage(image_id);
 }
 
-void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
+namespace {
+/// bbport: the part of the 4 KiB page holding addr that lies in the image, hashed.
+u64 HashImagePage(const Image& image, VAddr addr) {
+    const VAddr begin = std::max<VAddr>(addr & ~VAddr{0xfff}, image.info.guest_address);
+    const VAddr end =
+        std::min<VAddr>((addr & ~VAddr{0xfff}) + 0x1000, image.info.guest_address + image.info.guest_size);
+    return XXH3_64bits(std::bit_cast<const u8*>(begin), end - begin);
+}
+
+/// bbport: notes a CPU write to a GPU-written image (see Image::cpu_write_pages). Large images
+/// only: a whole check of a small one costs less than tracking pages (a U2 chapter 9 room wrote
+/// 8 bytes into a 1 GiB shadow map array each frame, and each write hashed all of it).
+void NoteCpuWrite(Image& image, VAddr addr, size_t size, bool before_write) {
+    constexpr u32 MinImageSize = 1u << 20;
+    constexpr size_t MaxPages = 8;
+    if (image.whole_check_needed) {
+        return;
+    }
+    const VAddr page = addr & ~VAddr{0xfff};
+    if (!before_write || BbToggle::Disabled2(BbToggle::CpuWritePageCheck) ||
+        image.info.guest_size < MinImageSize || ((addr + size - 1) & ~VAddr{0xfff}) != page ||
+        False(image.flags & ImageFlagBits::GpuModified)) {
+        image.whole_check_needed = true;
+        return;
+    }
+    for (const auto& [noted, hash] : image.cpu_write_pages) {
+        if (noted == page) {
+            return;
+        }
+    }
+    if (image.cpu_write_pages.size() == MaxPages) {
+        image.whole_check_needed = true;
+        return;
+    }
+    image.cpu_write_pages.emplace_back(page, HashImagePage(image, addr));
+}
+} // namespace
+
+void TextureCache::InvalidateMemory(VAddr addr, size_t size, bool before_write) {
     std::scoped_lock lock{mutex};
     const auto pages_start = PageManager::GetPageAddr(addr);
     const auto pages_end = PageManager::GetNextPageAddr(addr + size - 1);
@@ -222,8 +373,23 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
         if (image.Overlaps(addr, size)) {
             // Modified region overlaps image, so the image was definitely accessed by this fault.
             // Untrack the image, so that the range is unprotected and the guest can write freely.
+            NoteCpuWrite(image, addr, size, before_write);
             image.flags |= ImageFlagBits::CpuDirty;
-            UntrackImage(image_id);
+            // bbport: only the written page stops being watched when the page check can
+            // decide; untracking the whole image hid writes to its other pages, and the check
+            // passed the image as unchanged (code review 2026-11-01).
+            if (refresh_log && True(image.flags & ImageFlagBits::GpuModified)) {
+                std::scoped_lock stats_lock{refresh_mutex};
+                auto& stat = RefreshStatOf(image);
+                const u64 offset = addr > image_begin ? addr - image_begin : 0;
+                ++stat.writes;
+                stat.small_writes += size <= 8;
+                stat.write_min = std::min(stat.write_min, offset);
+                stat.write_max = std::max(stat.write_max, offset + size);
+            }
+            if (!PunchWatchHole(image, addr)) {
+                UntrackImage(image_id);
+            }
         } else if (pages_end < image_end) {
             // This page access may or may not modify the image.
             // We should not mark it as dirty now. If it really was modified
@@ -299,6 +465,13 @@ void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
         it = it->first >= cpu_addr && it->first < cpu_addr + size ? depth_array_layers.erase(it)
                                                                   : std::next(it);
     }
+    // Small-target read-backs still waiting for the GPU no longer land here (A4).
+    std::scoped_lock rb_lk{small_readback_mutex};
+    for (auto& readback : small_readbacks) {
+        if (readback.addr < cpu_addr + size && cpu_addr < readback.addr + readback.size) {
+            readback.cancelled = true;
+        }
+    }
 }
 
 /// bbport: U3 keeps its shadow maps as one depth array (16 layers, one per light) at a fixed address
@@ -307,52 +480,30 @@ void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
 /// that frame (ten times in a frame): the layers drawn before were lost, so those lights lost their
 /// shadow maps (the flashlight's light vanished for a frame, then came back in blocky tiles).
 /// A depth image made at an address that has held a deeper array gets all those layers at once; the
-/// game draws each layer again every frame.
-/// (Mevlock 670bf18.)
-/// bbport: the padded image stays within the memory the depth images at that address have
-/// covered. Padded by layer count alone, a 4096x4096 depth target at the address of U3's shadow
-/// array in the London pub became 8 layers, 512 MiB over memory the game's CPU code writes every
-/// frame: each frame's write made the texture cache hash all of it again (~10 GB a second, the
-/// draw recording thread busy at 20 FPS). The memory seen only covers what was requested, though:
-/// the first 1280 request after the array ran at 1024 (16 layers of 1024: 64 MiB seen, 16 of
-/// 1280: 100 MiB) would not be padded and the flashlight dropout above came back for that frame.
-/// So a layer up to twice the size of a layer of the deepest array seen there is padded too
-/// (1280 over 1024: 1.56x); the London target (16x) is not. What is recorded is what the game
-/// requested (`requested`), never a padded or merged size, so the cap does not lift itself.
-/// BB_DEPTH_ARRAY_PAD: 0 = no padding, 2 = padding by layer count alone (uncapped, as before
-/// the cap), unset or anything else = capped as above.
-void TextureCache::PadDepthLayers(ImageInfo& info, const ImageInfo* requested) {
-    static const int mode = [] {
+/// game draws each layer again every frame. BB_DEPTH_ARRAY_PAD=0: off.
+/// The padded array stays within twice the most bytes a request at the address covered: U2 kept
+/// a 16-layer array at an address that later held one 4096x4096 shadow map, padded to 16 layers
+/// (1 GiB) over memory the game used for other data, and its CPU writes there cost a whole check of
+/// the image each (60 -> 12 fps). U3's switch between 1024 and 1280 stays within it (x1.56).
+void TextureCache::PadDepthLayers(ImageInfo& info, const ImageInfo& requested) {
+    static const bool pad = [] {
         const char* env = std::getenv("BB_DEPTH_ARRAY_PAD");
-        if (env && env[0] == '0') {
-            return 0;
-        }
-        return env && env[0] == '2' ? 2 : 1;
+        return !(env && env[0] == '0');
     }();
-    if (mode == 0 || !info.props.is_depth) {
+    if (!pad || !info.props.is_depth) {
         return;
     }
-    const ImageInfo& asked = requested ? *requested : info;
-    const u32 asked_layers = std::max(asked.resources.layers, 1u);
-    const u64 asked_bytes = asked.guest_size;
-    const u64 asked_layer_bytes = asked_bytes / asked_layers;
     auto& seen = depth_array_layers[info.guest_address];
-    seen.bytes = std::max<u64>(seen.bytes, asked_bytes);
-    if (asked_layers > seen.layers) {
-        seen.layers = asked_layers;
-        seen.layer_bytes = asked_layer_bytes;
-    } else if (asked_layers == seen.layers) {
-        seen.layer_bytes = std::max(seen.layer_bytes, asked_layer_bytes);
-    }
-    if (seen.layers > info.resources.layers && seen.layers > 1) {
-        auto padded = info;
-        padded.resources.layers = seen.layers;
-        padded.UpdateSize();
-        const u64 layer_bytes = info.guest_size / std::max(info.resources.layers, 1u);
-        if (mode == 2 || padded.guest_size <= seen.bytes ||
-            layer_bytes <= 2 * seen.layer_bytes) {
-            info = padded;
-        }
+    seen.layers = std::max(seen.layers, requested.resources.layers);
+    seen.bytes = std::max<u64>(seen.bytes, requested.guest_size);
+    const u64 slice = info.guest_size / std::max(1u, info.resources.layers);
+    const u32 fits = slice ? static_cast<u32>(std::min<u64>(2 * seen.bytes / slice, 2048)) : 0;
+    const u32 cap = std::max(requested.resources.layers, fits);
+    const u32 layers =
+        std::clamp(std::max(info.resources.layers, seen.layers), requested.resources.layers, cap);
+    if (layers != info.resources.layers) {
+        info.resources.layers = layers;
+        info.UpdateSize();
     }
 }
 
@@ -369,7 +520,8 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
     const bool bpp_match = requested_info.num_bits == cache_image.info.num_bits;
 
     // If an image in the cache has less slices we need to expand it
-    bool recreate = cache_image.info.resources < requested_info.resources;
+    bool recreate = !cache_image.info.resources.Contains(requested_info.resources);
+
 
     switch (binding) {
     case BindingType::Texture:
@@ -403,9 +555,18 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
 
     if (recreate) {
         auto new_info = requested_info;
-        new_info.resources = std::max(requested_info.resources, cache_image.info.resources);
+        // Each dimension on its own (zorde23): the max of the pair could drop the other's layers.
+        new_info.resources.levels =
+            std::max(requested_info.resources.levels, cache_image.info.resources.levels);
+        new_info.resources.layers =
+            std::max(requested_info.resources.layers, cache_image.info.resources.layers);
         new_info.UpdateSize();
-        PadDepthLayers(new_info, &requested_info);
+        PadDepthLayers(new_info, requested_info);
+        HtileLog("depth overlap %#llx: %ux%u layers %u remade as %ux%u layers %u (binding %d)\n",
+                 static_cast<unsigned long long>(cache_image.info.guest_address),
+                 cache_image.info.size.width, cache_image.info.size.height,
+                 cache_image.info.resources.layers, new_info.size.width, new_info.size.height,
+                 new_info.resources.layers, static_cast<int>(binding));
         // bbport: the copy below overwrites all of an image of the same size and resources, so it
         // may take the Vulkan image of one freed here before (UniqueImage::Recycle).
         std::optional<UniqueImage::ReuseScope> reuse;
@@ -417,9 +578,10 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
         reuse.reset();
         RegisterImage(new_image_id);
 
-        // insert() may have grown slot_images and moved every image: `cache_image` would then
-        // point at freed storage, so look it up again.
-        auto& old_image = slot_images[cache_image_id];
+        // bbport (marks-jhojan, upstream PR #742): insert grows the slot vector when it is full and
+        // moves every image to new storage, so cache_image may point at freed memory now: look
+        // both images up again (U2 crash in this function 68 minutes into a session).
+        Image& old_image = slot_images[cache_image_id];
 
         // Inherit image usage
         auto& new_image = slot_images[new_image_id];
@@ -432,12 +594,12 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
         // old image erased it and the new one started with no slice cleared: U3 grows its point
         // light shadow array a layer at a time (512x512 x 48 above 1080p), so the cubes in layers
         // 12 and up kept a depth of 0 and shadowed everything (the hand torch lit a trapezoid).
-        // (Mevlock 397eefb.)
         const VAddr old_htile = old_image.info.meta_info.htile_addr;
-        if (old_htile && (!new_image.info.meta_info.htile_addr ||
-                          new_image.info.meta_info.htile_addr == old_htile)) {
+        if (old_htile &&
+            (!new_image.info.meta_info.htile_addr || new_image.info.meta_info.htile_addr == old_htile)) {
             new_image.info.meta_info.htile_addr = old_htile;
             old_image.info.meta_info.htile_addr = 0;
+            std::scoped_lock meta_lock{meta_mutex};
             if (const auto it = surface_metas.find(old_htile); it != surface_metas.end()) {
                 it.value().owner = new_image_id;
             }
@@ -464,6 +626,18 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
 
     // Equal address
     if (image_info.guest_address == cache_image.info.guest_address) {
+        // bbport (BB_MIP_FIX): a single-level request that is exactly mip 0 of a multi-level image
+        // at the same address (U3's bloom mip 0: drawn with pitch 896, the 7-level image pads it to
+        // 1024) is that mip. The block-dimension check below calls them unrelated otherwise, so the
+        // draw got an image of its own and the bloom image stayed empty.
+        if (ImageInfo::MipFixEnabled() && image_info.resources.levels == 1 &&
+            cache_image.info.resources.levels > 1) {
+            if (const s32 mip = image_info.MipOf(cache_image.info); mip == 0) {
+                if (const s32 slice = image_info.SliceOf(cache_image.info, mip); slice >= 0) {
+                    return {cache_image_id, mip, slice};
+                }
+            }
+        }
         const u32 lhs_block_size = image_info.num_bits * image_info.num_samples;
         const u32 rhs_block_size = cache_image.info.num_bits * cache_image.info.num_samples;
         if (image_info.BlockDim() != cache_image.info.BlockDim() ||
@@ -510,7 +684,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
 
         // Size and resources are greater, expand the image.
         if (image_info.type == cache_image.info.type &&
-            image_info.resources > cache_image.info.resources) {
+            !cache_image.info.resources.Contains(image_info.resources)) {
             return {ExpandImage(image_info, cache_image_id), -1, -1};
         }
 
@@ -671,12 +845,21 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                     return {merged_image_id, -1, -1};
                 }
 
-                // We need to have a larger, already allocated image to copy this one into
-                if (merged_image_id) {
-                    auto& merged_image = slot_images[merged_image_id];
-                    runtime.CopyMip(&cache_image, &merged_image, mip, slice);
-                    FreeImage(cache_image_id);
+                // If we don't have an allocated image, we create one here
+                // Otherwise it's later created from guest memory and the GPU data is lost
+                // And reads/writes go to different images.
+                if (!merged_image_id) {
+                    merged_image_id =
+                        slot_images.insert(instance, runtime, slot_image_views, image_info);
+                    RegisterImage(merged_image_id);
+                    RefreshImage(slot_images[merged_image_id]);
+                    TrackImage(merged_image_id);
                 }
+                // bbport: the insert above can move every image (see ResolveDepthOverlap), so
+                // the cached image is looked up again.
+                auto& merged_image = slot_images[merged_image_id];
+                runtime.CopyMip(&slot_images[cache_image_id], &merged_image, mip, slice);
+                FreeImage(cache_image_id);
             }
         }
     }
@@ -691,8 +874,15 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     auto& src_image = slot_images[image_id];
     auto& new_image = slot_images[new_image_id];
 
+    // Only carry over the old contents when they hold GPU-written data that guest memory lacks.
+    // A CPU-dirty source is stale (e.g. a streamed texture rewritten in a reused pool slot);
+    // copying it would overwrite the fresh upload with old data. (shadPS4 #5444)
+    const bool src_has_gpu_data = src_image.SafeToDownload();
+
     RefreshImage(new_image);
-    runtime.CopyImage(&src_image, &new_image);
+    if (src_has_gpu_data) {
+        runtime.CopyImage(&src_image, &new_image);
+    }
 
     if (src_image.binding.is_bound || src_image.binding.is_target) {
         src_image.binding.needs_rebind = 1u;
@@ -701,6 +891,57 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     FreeImage(image_id);
     TrackImage(new_image_id);
     return new_image_id;
+}
+
+// bbport diagnosis (from the God of War III port): BB_PERF_DIAG=1 reports every 5 s how many
+// images FindImage created and which ones most often. An image made again every frame (the
+// GoW3 port found one at 1100-1500 per 5 s) costs CPU time and uploads with the GPU idle.
+void TextureCache::NoteImageCreate(const ImageInfo& info, BindingType binding) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_PERF_DIAG");
+        return env && env[0] == '1';
+    }();
+    if (!enabled) {
+        return;
+    }
+    struct Stat {
+        VAddr address;
+        u32 width, height;
+        vk::Format format;
+        BindingType binding;
+        u32 count;
+    };
+    static std::array<Stat, 32> stats{};
+    static u64 total = 0;
+    static auto window = std::chrono::steady_clock::now();
+    ++total;
+    auto slot = std::ranges::find_if(stats, [&](const Stat& s) {
+        return s.count && s.address == info.guest_address && s.width == info.size.width &&
+               s.height == info.size.height && s.format == info.pixel_format;
+    });
+    if (slot == stats.end()) {
+        slot = std::ranges::min_element(stats, {}, &Stat::count);
+        *slot = {info.guest_address, info.size.width, info.size.height, info.pixel_format, binding, 0};
+    }
+    ++slot->count;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - window < std::chrono::seconds(5)) {
+        return;
+    }
+    window = now;
+    static constexpr const char* names[] = {"texture", "storage", "render target", "depth target",
+                                            "video out"};
+    std::printf("Image creates: %llu in 5 s\n", static_cast<unsigned long long>(total));
+    std::ranges::sort(stats, std::greater{}, &Stat::count);
+    for (u32 i = 0; i < 6 && stats[i].count > 1; ++i) {
+        const auto& s = stats[i];
+        std::printf("  %u x %#llx %ux%u %s as %s\n", s.count,
+                    static_cast<unsigned long long>(s.address), s.width, s.height,
+                    vk::to_string(s.format).c_str(),
+                    u32(s.binding) < 5 ? names[u32(s.binding)] : "?");
+    }
+    stats = {};
+    total = 0;
 }
 
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
@@ -736,6 +977,22 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         cached.levels == info.resources.levels && cached.layers == info.resources.layers &&
         !BbToggle::Disabled(BbToggle::FindImageCache)) {
         Image& image = slot_images[cached.image_id];
+        // bbport diagnosis (BB_MIP_LOG): the fast path handing back a single-level image that lies
+        // inside a multi-level one (the merge below never runs for it then).
+        static const bool fast_log = std::getenv("BB_MIP_LOG") != nullptr;
+        if (fast_log && image.info.resources.levels == 1 && info.size.width >= 200) {
+            static int fast_logged = 0;
+            ForEachImageInRegion(info.guest_address, info.guest_size, [&](ImageId id, Image& other) {
+                if (id != cached.image_id && other.info.resources.levels > 1 && fast_logged < 40) {
+                    ++fast_logged;
+                    std::printf("Mip log: fast path returned %#llx %ux%u pitch %u binding %d (levels 1) over %#llx %ux%u levels %u\n",
+                                static_cast<unsigned long long>(info.guest_address), info.size.width,
+                                info.size.height, info.pitch, static_cast<int>(desc.type),
+                                static_cast<unsigned long long>(other.info.guest_address),
+                                other.info.size.width, other.info.size.height, other.info.resources.levels);
+                }
+            });
+        }
         image.tick_accessed_last = scheduler.CurrentTick();
         TouchImage(image);
         if (cached.view_mip > 0) {
@@ -785,6 +1042,67 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     // Try to resolve overlaps (if any)
     int view_mip{-1};
     int view_slice{-1};
+
+    // bbport (BB_MIP_FIX, from zorde23's port): a single-level image that is exactly one mip of a
+    // larger image in the cache (drawn on its own, often before the larger one existed) is copied
+    // into that mip and dropped, so the draw writes the larger image's mip and samplers see it.
+    // bbport diagnosis: BB_MIP_LOG=1 prints single-level requests that lie inside a multi-level
+    // image, with both layouts and what MipOf/SliceOf say (first 80).
+    static const bool mip_log = std::getenv("BB_MIP_LOG") != nullptr;
+    if (mip_log && info.size.width >= 200) {
+        static int logged = 0;
+        for (const auto& cache_id : image_ids) {
+            const auto& p = slot_images[cache_id].info;
+            if (cache_id == image_id || (p.resources.levels <= 1 && info.resources.levels <= 1) || logged >= 120) {
+                continue;
+            }
+            const s32 mip = info.MipOf(p);
+            ++logged;
+            std::printf("Mip log: %#llx %ux%u pitch %u fmt %d mode %d in %#llx %ux%u pitch %u levels %u "
+                        "mode %d compatible %d: mip %d slice %d; mips",
+                        static_cast<unsigned long long>(info.guest_address), info.size.width,
+                        info.size.height, info.pitch, static_cast<int>(info.pixel_format),
+                        static_cast<int>(info.array_mode),
+                        static_cast<unsigned long long>(p.guest_address), p.size.width,
+                        p.size.height, p.pitch, p.resources.levels, static_cast<int>(p.array_mode),
+                        info.IsCompatible(p), mip, mip >= 0 ? info.SliceOf(p, mip) : -9);
+            for (u32 m = 0; m < std::min<u32>(p.resources.levels, 4); ++m) {
+                std::printf(" %u:+%#x pitch %u", m, p.mips_layout[m].offset, p.mips_layout[m].pitch);
+            }
+            std::printf(" (found %d, request levels %u, binding %d)\n", image_id ? 1 : 0,
+                        info.resources.levels, static_cast<int>(desc.type));
+        }
+    }
+    if (image_id && info.resources.levels == 1 && ImageInfo::MipFixEnabled()) {
+        for (const auto& cache_id : image_ids) {
+            if (cache_id == image_id) {
+                continue;
+            }
+            auto& parent = slot_images[cache_id];
+            if (parent.info.resources.levels <= 1 || parent.info.guest_address > info.guest_address) {
+                continue;
+            }
+            const s32 mip = info.MipOf(parent.info);
+            if (mip < 0) {
+                continue;
+            }
+            const s32 slice = info.SliceOf(parent.info, mip);
+            if (slice < 0) {
+                continue;
+            }
+            auto& single = slot_images[image_id];
+            runtime.CopyMip(&single, &parent, mip, slice);
+            if (single.binding.is_bound || single.binding.is_target) {
+                single.binding.needs_rebind = 1u;
+            }
+            FreeImage(image_id);
+            image_id = cache_id;
+            view_mip = mip;
+            view_slice = slice;
+            break;
+        }
+    }
+
     if (!image_id) {
         // bbport (after zorde23's port, UC_OVERLAP_KEEP_VIEW, 28e1280c): a later image in the
         // region that only overlaps by chance (it gives back the image already found, or none)
@@ -803,17 +1121,52 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             view_mip = -1;
             view_slice = -1;
 
-            // bbport: a copy, not a reference into slot_images: ResolveOverlap can insert an
-            // image (ExpandImage, ResolveDepthOverlap) and that moves every image when it grows.
+            // bbport (upstream PR #742): a copy, not a reference into slot_images: ResolveOverlap
+            // can insert an image (ExpandImage, ResolveDepthOverlap), which moves every image.
             const ImageInfo merged_info = image_id ? slot_images[image_id].info : info;
+            const auto before = slot_images[cache_id].info;
             auto [overlap_image_id, overlap_view_mip, overlap_view_slice] =
                 ResolveOverlap(merged_info, desc.type, cache_id, image_id);
+            if (mip_log && info.size.width >= 200 && (before.resources.levels > 1 || info.resources.levels > 1)) {
+                static int overlap_logged = 0;
+                if (overlap_logged++ < 60) {
+                    std::printf("Mip log: overlap %#llx %ux%u pitch %u levels %u binding %d with %#llx %ux%u "
+                                "pitch %u levels %u -> %s mip %d slice %d\n",
+                                static_cast<unsigned long long>(info.guest_address), info.size.width,
+                                info.size.height, info.pitch, info.resources.levels, static_cast<int>(desc.type),
+                                static_cast<unsigned long long>(before.guest_address), before.size.width,
+                                before.size.height, before.pitch, before.resources.levels,
+                                overlap_image_id ? (overlap_image_id == cache_id ? "that image" : "other image")
+                                                 : "none",
+                                overlap_view_mip, overlap_view_slice);
+                }
+            }
             if (overlap_image_id) {
                 image_id = overlap_image_id;
                 view_mip = overlap_view_mip;
                 view_slice = overlap_view_slice;
             }
             if (keep_view && found_id && image_id == found_id && view_mip < 0 && view_slice < 0) {
+                // BB_OVERLAP_KEEP_LOG=1 (diagnosis): each view kept, with what overlapped.
+                static const bool keep_log = std::getenv("BB_OVERLAP_KEEP_LOG") != nullptr;
+                if (keep_log && (found_mip > 0 || found_slice > 0)) {
+                    static int kept_logged = 0;
+                    if (kept_logged++ < 80) {
+                        const auto& found = slot_images[found_id].info;
+                        std::printf("Overlap keep: request %#llx %ux%u levels %u binding %d -> image "
+                                    "%#llx %ux%u levels %u mip %d slice %d kept; overlap with %#llx "
+                                    "%ux%u levels %u gave %s\n",
+                                    static_cast<unsigned long long>(info.guest_address),
+                                    info.size.width, info.size.height, info.resources.levels,
+                                    static_cast<int>(desc.type),
+                                    static_cast<unsigned long long>(found.guest_address),
+                                    found.size.width, found.size.height, found.resources.levels,
+                                    found_mip, found_slice,
+                                    static_cast<unsigned long long>(before.guest_address),
+                                    before.size.width, before.size.height, before.resources.levels,
+                                    overlap_image_id ? "the same image, no view" : "none");
+                    }
+                }
                 view_mip = found_mip;
                 view_slice = found_slice;
             }
@@ -825,8 +1178,13 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         if (exact_fmt && info.pixel_format != image_resolved.info.pixel_format) {
             // Cannot reuse this image as we need the exact requested format.
             image_id = {};
-        } else if (!image_resolved.info.resources.CanContain(info.resources)) {
+        } else if (!image_resolved.info.resources.Contains(info.resources)) {
             // The image was clearly picked up wrong.
+            HtileLog("overlap resolve failed at %#llx: %ux%u layers %u freed for %ux%u layers %u\n",
+                     static_cast<unsigned long long>(image_resolved.info.guest_address),
+                     image_resolved.info.size.width, image_resolved.info.size.height,
+                     image_resolved.info.resources.layers, info.size.width, info.size.height,
+                     info.resources.layers);
             FreeImage(image_id);
             image_id = {};
             LOG_WARNING(Render_Vulkan, "Image overlap resolve failed");
@@ -836,10 +1194,62 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     if (!image_id) {
         auto new_info = info;
         if (desc.type == BindingType::DepthTarget) {
-            PadDepthLayers(new_info);
+            PadDepthLayers(new_info, info);
         }
         image_id = slot_images.insert(instance, runtime, slot_image_views, new_info);
         RegisterImage(image_id);
+        NoteImageCreate(new_info, desc.type);
+        if (std::getenv("BB_MIP_LOG") && new_info.resources.levels == 1 && new_info.size.width >= 200) {
+            static int made_logged = 0;
+            ForEachImageInRegion(new_info.guest_address, new_info.guest_size, [&](ImageId id, Image& other) {
+                if (id != image_id && other.info.resources.levels > 1 && made_logged < 30) {
+                    ++made_logged;
+                    std::printf("Mip log: new single %#llx %ux%u pitch %u binding %d over %#llx %ux%u levels %u\n",
+                                static_cast<unsigned long long>(new_info.guest_address), new_info.size.width,
+                                new_info.size.height, new_info.pitch, static_cast<int>(desc.type),
+                                static_cast<unsigned long long>(other.info.guest_address), other.info.size.width,
+                                other.info.size.height, other.info.resources.levels);
+                }
+            });
+        }
+        // bbport (BB_MIP_FIX): a new multi-level image takes in the single-level images that are
+        // exactly one of its mips (drawn before it existed, U3's bloom mips 0 and 1) and frees them.
+        // Otherwise FindImage's fast path keeps handing those back to the draws that write the
+        // mips, and the multi-level image the game samples stays empty (no bloom at all).
+        if (new_info.resources.levels > 1 && ImageInfo::MipFixEnabled()) {
+            ImageIds singles;
+            ForEachImageInRegion(new_info.guest_address, new_info.guest_size,
+                                 [&](ImageId id, Image& other) {
+                                     if (id != image_id && other.info.resources.levels == 1) {
+                                         singles.push_back(id);
+                                     }
+                                 });
+            for (const ImageId single_id : singles) {
+                auto& single = slot_images[single_id];
+                const s32 mip = single.info.MipOf(new_info);
+                const s32 slice = mip >= 0 ? single.info.SliceOf(new_info, mip) : -1;
+                if (slice < 0) {
+                    continue;
+                }
+                if (std::getenv("BB_MIP_LOG")) {
+                    std::printf("Mip log: merged %#llx %ux%u pitch %u into mip %d of the new %ux%u levels %u\n",
+                                static_cast<unsigned long long>(single.info.guest_address),
+                                single.info.size.width, single.info.size.height, single.info.pitch, mip,
+                                new_info.size.width, new_info.size.height, new_info.resources.levels);
+                }
+                runtime.CopyMip(&single, &slot_images[image_id], mip, slice);
+                if (single.binding.is_bound || single.binding.is_target) {
+                    single.binding.needs_rebind = 1u;
+                }
+                FreeImage(single_id);
+            }
+        }
+        if (new_info.props.is_depth && new_info.resources.layers > 1) {
+            HtileLog("depth image %#llx %ux%u layers %u made (binding %d, %zu overlapping)\n",
+                     static_cast<unsigned long long>(new_info.guest_address), new_info.size.width,
+                     new_info.size.height, new_info.resources.layers, static_cast<int>(desc.type),
+                     image_ids.size());
+        }
     }
 
     Image& image = slot_images[image_id];
@@ -852,6 +1262,20 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     }
     if (view_slice > 0) {
         desc.view_info.range.base.layer = view_slice;
+    }
+    // bbport diagnosis: BB_IMAGE_MISMATCH_LOG=1 reports a request answered with an image of
+    // another size at the same address (first 200 cases).
+    static const bool mismatch_log = std::getenv("BB_IMAGE_MISMATCH_LOG") != nullptr;
+    if (mismatch_log && image.info.guest_address == info.guest_address &&
+        !(image.info.size == info.size)) {
+        static int logged = 0;
+        if (logged++ < 200) {
+            std::printf("Image mismatch: %#llx asked %ux%u %s (binding %d), got %ux%u %s\n",
+                        static_cast<unsigned long long>(info.guest_address), info.size.width,
+                        info.size.height, vk::to_string(info.pixel_format).c_str(),
+                        static_cast<int>(desc.type), image.info.size.width,
+                        image.info.size.height, vk::to_string(image.info.pixel_format).c_str());
+        }
     }
 
     cached = FindImageCacheEntry{
@@ -905,15 +1329,21 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
 ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, ViewMemo* memo,
                                      bool refresh) {
     Image& image = slot_images[image_id];
+    LogHugeBind(desc.type == BindingType::Storage ? "storage" : "texture", image, desc);
     if (desc.type == BindingType::Storage) {
         image.flags |= ImageFlagBits::GpuModified;
         if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&
             image.info.guest_address != 0) {
             std::unique_lock lk{download_images_mutex};
             download_images.emplace(image_id);
-        } else if (TinyReadback(image)) {
+            downloads_queued.store(true, std::memory_order_release);
+        } else if (ReadbackSmallTargets() && image.info.size.width <= 8 &&
+                   image.info.size.height <= 8 && image.info.guest_address != 0) {
+            // Written by a compute shader rather than rendered (after Umar-Qayyum-dev's tiny
+            // read-back): the CPU reads such results the same way.
             std::unique_lock lk{download_images_mutex};
-            tiny_download_images.emplace(image_id);
+            small_download_images.emplace(image_id);
+            downloads_queued.store(true, std::memory_order_release);
         }
     }
     if (refresh) {
@@ -938,26 +1368,66 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
 ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
     image.flags |= ImageFlagBits::GpuModified;
+    // bbport diagnosis: BB_SMALL_RT_LOG=1: render targets of at most 32x32 pixels, once each
+    // (the depth of field's focus chain at other render sizes).
+    static const bool small_rt_log = std::getenv("BB_SMALL_RT_LOG") != nullptr;
+    if (small_rt_log && image.info.size.width <= 32 && image.info.size.height <= 32) {
+        static std::mutex log_mutex;
+        static std::unordered_map<VAddr, u64> logged;
+        std::scoped_lock lk{log_mutex};
+        const u64 key = (u64(image.info.size.width) << 32) | (u64(image.info.size.height) << 16) |
+                        u64(image.info.pixel_format);
+        // The 1x1 float result as the game's memory holds it now (the last read back).
+        static u32 value_logs = 0;
+        if (image.info.size.width == 1 && image.info.size.height == 1 &&
+            image.info.pixel_format == vk::Format::eR32Sfloat && (value_logs++ % 30) == 0 &&
+            value_logs < 30 * 400) {
+            float value;
+            std::memcpy(&value, reinterpret_cast<const void*>(image.info.guest_address), 4);
+            std::printf("Small RT value: 1x1 at %#llx holds %g\n",
+                        static_cast<unsigned long long>(image.info.guest_address), value);
+        }
+        if (logged.size() < 200 && logged[image.info.guest_address] != key) {
+            logged[image.info.guest_address] = key;
+            std::printf("Small RT: %ux%u format %d tiled %d at %#llx (read back: %s)\n",
+                        image.info.size.width, image.info.size.height,
+                        int(image.info.pixel_format), int(image.info.props.is_tiled),
+                        static_cast<unsigned long long>(image.info.guest_address),
+                        ReadbackSmallTargets() && image.info.size.width <= 8 &&
+                                image.info.size.height <= 8 && image.info.guest_address != 0
+                            ? "yes"
+                            : "no");
+        }
+    }
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
         std::unique_lock lk{download_images_mutex};
         download_images.emplace(image_id);
-    } else if (TinyReadback(image)) {
+        downloads_queued.store(true, std::memory_order_release);
+    } else if (ReadbackSmallTargets() && image.info.size.width <= 8 &&
+               image.info.size.height <= 8 && image.info.guest_address != 0) {
         std::unique_lock lk{download_images_mutex};
-        tiny_download_images.emplace(image_id);
+        small_download_images.emplace(image_id);
+        downloads_queued.store(true, std::memory_order_release);
     }
     image.usage.render_target = 1u;
     UpdateImage(image_id);
 
     // Register meta data for this color buffer
+    std::unique_lock meta_lock{meta_mutex, std::defer_lock};
+    if (desc.info.meta_info.cmask_addr || desc.info.meta_info.fmask_addr) {
+        meta_lock.lock();
+    }
     if (desc.info.meta_info.cmask_addr) {
         surface_metas.emplace(desc.info.meta_info.cmask_addr,
                               MetaDataInfo{.type = MetaType::CMask});
+        NoteMeta(desc.info.meta_info.cmask_addr);
         image.info.meta_info.cmask_addr = desc.info.meta_info.cmask_addr;
     }
 
     if (desc.info.meta_info.fmask_addr) {
         surface_metas.emplace(desc.info.meta_info.fmask_addr,
                               MetaDataInfo{.type = MetaType::FMask});
+        NoteMeta(desc.info.meta_info.fmask_addr);
         image.info.meta_info.fmask_addr = desc.info.meta_info.fmask_addr;
     }
 
@@ -968,19 +1438,29 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     Image& image = slot_images[image_id];
     image.flags |= ImageFlagBits::GpuModified;
     image.usage.depth_target = 1u;
+    LogHugeBind("depth target", image, desc);
     UpdateImage(image_id);
 
     // Register meta data for this depth buffer
     if (desc.info.meta_info.htile_addr) {
+        std::scoped_lock meta_lock{meta_mutex};
         s32 clear_mask = image.info.meta_info.htile_clear_mask;
         const auto htile = desc.info.meta_info.htile_addr;
         if (KeepHtileClears() && retired_htiles.TakeClear(
                 htile, image.info.guest_address, surface_metas.contains(htile))) {
             clear_mask = -1;
         }
-        const auto meta = surface_metas.emplace(
+        const auto [meta, added] = surface_metas.emplace(
             htile, MetaDataInfo{.type = MetaType::HTile, .clear_mask = clear_mask});
-        meta.first.value().owner = image_id;
+        meta.value().owner = image_id;
+        NoteMeta(desc.info.meta_info.htile_addr);
+        if (added && image.info.resources.layers > 1) {
+            HtileLog("htile %#llx registered for %#llx %ux%u layers %u, clear mask %#x\n",
+                     static_cast<unsigned long long>(desc.info.meta_info.htile_addr),
+                     static_cast<unsigned long long>(image.info.guest_address), image.info.size.width,
+                     image.info.size.height, image.info.resources.layers,
+                     static_cast<u32>(image.info.meta_info.htile_clear_mask));
+        }
         image.info.meta_info.htile_addr = desc.info.meta_info.htile_addr;
     }
 
@@ -1007,8 +1487,8 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
         }
         Image& stencil_image = slot_images[stencil_id];
         TouchImage(stencil_image);
-        // insert() above may have grown slot_images and moved every image, leaving `image`
-        // pointing at freed storage: look the depth image up again.
+        // bbport (upstream PR #742): the insert above can move every image, so image is looked
+        // up again.
         stencil_image.AssociateDepth(image_id, slot_images[image_id].image_uid);
     }
 
@@ -1141,13 +1621,53 @@ void TextureCache::RefreshImage(Image& image) {
         image.hash = hash;
     }
 
+    NoteAsyncAccess("texture upload", image.info.guest_address, image.info.guest_size, false, true);
     const u32 num_layers = image.info.resources.layers;
     const u32 num_mips = image.info.resources.levels;
     const bool is_gpu_modified = True(image.flags & ImageFlagBits::GpuModified);
     const bool is_gpu_dirty = True(image.flags & ImageFlagBits::GpuDirty);
 
+    // bbport: only CPU write faults made this GPU-written image dirty: the pages they wrote
+    // decide. Unchanged (the game rewrote the same values), nothing is uploaded and no mip level
+    // is hashed. Writes to other pages between the first fault and now (the image is no longer
+    // write-protected) are not seen, as a whole check would; a page that changed falls back to it.
+    const auto write_pages = std::move(image.cpu_write_pages);
+    const bool whole_check_needed = std::exchange(image.whole_check_needed, false);
+    image.cpu_write_pages.clear();
+    // The pages written since are watched again: the next write to any page faults.
+    RestoreWatchHoles(image);
+    if (is_gpu_modified && !is_gpu_dirty && !whole_check_needed && !write_pages.empty() &&
+        False(image.flags & ImageFlagBits::MaybeCpuDirty)) {
+        const bool unchanged = std::ranges::all_of(write_pages, [&](const auto& page) {
+            return HashImagePage(image, page.first) == page.second;
+        });
+        if (refresh_log) {
+            std::scoped_lock stats_lock{refresh_mutex};
+            auto& stat = RefreshStatOf(image);
+            ++stat.checks;
+            stat.unchanged += unchanged;
+            stat.page_checks += write_pages.size();
+            PrintRefreshStats();
+        }
+        if (unchanged) {
+            image.flags &= ~ImageFlagBits::Dirty;
+            return;
+        }
+    }
+
     BbStats::image_upload_bytes.fetch_add(image.info.guest_size, std::memory_order_relaxed);
     boost::container::small_vector<vk::BufferImageCopy, 14> image_copies;
+    u64 hashed_bytes = 0;
+    SCOPE_EXIT {
+        if (refresh_log && hashed_bytes) {
+            std::scoped_lock stats_lock{refresh_mutex};
+            auto& stat = RefreshStatOf(image);
+            ++stat.checks;
+            stat.bytes += hashed_bytes;
+            stat.unchanged += image_copies.empty();
+            PrintRefreshStats();
+        }
+    };
     for (u32 m = 0; m < num_mips; m++) {
         const u32 width = std::max(image.info.size.width >> m, 1u);
         const u32 height = std::max(image.info.size.height >> m, 1u);
@@ -1159,6 +1679,7 @@ void TextureCache::RefreshImage(Image& image) {
         if (is_gpu_modified && !is_gpu_dirty) {
             const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
             const u64 hash = XXH3_64bits(addr + mip_offset, mip_size);
+            hashed_bytes += mip_size;
             if (image.mip_hashes[m] == hash) {
                 continue;
             }
@@ -1185,6 +1706,16 @@ void TextureCache::RefreshImage(Image& image) {
     if (image_copies.empty()) {
         image.flags &= ~ImageFlagBits::Dirty;
         return;
+    }
+    // bbport diagnosis: BB_DEPTH_REFRESH_LOG=1 reports depth images uploaded from guest memory
+    // (a GPU-drawn depth buffer has nothing useful there).
+    static const bool depth_refresh_log = std::getenv("BB_DEPTH_REFRESH_LOG") != nullptr;
+    if (depth_refresh_log && image.info.props.is_depth) {
+        std::printf("Depth refresh: %#llx %ux%u %s gpu_modified=%d gpu_dirty=%d cpu_dirty=%d\n",
+                    static_cast<unsigned long long>(image.info.guest_address),
+                    image.info.size.width, image.info.size.height,
+                    vk::to_string(image.info.pixel_format).c_str(), int(is_gpu_modified),
+                    int(is_gpu_dirty), int(True(image.flags & ImageFlagBits::CpuDirty)));
     }
 
     scheduler.EndRendering();
@@ -1630,8 +2161,41 @@ void TextureCache::TrackImageTail(ImageId image_id) {
     tracker.UpdatePageWatchers<1>(addr, size);
 }
 
+bool TextureCache::PunchWatchHole(Image& image, VAddr addr) {
+    // BB_WATCH_HOLES=0: the whole image is untracked at the first write, as before.
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_WATCH_HOLES");
+        return !(env && env[0] == '0');
+    }();
+    const VAddr page = addr & ~VAddr{0xfff};
+    if (!enabled || image.whole_check_needed || !image.IsTracked() ||
+        page >= image.track_addr_end || page + 0x1000 <= image.track_addr ||
+        std::ranges::none_of(image.cpu_write_pages,
+                             [page](const auto& noted) { return noted.first == page; })) {
+        RestoreWatchHoles(image);
+        return false;
+    }
+    if (std::ranges::find(image.watch_holes, page) != image.watch_holes.end()) {
+        return true;
+    }
+    image.watch_holes.push_back(page);
+    tracker.UpdatePageWatchers<false>(page, 0x1000);
+    return true;
+}
+
+void TextureCache::RestoreWatchHoles(Image& image) {
+    if (image.watch_holes.empty()) {
+        return;
+    }
+    for (const VAddr page : image.watch_holes) {
+        tracker.UpdatePageWatchers<true>(page, 0x1000);
+    }
+    image.watch_holes.clear();
+}
+
 void TextureCache::UntrackImage(ImageId image_id) {
     auto& image = slot_images[image_id];
+    RestoreWatchHoles(image);
     if (!image.IsTracked()) {
         return;
     }
@@ -1646,6 +2210,7 @@ void TextureCache::UntrackImage(ImageId image_id) {
 
 void TextureCache::UntrackImageHead(ImageId image_id) {
     auto& image = slot_images[image_id];
+    RestoreWatchHoles(image);
     const auto image_begin = image.info.guest_address;
     if (!image.IsTracked() || image_begin < image.track_addr) {
         return;
@@ -1664,6 +2229,7 @@ void TextureCache::UntrackImageHead(ImageId image_id) {
 
 void TextureCache::UntrackImageTail(ImageId image_id) {
     auto& image = slot_images[image_id];
+    RestoreWatchHoles(image);
     const auto image_end = image.info.guest_address + image.info.guest_size;
     if (!image.IsTracked() || image.track_addr_end < image_end) {
         return;
@@ -1789,7 +2355,7 @@ void TextureCache::GarbageCollectImages() {
     // seconds, for ages in seconds. Below the pressure mark an image goes once unused for
     // BB_GC_IDLE_SECONDS (20) instead of 16 submissions (~3 frames), so textures briefly off
     // screen are not evicted and uploaded again. (From bbport 0.3, deadinside28/bloodborne_pc
-    // 4d4d208, via iannitram's 0680e7c52.)
+    // 4d4d208, via iannitram 0680e7c52; parsifal295 47c929b3 in drakolordx7's community fork.)
     const u64 second = u64(std::chrono::duration_cast<std::chrono::seconds>(
                                std::chrono::steady_clock::now().time_since_epoch())
                                .count());
@@ -1797,8 +2363,20 @@ void TextureCache::GarbageCollectImages() {
         gc_second = second;
         gc_tick_at_second[second % gc_tick_at_second.size()] = gc_tick;
     }
+    const u64 slot = u64(std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count()) /
+                     50;
+    if (slot != gc_slot) {
+        // Slots no collection ran in take this tick too (none of them saw a later one).
+        const u64 first = gc_slot ? std::max(gc_slot + 1, slot + 1 - std::min<u64>(slot + 1, gc_tick_at_slot.size()))
+                                  : slot;
+        for (u64 s = first; s <= slot; ++s) {
+            gc_tick_at_slot[s % gc_tick_at_slot.size()] = gc_tick;
+        }
+        gc_slot = slot;
+    }
     if (total_used_memory < trigger_gc_memory && !urgent_pass) {
-        UniqueImage::SetMemoryPressure(false);
         return;
     }
     static const u64 idle_seconds = [] {
@@ -1807,6 +2385,17 @@ void TextureCache::GarbageCollectImages() {
     }();
     // The tick at the start of that second (an older one where no submission came then).
     const u64 idle_tick = gc_tick_at_second[(second - idle_seconds) % gc_tick_at_second.size()];
+    // bbport tuning for small cards (tight_budget), both off by default:
+    // BB_GC_MIN_AGE_MS=<ms>: under pressure, images used within that time are not evicted.
+    // BB_GC_HYSTERESIS=1: an eviction pass goes on down to the trigger mark.
+    static const u64 min_age_ms = [] {
+        const char* env = std::getenv("BB_GC_MIN_AGE_MS");
+        return env ? std::strtoull(env, nullptr, 10) : 0ull;
+    }();
+    static const bool hysteresis = [] {
+        const char* env = std::getenv("BB_GC_HYSTERESIS");
+        return env && env[0] == '1';
+    }();
     std::scoped_lock lock{mutex};
     bool pressured = false;
     bool aggresive = false;
@@ -1838,8 +2427,20 @@ void TextureCache::GarbageCollectImages() {
         }
         ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
         below_tick = gc_tick - ticks_to_destroy;
-        if (!pressured && !aggresive) {
+        if (!pressured && !aggresive && !urgent_pass) {
             below_tick = std::min(below_tick, idle_tick);
+        }
+        if (tight_budget && min_age_ms && !urgent_pass) {
+            // An image used within the last min_age_ms (half that over the critical mark) is
+            // likely needed again at once: evicting it only uploads it again a frame later.
+            const u64 slots = std::min<u64>((aggresive ? min_age_ms / 2 : min_age_ms) / 50,
+                                            gc_tick_at_slot.size() - 1);
+            if (slots && gc_slot >= slots) {
+                below_tick = std::min(below_tick, gc_tick_at_slot[(gc_slot - slots) % gc_tick_at_slot.size()]);
+            }
+        }
+        if (tight_budget && hysteresis && (pressured || aggresive)) {
+            num_deletions = aggresive ? 160 : 120;
         }
         visited = 0;
     };
@@ -1855,7 +2456,7 @@ void TextureCache::GarbageCollectImages() {
         // in line. The oldest ten being such render targets stopped the collector for good, and
         // VRAM grew with every area visited up to the pressure mark; with 20 of them an 8 GB card
         // stayed over its pressure limit all session with 0 evictions. Only evictions count.
-        // (iannitram 0680e7c52 and 751149262, merged with the budget rules above.)
+        // (iannitram 0680e7c52 and 751149262, via parsifal295 47c929b3.)
         if (tiled && download) {
             // This is a workaround for now. We can't handle non-linear image downloads.
             ++gc_kept;
@@ -1883,7 +2484,11 @@ void TextureCache::GarbageCollectImages() {
                 aggresive = false;
                 return false;
             }
-            if (pressured && total_used_memory < pressure_gc_memory) {
+            // BB_GC_HYSTERESIS=1 (small cards): once evicting, go on down to the trigger mark,
+            // so the next submission does not start over a few images above the pressure mark.
+            const u64 stop_mark =
+                tight_budget && hysteresis ? trigger_gc_memory : pressure_gc_memory;
+            if (pressured && total_used_memory < stop_mark) {
                 num_deletions >>= 1;
                 pressured = false;
             }
@@ -1927,6 +2532,29 @@ void TextureCache::GarbageCollectImages() {
             gc_evictions = gc_downloads = 0;
         }
     }
+}
+
+TextureCache::ImageStats TextureCache::GetImageStats() {
+    ImageStats stats{};
+    std::scoped_lock lock{mutex};
+    for (Image& image : slot_images) {
+        u64 bytes = 0;
+        for (const auto& backing : image.backing_images) {
+            bytes += backing.image.size_bytes;
+        }
+        if (image.usage.render_target || image.usage.depth_target) {
+            stats.target_bytes += bytes;
+            ++stats.target_count;
+        } else {
+            stats.texture_bytes += bytes;
+            ++stats.texture_count;
+        }
+        if (True(image.flags & ImageFlagBits::GpuModified)) {
+            stats.gpu_written_bytes += bytes;
+        }
+    }
+    stats.pending_free_bytes = pending_free_bytes.load(std::memory_order_relaxed);
+    return stats;
 }
 
 void TextureCache::GarbageCollectSamplers() {
@@ -1993,6 +2621,10 @@ void TextureCache::DeleteImage(ImageId image_id) {
 
     // Remove any registered meta areas.
     const auto& meta_info = image.info.meta_info;
+    std::unique_lock meta_lock{meta_mutex, std::defer_lock};
+    if (meta_info.cmask_addr || meta_info.fmask_addr || meta_info.htile_addr) {
+        meta_lock.lock();
+    }
     if (meta_info.cmask_addr) {
         surface_metas.erase(meta_info.cmask_addr);
     }
@@ -2013,13 +2645,19 @@ void TextureCache::DeleteImage(ImageId image_id) {
             }
         }
     }
+    if (meta_info.cmask_addr || meta_info.fmask_addr || meta_info.htile_addr) {
+        MarkMetaFilterStale(); // rebuilt by the next NoteMeta, on the registering thread
+    }
+    if (meta_lock.owns_lock()) {
+        meta_lock.unlock();
+    }
 
     {
         std::unique_lock lk{download_images_mutex};
         if (download_images.contains(image_id)) {
             download_images.erase(image_id);
         }
-        tiny_download_images.erase(image_id);
+        small_download_images.erase(image_id);
     }
 
     // Reclaim image and any image views it references.

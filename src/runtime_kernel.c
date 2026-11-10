@@ -12,6 +12,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <x86intrin.h>
 #ifndef _WIN32
 #include <sys/random.h>
@@ -44,6 +47,154 @@ static int32_t fail_posix(int e) { *runtime_errno()=runtime_guest_errno(e); retu
 /* ---- clocks and sleeping ---- */
 static struct timespec process_start;
 __attribute__((constructor)) static void remember_start(void) { clock_gettime(CLOCK_MONOTONIC,&process_start); }
+/* BB_TIME_SCALE=<factor> (diagnosis): the guest's clocks (kernel clocks, process time, TSC;
+ * probe.c patches U3's own rdtsc instructions) run at that rate, and the vblank thread drops
+ * vblanks alike: the game believes it runs faster than it does (0.5 at a real 30 FPS looks
+ * like 60 FPS to it). BB_TIME_SCALE_FILE=<path>: the factor is read from that file every
+ * 250 ms and may change while the game runs (load a save at 1, then slow down); the clocks
+ * stay continuous. Each clock maps as guest = guest_base + (host - host_base) * scale. */
+typedef struct { int64_t host, guest; } TimeBase;
+static struct {
+    uint32_t seq; /* odd while a change is written */
+    double scale;
+    int changed;  /* the mapping is no longer the identity */
+    TimeBase mono, real, tsc;
+} clocks={0,1.0,0,{0,0},{0,0},{0,0}};
+static int64_t ts_ns(const struct timespec *t) { return (int64_t)t->tv_sec*1000000000+t->tv_nsec; }
+/* The game's clocks stand still while its threads are frozen (runtime_freeze_guest: the preparation page, and the
+ * hold on a later launch, which freezes a game that already runs). Without this it resumed with a step of up to
+ * ~35 s in its frame time and movie clocks. Monotonic time, process time, the TSC and the GPU clock all read
+ * "host reading minus the time spent paused", which is constant while paused and continuous afterwards. Wall-clock
+ * time (gettimeofday, realtime, RTC) is left alone, and host code reads the host clocks, so it keeps real time.
+ * A seqlock with the host clock read inside it: a reader racing a pause or resume retries rather than mixing the
+ * old state with a newer reading, so no reader ever sees time go backwards. */
+static struct {
+    uint32_t seq;                  /* odd while a change is written; 0: never paused */
+    int active;
+    int64_t mono_start, tsc_start; /* host readings where the current pause began */
+    int64_t mono_total, tsc_total; /* the length of the finished pauses */
+} clock_pause={0,0,0,0,0,0};
+static pthread_mutex_t pause_lock=PTHREAD_MUTEX_INITIALIZER;
+static int64_t host_mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return ts_ns(&t); }
+/* which 0: monotonic ns, 1: TSC ticks. host_out (optional): the host reading it came from. */
+static int64_t unpaused(int which,int64_t *host_out) {
+    for (;;) {
+        const uint32_t s1=__atomic_load_n(&clock_pause.seq,__ATOMIC_ACQUIRE);
+        if (s1&1) { _mm_pause(); continue; }
+        const int64_t now=which ? (int64_t)__rdtsc() : host_mono_ns();
+        if (host_out) *host_out=now;
+        const int active=__atomic_load_n(&clock_pause.active,__ATOMIC_RELAXED);
+        const int64_t start=__atomic_load_n(which ? &clock_pause.tsc_start : &clock_pause.mono_start,__ATOMIC_RELAXED);
+        const int64_t total=__atomic_load_n(which ? &clock_pause.tsc_total : &clock_pause.mono_total,__ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&clock_pause.seq,__ATOMIC_RELAXED)!=s1) continue;
+        return (active ? start : now)-total;
+    }
+}
+void runtime_guest_clock_pause(int on) {
+    pthread_mutex_lock(&pause_lock);
+    if (!on==!clock_pause.active) { pthread_mutex_unlock(&pause_lock); return; } /* nested freeze calls (hold + page) */
+    __atomic_add_fetch(&clock_pause.seq,1,__ATOMIC_SEQ_CST);
+    const int64_t mono=host_mono_ns(), tsc=(int64_t)__rdtsc();
+    if (on) {
+        /* A hair ahead of now: a reader whose host reading lands just after ours but which still passes with the
+         * old state (store-buffer latency) gets less than the frozen value, never more. */
+        __atomic_store_n(&clock_pause.mono_start,mono+2000,__ATOMIC_RELAXED);
+        __atomic_store_n(&clock_pause.tsc_start,tsc+20000,__ATOMIC_RELAXED);
+    } else {
+        __atomic_store_n(&clock_pause.mono_total,clock_pause.mono_total+(mono-clock_pause.mono_start),__ATOMIC_RELAXED);
+        __atomic_store_n(&clock_pause.tsc_total,clock_pause.tsc_total+(tsc-clock_pause.tsc_start),__ATOMIC_RELAXED);
+        printf("Runtime: the game's clocks stood still for %.0f ms\n",(double)(mono-clock_pause.mono_start)/1e6);
+    }
+    __atomic_store_n(&clock_pause.active,on ? 1 : 0,__ATOMIC_RELAXED);
+    __atomic_add_fetch(&clock_pause.seq,1,__ATOMIC_RELEASE);
+    pthread_mutex_unlock(&pause_lock);
+}
+static int64_t map_clock(int which,int64_t host) {
+    for (;;) {
+        uint32_t s1=__atomic_load_n(&clocks.seq,__ATOMIC_ACQUIRE);
+        if (s1&1) continue;
+        const int changed=clocks.changed;
+        const double scale=clocks.scale;
+        const TimeBase b=which==0 ? clocks.mono : which==1 ? clocks.real : clocks.tsc;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&clocks.seq,__ATOMIC_RELAXED)!=s1) continue;
+        return changed ? b.guest+(int64_t)((double)(host-b.host)*scale) : host;
+    }
+}
+static void set_time_scale(double scale) {
+    struct timespec b; clock_gettime(CLOCK_REALTIME,&b);
+    /* monotonic and TSC bases in the paused domain (minus the frozen time), as map_clock gets them */
+    const int64_t mono=unpaused(0,NULL), real=ts_ns(&b), tsc=unpaused(1,NULL);
+    const TimeBase m={mono,map_clock(0,mono)}, r={real,map_clock(1,real)}, t={tsc,map_clock(2,tsc)};
+    __atomic_add_fetch(&clocks.seq,1,__ATOMIC_ACQ_REL);
+    clocks.mono=m; clocks.real=r; clocks.tsc=t; clocks.scale=scale; clocks.changed=1;
+    __atomic_add_fetch(&clocks.seq,1,__ATOMIC_RELEASE);
+    printf("Time scale: %g\n",scale);
+}
+static void *time_scale_watcher(void *path) {
+    for (double last=1.0;;) {
+        FILE *f=fopen((const char *)path,"r");
+        double value=1.0;
+        if (f) { if (fscanf(f,"%lf",&value)!=1 || value<=0) value=1.0; fclose(f); }
+        if (value!=last) { set_time_scale(value); last=value; }
+#ifdef _WIN32
+        compat_sleep_ns(250000000);
+#else
+        struct timespec nap={0,250000000}; nanosleep(&nap,NULL);
+#endif
+    }
+    return NULL;
+}
+#ifdef _WIN32
+/* BB_TIME_SCALE_KEY=1: the game starts at normal speed and F10 switches between that and
+ * BB_TIME_SCALE (default 0.25), e.g. for slowing just the moment of a glitch. */
+static double key_scale=0.25;
+static void *time_scale_key_watcher(void *unused) {
+    (void)unused;
+    for (int slow=0, held=0;;) {
+        const int down=(GetAsyncKeyState(VK_F10)&0x8000)!=0;
+        if (down && !held) { slow=!slow; set_time_scale(slow ? key_scale : 1.0); }
+        held=down;
+        compat_sleep_ns(20000000);
+    }
+    return NULL;
+}
+#endif
+static int time_scale_state;
+static void time_scale_init(void) {
+    const char *v=getenv("BB_TIME_SCALE"), *file=getenv("BB_TIME_SCALE_FILE");
+    const double scale=v && atof(v)>0 ? atof(v) : 1.0;
+#ifdef _WIN32
+    const char *key=getenv("BB_TIME_SCALE_KEY");
+    if (key && key[0]=='1') {
+        if (scale!=1.0) key_scale=scale;
+        time_scale_state=1;
+        static pthread_t watcher; pthread_create(&watcher,NULL,time_scale_key_watcher,NULL);
+        printf("Time scale: F10 switches between normal speed and %g\n",key_scale);
+        return;
+    }
+#endif
+    time_scale_state=scale!=1.0 || (file && *file);
+    if (scale!=1.0) set_time_scale(scale);
+    if (file && *file) { static pthread_t watcher; pthread_create(&watcher,NULL,time_scale_watcher,(void *)file); }
+}
+static int time_scale_setup(void) { /* 1 when the guest's clocks may be scaled */
+    static pthread_once_t once=PTHREAD_ONCE_INIT;
+    pthread_once(&once,time_scale_init);
+    return time_scale_state;
+}
+static void scale_clock(struct timespec *t,int which) {
+    if (!time_scale_setup()) return;
+    const int64_t ns=map_clock(which,ts_ns(t));
+    t->tv_sec=ns/1000000000; t->tv_nsec=ns%1000000000;
+}
+/* The game's monotonic clock: stopped while it is frozen (pause above), then scaled (BB_TIME_SCALE). */
+static void guest_mono(struct timespec *t) {
+    const int64_t ns=unpaused(0,NULL);
+    t->tv_sec=ns/1000000000; t->tv_nsec=ns%1000000000;
+    scale_clock(t,0);
+}
 static int host_clock(uint32_t id,clockid_t *out) {
     switch (id) {
     case 0: case 9: case 10: *out=CLOCK_REALTIME; return 1;            /* REALTIME(_PRECISE/_FAST) */
@@ -60,7 +211,11 @@ static int clock_read(uint32_t id,GuestTimespec *ts) {
     clockid_t host;
     if (!ts || !host_clock(id,&host)) return EINVAL;
     struct timespec t;
-    if (clock_gettime(host,&t)) return errno;
+    if (host==CLOCK_MONOTONIC) guest_mono(&t);
+    else {
+        if (clock_gettime(host,&t)) return errno;
+        if (host==CLOCK_REALTIME || host==CLOCK_REALTIME_COARSE) scale_clock(&t,1);
+    }
     if (id==13) t.tv_nsec=0;
     ts->sec=t.tv_sec; ts->nsec=t.tv_nsec; return 0;
 }
@@ -96,16 +251,20 @@ static void time_caller(const char *what, void *ret) {
 }
 static ABI uint64_t process_time(void) {
     time_caller("pt",__builtin_return_address(0));
-    struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
+    struct timespec t; guest_mono(&t);
     return (uint64_t)(t.tv_sec-process_start.tv_sec)*1000000+(uint64_t)((t.tv_nsec-process_start.tv_nsec)/1000);
 }
 static ABI uint64_t process_time_counter(void) {
     time_caller("ptc",__builtin_return_address(0));
-    struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
+    struct timespec t; guest_mono(&t);
     return (uint64_t)(t.tv_sec-process_start.tv_sec)*1000000000+(uint64_t)(t.tv_nsec-process_start.tv_nsec);
 }
 static ABI uint64_t process_time_frequency(void) { return 1000000000; }
-static ABI uint64_t read_tsc(void) { time_caller("tsc",__builtin_return_address(0)); return __rdtsc(); }
+static ABI uint64_t read_tsc(void) {
+    time_caller("tsc",__builtin_return_address(0));
+    const uint64_t now=(uint64_t)unpaused(1,NULL); /* stopped while the game is frozen */
+    return time_scale_setup() ? (uint64_t)map_clock(2,(int64_t)now) : now;
+}
 static uint64_t tsc_hz;
 static ABI uint64_t tsc_frequency(void) {
     if (!tsc_hz) {
@@ -122,6 +281,39 @@ static ABI uint64_t tsc_frequency(void) {
     }
     return tsc_hz;
 }
+/* The guest's TSC as rdtsc instructions patched for BB_TIME_SCALE get it (probe.c). */
+uint64_t runtime_guest_tsc(void) { return read_tsc(); }
+/* The guest's monotonic clock in microseconds (pad timestamps) and its wall clock (gettimeofday),
+ * scaled like the kernel clocks under BB_TIME_SCALE. */
+uint64_t runtime_guest_monotonic_us(void) {
+    struct timespec t; guest_mono(&t);
+    return (uint64_t)t.tv_sec*1000000u+(uint64_t)t.tv_nsec/1000u;
+}
+void runtime_guest_realtime(struct timespec *t) { scale_clock(t,1); }
+/* The GPU's 64-bit clock (EOP timestamps, pm4_cmds.h GetGpuClock64): host nanoseconds from any
+ * epoch, slowed from the first scaled reading on. */
+uint64_t runtime_guest_gpu_clock(uint64_t host_ns) {
+    if (__atomic_load_n(&clock_pause.seq,__ATOMIC_ACQUIRE)) {
+        /* Stopped while the game is frozen, like the monotonic clock: the paused time so far is subtracted (any
+         * epoch works, only the length counts). host_ns was read a moment before the pause state, so the result
+         * is kept from stepping back. */
+        int64_t host;
+        const int64_t adjusted=unpaused(0,&host);
+        host_ns-=(uint64_t)(host-adjusted);
+        static uint64_t last;
+        uint64_t prev=__atomic_load_n(&last,__ATOMIC_RELAXED);
+        while (host_ns>prev && !__atomic_compare_exchange_n(&last,&prev,host_ns,1,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
+        if (host_ns<prev) host_ns=prev;
+    }
+    if (!time_scale_setup()) return host_ns;
+    static uint64_t base;
+    uint64_t expected=0;
+    __atomic_compare_exchange_n(&base,&expected,host_ns,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+    const uint64_t b=__atomic_load_n(&base,__ATOMIC_ACQUIRE);
+    return host_ns<b ? host_ns : b+(uint64_t)((double)(host_ns-b)*clocks.scale);
+}
+int runtime_time_scaled(void) { return time_scale_setup(); }
+double runtime_time_scale_now(void) { return time_scale_setup() ? clocks.scale : 1.0; }
 /* Shared with the GPU library so flip/label timestamps use the guest's clock. */
 uint64_t runtime_process_time_us(void) { return process_time(); }
 uint64_t runtime_process_time_counter(void) { return process_time_counter(); }
@@ -135,12 +327,14 @@ static int sleep_ns(uint64_t ns) {
 #endif
     return 0;
 }
-static ABI int32_t kernel_usleep(uint32_t usec) { sleep_ns((uint64_t)usec*1000); return 0; }
-static ABI int32_t posix_usleep(uint32_t usec) { sleep_ns((uint64_t)usec*1000); return 0; }
+static ABI int32_t kernel_usleep(uint32_t usec) { const double t0=runtime_wait_begin(); sleep_ns((uint64_t)usec*1000); runtime_wait_end("usleep",t0); return 0; }
+static ABI int32_t posix_usleep(uint32_t usec) { const double t0=runtime_wait_begin(); sleep_ns((uint64_t)usec*1000); runtime_wait_end("usleep",t0); return 0; }
 static ABI uint32_t posix_sleep(uint32_t seconds) { sleep_ns((uint64_t)seconds*1000000000); return 0; }
 static ABI int32_t posix_nanosleep(const GuestTimespec *rq,GuestTimespec *rem) {
     if (!rq || rq->nsec<0 || rq->nsec>=1000000000 || rq->sec<0) return fail_posix(EINVAL);
+    const double t0=runtime_wait_begin();
     sleep_ns((uint64_t)rq->sec*1000000000+(uint64_t)rq->nsec);
+    runtime_wait_end("nanosleep",t0);
     if (rem) { rem->sec=0; rem->nsec=0; }
     return 0;
 }
@@ -202,7 +396,7 @@ static ABI int32_t name_range(void *address,uint64_t size,const char *name) { (v
 static ABI int32_t lock_range(void *address,uint64_t size) { (void)address; (void)size; return 0; }
 static ABI int32_t get_pagesize(void) { return PAGE; }
 static ABI int32_t get_pid(void) { return 1000; }
-static ABI int32_t yield(void) { sched_yield(); return 0; }
+static ABI int32_t yield(void) { runtime_freeze_point(); sched_yield(); return 0; }
 static ABI __attribute__((noreturn)) void hard_exit(int status) {
     printf("Runtime: guest requested _exit(%d)\n",status);
     runtime_report();

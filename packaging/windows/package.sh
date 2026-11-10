@@ -22,11 +22,11 @@ export USERPROFILE=${USERPROFILE:-$(cygpath -w "/c/Users/$(id -un)")}
 if [[ ! -x out/pyenv/Scripts/python.exe ]]; then
     "$python" -m venv out/pyenv
 fi
-out/pyenv/Scripts/python.exe -m pip install -q --disable-pip-version-check pyinstaller pillow tkinterdnd2 iced-x86
+out/pyenv/Scripts/python.exe -m pip install -q --disable-pip-version-check pyinstaller pillow iced-x86
 # The scripts run inside Uncharted.exe (--script): the standard modules they import come along.
 hidden=()
-for module in argparse base64 bisect collections datetime hashlib hmac json re shutil struct tempfile zlib ctypes.wintypes cheats \
-              uncharted_art uncharted_dlss uncharted_fonts uncharted_i18n uncharted_saves uncharted_slots uncharted_widgets bbport_steam PIL.ImageTk iced_x86; do
+for module in argparse base64 collections hashlib json re shutil struct tempfile zlib ctypes.wintypes cheats \
+              uncharted_art uncharted_fonts uncharted_i18n uncharted_widgets bbport_steam PIL.ImageTk iced_x86; do
     hidden+=(--hidden-import "$module")
 done
 out/pyenv/Scripts/python.exe -m PyInstaller --noconfirm --clean --log-level WARN --windowed \
@@ -34,7 +34,7 @@ out/pyenv/Scripts/python.exe -m PyInstaller --noconfirm --clean --log-level WARN
     --workpath out/pyi-work --specpath out/pyi-work --paths "$(cygpath -w "$PWD/scripts")" \
     --paths "$(cygpath -w "$PWD/launcher")" \
     --add-data "$(cygpath -w "$PWD/launcher/fonts");fonts" \
-    --add-data "$(cygpath -w "$PWD/launcher/textures");textures" \
+    --add-data "$(cygpath -w "$PWD/launcher/covers");covers" \
     "${hidden[@]}" \
     "$(cygpath -w "$PWD/launcher/uncharted_launcher.py")"
 
@@ -57,36 +57,30 @@ ldd "$dest/bin/bb-probe.exe" "$dest/bin/bb-gpu-capabilities.exe" |
     done
 # Only what run.py runs to prepare a game (Bloodborne's patch and mod tools stay out).
 cp scripts/prepare.py scripts/link_modules.py scripts/link_libc.py scripts/content_profile.py scripts/trophies.py scripts/isa_rewrite.py "$dest/scripts/"
-# The Saves page's editor (launcher load_save_editor) once it is in the tree.
-if [[ -f scripts/save_editor.py ]]; then cp scripts/save_editor.py "$dest/scripts/"; fi
 cp patches/redzone.json "$dest/patches/"  # red-zone-safe guest stores (link_modules.py)
 cp run.py LICENSE "$dest/"
+# Shader preparation: the variant lists, pipeline keys and shader location indexes per release.
+cp -r shaders "$dest/"
+# The commit this build is made from: the launcher writes it at the top of last_run.log.
+git rev-parse --short HEAD > "$dest/commit.txt" 2>/dev/null || rm -f "$dest/commit.txt"
 cp packaging/windows/README-Uncharted.txt "$dest/README.txt"
+# The newest release notes (the launcher's What's new window): the five newest docs/releases/v*.md.
+mkdir -p "$dest/notes"
+ls docs/releases/v*.md | grep -vi draft | sort -V | tail -5 | while read -r note; do cp "$note" "$dest/notes/"; done
 mkdir -p "$dest/licenses"
 cp packaging/windows/licenses/*.txt "$dest/licenses/" 2>/dev/null || true
-for license in out/pyenv/Lib/site-packages/tkinterdnd2-*.dist-info/licenses/LICENSE; do
-    [[ -f $license ]] && cp "$license" "$dest/licenses/tkinterdnd2-LICENSE.txt"
-done
 # FSR 4 (the v07 INT8 model) when its assets are in fsr4_shaders/ (tools/fetch_fsr4_assets.sh).
 if [[ -d fsr4_shaders ]]; then cp -r fsr4_shaders "$dest/"; fi
-# DLSS and DLSS Frame Generation (NVIDIA RTX): only our MIT bridge goes in, next to bb-probe.exe.
-# NVIDIA's nvngx_dlss.dll / nvngx_dlssg.dll are never put in the package: the launcher downloads
-# them from NVIDIA's GitHub on first start (launcher/uncharted_dlss.py). The bridge needs MSVC and
-# the SDK (packaging/windows/build_dlss.sh), so the prebuilt copy in BBPORT_DLSS_DIR is the fallback.
-dlss_dir=${BBPORT_DLSS_DIR:-/d/AI/Tools/DLSS/bbport_dlss_build}
-if [[ ! -f out/bbport_dlss.dll && -f $dlss_dir/bbport_dlss.dll ]]; then
-    dlss_src=$dlss_dir
-else
-    dlss_src=out
-fi
-if [[ -f $dlss_src/bbport_dlss.dll && -f $dlss_src/NVIDIA-DLSS-LICENSE.txt ]]; then
-    cp "$dlss_src/bbport_dlss.dll" "$dest/bin/"
-    cp "$dlss_src/NVIDIA-DLSS-LICENSE.txt" "$dest/licenses/"
+# DLSS and DLSS Frame Generation (NVIDIA RTX): the MSVC-built bridge and NVIDIA's runtimes, next
+# to bb-probe.exe (packaging/windows/build_dlss.sh). Without them those options stay unavailable.
+if [[ -f out/bbport_dlss.dll && -f out/nvngx_dlss.dll ]]; then
+    cp out/bbport_dlss.dll out/nvngx_dlss.dll "$dest/bin/"
+    if [[ -f out/nvngx_dlssg.dll ]]; then cp out/nvngx_dlssg.dll "$dest/bin/"; fi
+    cp out/NVIDIA-DLSS-LICENSE.txt "$dest/licenses/"
     cp gpu/dlss_bridge/LICENSE.txt "$dest/licenses/bbport_dlss-LICENSE.txt"
 else
-    echo "DLSS bridge not built (packaging/windows/build_dlss.sh, or BBPORT_DLSS_DIR): no DLSS in this package" >&2
+    echo "DLSS bridge not built (packaging/windows/build_dlss.sh): no DLSS in this package" >&2
 fi
-rm -f "$dest/bin/nvngx_dlss.dll" "$dest/bin/nvngx_dlssg.dll"
 # Intel XeSS (any GPU): Intel's libxess.dll next to bb-probe.exe (packaging/windows/fetch_xess.sh).
 # Without it the XeSS option stays hidden.
 if [[ -f out/libxess.dll && -f out/Intel-XeSS-LICENSE.txt ]]; then
@@ -105,11 +99,10 @@ done
 find "$dest" -name __pycache__ -prune -exec rm -r {} +
 mkdir -p dist
 rm -f dist/uncharted-windows.zip
-# Not Compress-Archive, which writes backslashes that Linux tools keep in the file names (#246).
-(cd out/stage && ../pyenv/Scripts/python.exe -c "
-import pathlib, zipfile
-with zipfile.ZipFile('../../dist/uncharted-windows.zip', 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-    for p in sorted(pathlib.Path('uncharted-windows').rglob('*')): z.write(p)")
+# Python's zip writer: forward slashes in the entry names (Compress-Archive wrote backslashes,
+# which unzip tools outside Windows warn about or unpack into one flat folder).
+out/pyenv/Scripts/python.exe -c "import shutil, sys; shutil.make_archive(sys.argv[1], 'zip', sys.argv[2], 'uncharted-windows')" \
+    "$(cygpath -w "$PWD/dist/uncharted-windows")" "$(cygpath -w "$PWD/out/stage")"
 
 # Refresh dist/uncharted-windows, keeping what players create there (saves, settings), and only
 # while nothing runs from it: deleting a running launcher's files breaks it.

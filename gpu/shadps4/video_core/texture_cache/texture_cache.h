@@ -5,6 +5,9 @@
 
 #include <array>
 #include <atomic>
+#include <bitset>
+#include <cstdio>
+#include <cstdlib>
 #include <chrono>
 #include "bbport_toggles.h"
 #include "bbport_keyicons.h"
@@ -107,8 +110,9 @@ public:
         return tile_manager;
     }
 
-    /// Invalidates any image in the logical page range.
-    void InvalidateMemory(VAddr addr, size_t size);
+    /// Invalidates any image in the logical page range. before_write (bbport): a write fault,
+    /// the memory still holds what the CPU is about to overwrite.
+    void InvalidateMemory(VAddr addr, size_t size, bool before_write = false);
 
     /// Marks an image as dirty if it exists at the provided address.
     /// whole_range (bbport): the GPU wrote exactly [address, address + max_size), so every image
@@ -124,9 +128,19 @@ public:
 
     /// Schedules a copy of pending images for download back to CPU memory.
     void ProcessDownloadImages();
+    /// bbport diagnosis: images queued for download at the next end-of-pipe event.
+    bool HasQueuedDownloads() {
+        if (!downloads_queued.load(std::memory_order_acquire)) {
+            return false;
+        }
+        std::unique_lock lk{download_images_mutex};
+        return !download_images.empty() || !small_download_images.empty();
+    }
 
     /// Retrieves the image handle of the image with the provided attributes.
     [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
+    /// BB_PERF_DIAG: counts the images FindImage creates (texture_cache.cpp).
+    void NoteImageCreate(const ImageInfo& info, BindingType binding);
 
     /// Retrieves image whose address matches provided
     [[nodiscard]] ImageId FindImageFromRange(VAddr address, size_t size, bool ensure_valid = true);
@@ -296,8 +310,57 @@ public:
         HTile,
     };
 
+    /// bbport: a bit per hashed address of every registered metadata surface. Every compute
+    /// dispatch asks IsMeta/ClearMeta for each of its buffers (U3's skinning: ~8 per dispatch,
+    /// ~2.4M a second in a crowd) and nearly all miss; a clear bit answers without the map.
+    /// Bits are only set on registration and rebuilt after removals. BB_META_FILTER=0: off.
+    static u32 MetaFilterBit(VAddr address) {
+        return u32((address >> 8) * 0x9E3779B97F4A7C15ull >> 52);
+    }
+    bool MaybeMeta(VAddr address) const {
+        static const bool on = [] {
+            const char* env = std::getenv("BB_META_FILTER");
+            return !(env && env[0] == '0');
+        }();
+        return !on || meta_filter.test(MetaFilterBit(address));
+    }
+    /// Registrations run on the GPU thread; a deletion (also from UnmapMemory on a guest thread)
+    /// only marks the filter stale, and the rebuild happens here, before the next bit is set: a
+    /// rebuild racing a registration lost that bit (review 2026-11-01). Until then the filter
+    /// keeps extra bits, which only costs a map lookup. Called with meta_mutex held.
+    void NoteMeta(VAddr address) {
+        if (meta_filter_stale.load(std::memory_order_relaxed) &&
+            meta_filter_stale.exchange(false, std::memory_order_acq_rel)) {
+            RebuildMetaFilter();
+        }
+        meta_filter.set(MetaFilterBit(address));
+    }
+    /// bbport: metadata clears so far. A draw that reuses the previous draw's render state
+    /// (Rasterizer::BeginRendering's memo) does not look at the clear masks: a clear made in
+    /// between without recording anything (a DMA fill) was skipped, and the draw went on with the
+    /// old contents (code review 2026-11-01). The memo holds only while this is unchanged.
+    [[nodiscard]] u64 MetaClears() const noexcept {
+        return meta_clears.load(std::memory_order_relaxed);
+    }
+    void MarkMetaFilterStale() {
+        meta_filter_stale.store(true, std::memory_order_release);
+    }
+    void RebuildMetaFilter() {
+        // Built aside and copied in: a reader on another thread (the texture helper) sees each
+        // word old or new, never cleared for a surface still registered.
+        std::bitset<4096> rebuilt;
+        for (const auto& [address, meta] : surface_metas) {
+            rebuilt.set(MetaFilterBit(address));
+        }
+        meta_filter = rebuilt;
+    }
+
     /// Returns meta type if the specified address is a metadata surface.
     std::optional<MetaType> IsMeta(VAddr address) const {
+        if (!MaybeMeta(address)) {
+            return std::nullopt;
+        }
+        std::scoped_lock lock{meta_mutex};
         auto it = surface_metas.find(address);
         if (it != surface_metas.end()) {
             return it->second.type;
@@ -307,6 +370,13 @@ public:
 
     /// Returns true if a slice of the specified metadata surface has been cleared.
     bool IsMetaCleared(VAddr address, u32 slice) const {
+        // Every draw asks this and TouchMeta for each target, mostly with no metadata surface
+        // (address 0 or a clear filter bit): those answer without the lock (slow CPU A/B
+        // 2026-11-01: -2.3% with four locked lookups per draw on the recording thread).
+        if (!address || !MaybeMeta(address)) {
+            return false;
+        }
+        std::scoped_lock lock{meta_mutex};
         const auto& it = surface_metas.find(address);
         if (it != surface_metas.end()) {
             return it.value().clear_mask & (1u << slice);
@@ -321,16 +391,61 @@ public:
 
     /// Clears all slices of the specified metadata surface.
     bool ClearMeta(VAddr address) {
+        if (!MaybeMeta(address) && !HtileLogOn()) {
+            return false;
+        }
+        std::scoped_lock lock{meta_mutex};
         auto it = surface_metas.find(address);
         if (it != surface_metas.end()) {
             it.value().clear_mask = u32(-1);
+            meta_clears.fetch_add(1, std::memory_order_relaxed);
+            if (HtileLogOn()) {
+                static std::unordered_set<VAddr> seen_matched;
+                if (seen_matched.insert(address).second) {
+                    HtileLog("meta clear %#llx: matched\n", static_cast<unsigned long long>(address));
+                }
+            }
             return true;
+        }
+        if (HtileLogOn()) {
+            // The registered metadata surface just below the address, if any (a clear of part of one).
+            VAddr below = 0;
+            for (const auto& [meta_address, meta] : surface_metas) {
+                if (meta_address < address && meta_address > below) {
+                    below = meta_address;
+                }
+            }
+            static std::unordered_set<VAddr> seen_missed;
+            if (below && address - below < 0x4000000 && seen_missed.insert(address).second) {
+                HtileLog("meta clear %#llx: not registered, %#llx bytes past the surface at %#llx\n",
+                         static_cast<unsigned long long>(address),
+                         static_cast<unsigned long long>(address - below),
+                         static_cast<unsigned long long>(below));
+            }
         }
         return false;
     }
 
+    /// bbport diagnosis: BB_HTILE_LOG=1 prints depth metadata clears and layered depth binds
+    /// (first 400 lines).
+    static bool HtileLogOn() {
+        static const bool on = std::getenv("BB_HTILE_LOG") != nullptr;
+        return on;
+    }
+    template <typename... Args>
+    static void HtileLog(const char* format, Args... args) {
+        static std::atomic<int> lines{0};
+        if (HtileLogOn() && lines.fetch_add(1) < 3000) {
+            std::printf(format, args...);
+        }
+    }
+
     /// Updates the state of a slice of the specified metadata surface.
     bool TouchMeta(VAddr address, u32 slice, bool is_clear) {
+        if (!address || !MaybeMeta(address)) {
+            return false; // see IsMetaCleared
+        }
+        std::scoped_lock lock{meta_mutex};
         auto it = surface_metas.find(address);
         if (it != surface_metas.end()) {
             if (is_clear) {
@@ -345,6 +460,15 @@ public:
 
     /// Runs the garbage collector.
     void RunGarbageCollector();
+
+    /// bbport (BB_VRAM_STATS): the cached images' video memory by kind (GPU thread).
+    struct ImageStats {
+        u64 target_bytes = 0, target_count = 0;   ///< used as a render target or depth buffer
+        u64 texture_bytes = 0, texture_count = 0; ///< the others
+        u64 gpu_written_bytes = 0;                ///< of both: GPU-modified, only in video memory
+        u64 pending_free_bytes = 0;               ///< deleted, not destroyed yet
+    };
+    ImageStats GetImageStats();
 
     template <typename Func>
     void ForEachImageInRegion(VAddr cpu_addr, size_t size, Func&& func) {
@@ -434,6 +558,10 @@ private:
     void UntrackImage(ImageId image_id);
     void UntrackImageHead(ImageId image_id);
     void UntrackImageTail(ImageId image_id);
+    /// bbport: see Image::watch_holes. PunchWatchHole returns false when the whole image has to be
+    /// untracked instead.
+    bool PunchWatchHole(Image& image, VAddr addr);
+    void RestoreWatchHoles(Image& image);
 
     void MarkAsMaybeDirty(ImageId image_id, Image& image);
 
@@ -465,6 +593,7 @@ private:
     Common::SlotVector<ImageView> slot_image_views;
     tsl::robin_map<u64, Sampler> samplers;
     std::unordered_set<ImageId> download_images;
+    std::unordered_set<ImageId> small_download_images; ///< bbport: ReadbackSmallTargets
     u64 total_used_memory = 0;
     bool tight_budget = false;                  ///< bbport: card under 8 GB (budget-relative marks)
     std::atomic<u64> pending_free_bytes{0};     ///< bbport: deleted, not yet destroyed
@@ -475,6 +604,10 @@ private:
     /// bbport: gc_tick at each of the last 64 seconds (GarbageCollectImages).
     std::array<u64, 64> gc_tick_at_second{};
     u64 gc_second = 0;
+    /// bbport: gc_tick at the start of each 50 ms slot (BB_GC_MIN_AGE_MS: images used within
+    /// that time stay under memory pressure).
+    std::array<u64, 128> gc_tick_at_slot{};
+    u64 gc_slot = 0;
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
     u64 critical_gc_memory = 0;
@@ -488,11 +621,6 @@ private:
     Common::LeastRecentlyUsedCache<ImageId, u64> lru_cache;
     Common::LeastRecentlyUsedCache<u64, u64> sampler_lru_cache;
     const bool readback_linear_images;
-    /// bbport: tiny render results (a few pixels) the game reads on the CPU, copied back to
-    /// guest memory without waiting (TinyReadback).
-    std::unordered_set<ImageId> tiny_download_images;
-    /// bbport: whether the image is such a result: at most 4x4 pixels, linear or 1x1.
-    [[nodiscard]] static bool TinyReadback(const Image& image);
     PageTable page_table;
     std::mutex mutex;
     // bbport: FindImage results for unchanged image registrations (guarded by `mutex`).
@@ -516,6 +644,21 @@ private:
     u32 button_prompt_switches = 0;
     std::mutex samplers_mutex;
     std::mutex download_images_mutex;
+    /// perf10: set with the mutex held when an image is queued for download; lets every
+    /// fence (ProcessDownloadImages, ~300k/s in U3's crowd) skip the mutex when none is.
+    std::atomic<bool> downloads_queued{false};
+    /// bbport: small-target read-backs queued to land after the GPU (DownloadImageMemory without
+    /// sync). UnmapMemory cancels those in its range, and a landing writes under the mutex, so a
+    /// VA mapped again never gets the old target's bytes (code review A4).
+    struct SmallReadback {
+        VAddr addr;
+        u64 size;
+        u64 id;
+        bool cancelled;
+    };
+    std::mutex small_readback_mutex;
+    std::vector<SmallReadback> small_readbacks;
+    u64 small_readback_id = 0;
     struct MetaDataInfo {
         MetaType type;
         s32 clear_mask = -1;
@@ -525,18 +668,21 @@ private:
     };
     tsl::robin_map<VAddr, MetaDataInfo> surface_metas;
     RetiredHtiles retired_htiles;
-    /// bbport: most layers seen for a depth array at an address, and the most memory a depth
-    /// image requested there covered (PadDepthLayers).
-    /// layer_bytes: the largest layer of a request with that many layers.
+    /// bbport: guards surface_metas. Deletions run on guest threads (UnmapMemory -> FreeImage),
+    /// registrations and lookups on the GPU thread; a lookup or the filter rebuild racing an
+    /// erase read a map being moved under it. Dispatches mostly stop at the filter first.
+    mutable std::mutex meta_mutex;
+    std::bitset<4096> meta_filter; ///< see MaybeMeta
+    std::atomic<bool> meta_filter_stale{false};
+    std::atomic<u64> meta_clears{0}; ///< see MetaClears ///< a deletion since the last rebuild (NoteMeta)
+    /// bbport: most layers, and most bytes, a request for a depth array at an address asked for
+    /// (PadDepthLayers).
     struct DepthArraySeen {
-        u32 layers{};
-        u64 bytes{};
-        u64 layer_bytes{};
+        u32 layers = 0;
+        u64 bytes = 0;
     };
     tsl::robin_map<VAddr, DepthArraySeen> depth_array_layers;
-    /// requested: what the game asked for when `info` is merged with a cached image (recorded
-    /// instead of `info`); null: `info` is the request.
-    void PadDepthLayers(ImageInfo& info, const ImageInfo* requested = nullptr);
+    void PadDepthLayers(ImageInfo& info, const ImageInfo& requested);
 };
 
 } // namespace VideoCore

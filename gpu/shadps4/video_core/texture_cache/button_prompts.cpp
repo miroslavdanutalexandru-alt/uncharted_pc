@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -12,11 +13,16 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
+#include <thread>
 #include <tuple>
 
 #include <miniz.h>
 #include <SDL3/SDL_keyboard.h>
+
+#include "bbport_threads.h"
+#include "common/thread.h"
 
 // Our own copy of stb_truetype (ImGui's is internal to imgui_draw.cpp).
 #pragma GCC diagnostic push
@@ -131,6 +137,7 @@ const Picture pictures[] = {
     {0xc96e34fbb203279eull, 512, PressedPuck, Triangle, {55, 216, 104},
      "Uncharted 2 triangle hold prompt"},
     {0x705083db743dd2f9ull, 256, HudDPad, LitUp, {206, 185, 156}, "Uncharted 2 weapon d-pad"},
+    {0xe8a2f49b992621fcull, 256, HudDPad, LitUp, {206, 185, 156}, "Uncharted 3 weapon d-pad"},
     {0x94d741f6b51815eeull, 512, Puck, Circle, {222, 32, 32}, "Uncharted 3 circle tapping prompt"},
     {0x93b46ba81469882cull, 512, PressedPuck, Circle, {222, 32, 32}, "Uncharted 3 circle hold prompt"},
 };
@@ -472,6 +479,10 @@ Canvas Downsample(const Canvas& level);
 // ---- Xbox pictures: Kenney's Input Prompts (CC0), packed by tools/make_xbox_prompts.py ------
 
 #include "video_core/texture_cache/button_prompts_xbox.inc"
+// The Nintendo pictures: the same cells (xbox_glyphs), drawn as a Switch controller labels them.
+#include "video_core/texture_cache/button_prompts_nintendo.inc"
+static_assert(nintendo_atlas_width == xbox_atlas_width && nintendo_atlas_height == xbox_atlas_height,
+              "the Nintendo atlas has the Xbox atlas cells");
 
 // The order of xbox_glyphs in the .inc.
 enum XGlyph : u8 {
@@ -489,14 +500,16 @@ struct XboxAtlas {
     } glyph[XGlyphs];
 };
 
-const XboxAtlas* Atlas() {
-    static const std::unique_ptr<XboxAtlas> atlas = []() -> std::unique_ptr<XboxAtlas> {
+/// The picture set being drawn on this thread: Build and BuildPicture set it from their style.
+thread_local bool drawing_nintendo = false;
+
+std::unique_ptr<XboxAtlas> Unpack(const u8* z, u32 z_size, u32 width, u32 height, const char* what) {
+    {
         size_t size = 0;
-        void* raw = tinfl_decompress_mem_to_heap(xbox_atlas_z, xbox_atlas_size, &size,
-                                                 TINFL_FLAG_PARSE_ZLIB_HEADER);
-        if (!raw || size != size_t(xbox_atlas_width) * xbox_atlas_height * 4) {
+        void* raw = tinfl_decompress_mem_to_heap(z, z_size, &size, TINFL_FLAG_PARSE_ZLIB_HEADER);
+        if (!raw || size != size_t(width) * height * 4) {
             mz_free(raw);
-            std::printf("Button prompts: the Xbox pictures could not be unpacked\n");
+            std::printf("Button prompts: the %s pictures could not be unpacked\n", what);
             return nullptr;
         }
         auto out = std::make_unique<XboxAtlas>();
@@ -507,7 +520,7 @@ const XboxAtlas* Atlas() {
             g = {xbox_glyphs[i].x, xbox_glyphs[i].y, 1 << 30, 1 << 30, 0, 0};
             for (u32 y = 0; y < xbox_glyph_size; ++y) {
                 for (u32 x = 0; x < xbox_glyph_size; ++x) {
-                    if (out->rgba[(size_t(g.y + y) * xbox_atlas_width + g.x + x) * 4 + 3] > 8) {
+                    if (out->rgba[(size_t(g.y + y) * width + g.x + x) * 4 + 3] > 8) {
                         g.left = std::min(g.left, int(x));
                         g.top = std::min(g.top, int(y));
                         g.right = std::max(g.right, int(x) + 1);
@@ -517,8 +530,15 @@ const XboxAtlas* Atlas() {
             }
         }
         return out;
-    }();
-    return atlas.get();
+    }
+}
+
+const XboxAtlas* Atlas() {
+    static const std::unique_ptr<XboxAtlas> xbox =
+        Unpack(xbox_atlas_z, xbox_atlas_size, xbox_atlas_width, xbox_atlas_height, "Xbox");
+    static const std::unique_ptr<XboxAtlas> nintendo = Unpack(
+        nintendo_atlas_z, nintendo_atlas_size, nintendo_atlas_width, nintendo_atlas_height, "Nintendo");
+    return drawing_nintendo ? nintendo.get() : xbox.get();
 }
 
 /// A box filter over a plane, horizontally then vertically.
@@ -921,7 +941,9 @@ std::vector<Patch> BuildPicture(const Picture& picture, u32 levels, Style style)
             up.Blend(x, y, glow, 1.0f);
         }
     }
-    const int xbox = style == Style::Xbox && picture.shape != HudDPad ? XboxGlyph(picture.icon) : -1;
+    drawing_nintendo = style == Style::Nintendo;
+    const bool pad = style == Style::Xbox || style == Style::Nintendo;
+    const int xbox = pad && picture.shape != HudDPad ? XboxGlyph(picture.icon) : -1;
     switch (picture.shape) {
     case RoundButton:
         DrawRoundButton(up, font, bindings.keys[picture.icon], xbox);
@@ -1075,8 +1097,9 @@ std::vector<Patch> Build(const Sheet& sheet, u32 levels, Style style) {
     const Bindings bindings = LoadBindings();
     const Font font;
     Canvas canvas{sheet.width, sheet.height};
+    drawing_nintendo = style == Style::Nintendo;
     for (const Slot& s : sheet.slots) {
-        if (style == Style::Xbox) {
+        if (style == Style::Xbox || style == Style::Nintendo) {
             DrawXbox(canvas, s);
         } else if (s.icon >= DPad) {
             DrawArrows(canvas, font, s, bindings);
@@ -1356,13 +1379,13 @@ std::vector<Patch> BuildStick(const StickFrame& frame, u32 levels, const u8* gue
 } // namespace
 
 namespace {
-std::atomic<int> device_used{0}; ///< 0 keyboard and mouse, 1 PlayStation pad, 2 Xbox or other pad
+std::atomic<int> device_used{0}; ///< 0 keyboard and mouse, 1 PlayStation pad, 2 Xbox or other pad, 3 Nintendo pad
 std::atomic<u32> switches{0};
 
-enum class Force : u8 { Auto, Off, Keyboard, Xbox };
+enum class Force : u8 { Auto, Off, Keyboard, Xbox, Nintendo };
 
 /// BB_BUTTON_PROMPTS: unset or auto follows the device used last; 0 (or off, playstation) keeps the
-/// game's own pictures; keyboard or xbox shows that style always.
+/// game's own pictures; keyboard, xbox or nintendo shows that style always.
 Force Forced() {
     static const Force forced = [] {
         const char* env = std::getenv("BB_BUTTON_PROMPTS");
@@ -1375,6 +1398,9 @@ Force Forced() {
         if (!std::strcmp(env, "xbox")) {
             return Force::Xbox;
         }
+        if (!std::strcmp(env, "nintendo")) {
+            return Force::Nintendo;
+        }
         return !std::strcmp(env, "0") || !std::strcmp(env, "off") || !std::strcmp(env, "playstation")
                    ? Force::Off
                    : Force::Auto;
@@ -1384,11 +1410,12 @@ Force Forced() {
 } // namespace
 
 void SetDevice(int device) {
-    device = std::clamp(device, 0, 2);
+    device = std::clamp(device, 0, 3);
     if (device_used.exchange(device) != device) {
         switches.fetch_add(1, std::memory_order_release);
         static constexpr const char* names[] = {"keyboard keys", "PlayStation controller used, PlayStation buttons",
-                                                "Xbox controller used, Xbox buttons"};
+                                                "Xbox controller used, Xbox buttons",
+                                                "Nintendo controller used, Nintendo buttons"};
         std::printf("Button prompts: %s\n", names[device]);
     }
 }
@@ -1401,11 +1428,16 @@ Style Shown() {
         return Style::Keyboard;
     case Force::Xbox:
         return Style::Xbox;
+    case Force::Nintendo:
+        return Style::Nintendo;
     case Force::Auto:
         break;
     }
     const int device = device_used.load(std::memory_order_relaxed);
-    return device == 0 ? Style::Keyboard : device == 1 ? Style::Original : Style::Xbox;
+    return device == 0   ? Style::Keyboard
+           : device == 1 ? Style::Original
+           : device == 3 ? Style::Nintendo
+                         : Style::Xbox;
 }
 
 u32 Switches() {
@@ -1420,7 +1452,10 @@ u32 Switches() {
             char word[16]{};
             if (FILE* f = std::fopen(path, "r")) {
                 if (std::fscanf(f, "%15s", word) == 1) {
-                    SetDevice(!std::strcmp(word, "ps") ? 1 : !std::strcmp(word, "xbox") ? 2 : 0);
+                    SetDevice(!std::strcmp(word, "ps")         ? 1
+                              : !std::strcmp(word, "xbox")     ? 2
+                              : !std::strcmp(word, "nintendo") ? 3
+                                                               : 0);
                 }
                 std::fclose(f);
             }
@@ -1452,15 +1487,14 @@ bool Candidate(u32 width, u32 height, Format format) {
     return false;
 }
 
-const std::vector<Patch>* Find(u64 hash, u32 width, u32 height, u32 levels, Format format,
-                               const u8* guest, size_t guest_size) {
+static const std::vector<Patch>* FindIn(Style style, u64 hash, u32 width, u32 height, u32 levels,
+                                         Format format, const u8* guest, size_t guest_size) {
     if (Forced() == Force::Off) {
         return nullptr;
     }
     static std::mutex mutex;
     static std::map<std::tuple<u64, u32, Style>, std::vector<Patch>> built;
     static const std::vector<Patch> original;
-    const Style style = Shown();
     std::scoped_lock lock{mutex};
     const auto known_sheet = [&]() -> const Sheet* {
         for (const Sheet& sheet : sheets) {
@@ -1493,20 +1527,38 @@ const std::vector<Patch>* Find(u64 hash, u32 width, u32 height, u32 levels, Form
     const Picture* picture = sheet ? nullptr : known_picture();
     const StickFrame* stick = sheet || picture ? nullptr : known_stick();
     if (!sheet && !picture && !stick) {
+        // BB_BUTTON_PROMPTS_LOG=1: candidates of a prompt picture's size that matched nothing
+        // (finds the hash of a picture the table lacks), each once.
+        static const bool log = [] {
+            const char* env = std::getenv("BB_BUTTON_PROMPTS_LOG");
+            return env && env[0] == '1';
+        }();
+        static std::set<u64> logged;
+        if (log && logged.insert(hash).second) {
+            std::printf("Button prompts: unknown %s %ux%u, %u mip levels, hash %#018llx\n",
+                        format == Format::Bc1 ? "BC1" : "RGBA8", width, height, levels,
+                        static_cast<unsigned long long>(hash));
+        }
         return nullptr;
     }
-    // A known picture is shown as the game drew it. The stick prompt stays the game's for Xbox
-    // controllers too (a left stick), and is built from the uploaded frame's data.
+    // The weapon d-pad keeps the game's picture with an Xbox or Nintendo controller: nothing on it is
+    // PlayStation's, and the game cuts it into four arms that no d-pad picture fits.
+    // The stick prompt stays the game's for Xbox and Nintendo controllers too (a left stick), and
+    // is built from the uploaded frame's data.
     const size_t stick_size = size_t(stick_width / 4) * (stick_height / 4) * 8;
     if (style == Style::Original ||
-        (stick && (style == Style::Xbox || !guest || guest_size < stick_size))) {
-        return &original;
+        ((style == Style::Xbox || style == Style::Nintendo) && picture && picture->shape == HudDPad) ||
+        (stick && (style == Style::Xbox || style == Style::Nintendo || !guest ||
+                   guest_size < stick_size))) {
+        return &original; // a known picture, shown as the game drew it
     }
     const auto key = std::make_tuple(hash, levels, style);
     if (const auto it = built.find(key); it != built.end()) {
         return &it->second;
     }
-    const char* look = style == Style::Xbox ? "Xbox buttons" : "keyboard and mouse keys";
+    const char* look = style == Style::Xbox       ? "Xbox buttons"
+                       : style == Style::Nintendo ? "Nintendo buttons"
+                                                  : "keyboard and mouse keys";
     if (sheet) {
         auto& patches = built[key] = Build(*sheet, levels, style);
         std::printf("Button prompts: %s button pictures drawn as %s (%zu pictures, %u mip levels)\n",
@@ -1522,6 +1574,36 @@ const std::vector<Patch>* Find(u64 hash, u32 width, u32 height, u32 levels, Form
     auto& patches = built[key] = BuildPicture(*picture, levels, style);
     std::printf("Button prompts: %s drawn as %s (%u mip levels)\n", picture->name, look, levels);
     return &patches;
+}
+
+const std::vector<Patch>* Find(u64 hash, u32 width, u32 height, u32 levels, Format format,
+                               const u8* guest, size_t guest_size) {
+    return FindIn(Shown(), hash, width, height, levels, format, guest, guest_size);
+}
+
+void Prebuild() {
+    // Drawing a sheet takes tens of milliseconds, which the game's first prompt waited for (a hitch). The device used
+    // is not known yet at start: both styles, for every known picture with the mip levels the games give them
+    // (sheets one level, single pictures a full chain).
+    std::thread([] {
+        Common::SetCurrentThreadName("bb:ButtonPrompts");
+        BbThreads::MakeBelowNormal();
+        const Force force = Forced();
+        for (const Style style : {Style::Keyboard, Style::Xbox, Style::Nintendo}) {
+            if ((force == Force::Keyboard && style != Style::Keyboard) ||
+                (force == Force::Xbox && style != Style::Xbox) ||
+                (force == Force::Nintendo && style != Style::Nintendo)) {
+                continue;
+            }
+            for (const Sheet& sheet : sheets) {
+                FindIn(style, sheet.hash, sheet.width, sheet.height, 1, Format::Rgba8, nullptr, 0);
+            }
+            for (const Picture& picture : pictures) {
+                FindIn(style, picture.hash, picture.size, picture.size, u32(std::bit_width(picture.size)),
+                       Format::Bc1, nullptr, 0);
+            }
+        }
+    }).detach();
 }
 
 } // namespace VideoCore::ButtonPrompts

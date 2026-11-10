@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
+#include <map>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <condition_variable>
 #include <cstring>
@@ -13,6 +15,9 @@
 #include <shared_mutex>
 #include <ranges>
 #include <string>
+#include <algorithm>
+#include <thread>
+#include <bit>
 #include <unordered_set>
 
 #include "bbport_threads.h"
@@ -31,13 +36,183 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
+#include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
-#include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "bbport_focus_fix.h"
+#include "bbport_nan_guard.h"
+#include "video_core/renderer_vulkan/vk_shader_util.h"
+#include <vk_mem_alloc.h>
+
+// bbport: ultrawide (runtime_ultrawide.c): the horizontal widening factor, and whether frames
+// with the 3D scene fill the window.
+extern "C" float runtime_ultrawide_scale;
+extern "C" int runtime_ultrawide_fill;
 
 namespace Vulkan {
+
+extern std::atomic<u32> g_frame_scene_draws;
+extern std::atomic<bool> g_last_frame_scene;
+u32 SceneFrameDraws();
+
+/// bbport: a draw of the UI over a widened frame: into the display buffer after the finished
+/// picture (BB_HUDLESS_PS), in a frame with the 3D scene (it fills the window). Its vertex
+/// shader squeezes the UI back to 16:9 in the middle (HwVertexRuntimeInfo::ui_squeeze_bits).
+/// Menus, loading screens and movies have no scene: their frames stay 16:9, the UI as it is.
+static bool UiSqueezeDraw(const AmdGpu::Regs& regs, const PipelineSelection& sel) {
+    if (!runtime_ultrawide_fill) {
+        return false;
+    }
+    static const u32 hudless = [] {
+        const char* env = std::getenv("BB_HUDLESS_PS");
+        return env ? static_cast<u32>(std::strtoul(env, nullptr, 16)) : 0u;
+    }();
+    const u32 scene = g_frame_scene_draws.load(std::memory_order_relaxed);
+    const bool scene_frame =
+        g_last_frame_scene.load(std::memory_order_relaxed) || scene >= SceneFrameDraws();
+    const VAddr target = regs.color_buffers[0] ? regs.color_buffers[0].Address() : 0;
+    const bool display = target && FrameCapture::IsDisplayBuffer(target);
+    const auto* vs = sel.infos[static_cast<u32>(Shader::SwStage::Vertex)];
+    const auto* ps = sel.infos[static_cast<u32>(Shader::SwStage::Fragment)];
+    const bool is_hudless = ps && static_cast<u32>(ps->pgm_hash) == hudless;
+    const bool squeeze = scene_frame && display && vs && !is_hudless;
+    // BB_UI_LOG=1 (diagnosis): each kind of draw in a scene frame once, with the decision.
+    static const bool log = [] {
+        const char* env = std::getenv("BB_UI_LOG");
+        return env && env[0] == '1';
+    }();
+    if (log && scene_frame && !regs.depth_control.depth_enable) {
+        static std::mutex log_mutex;
+        static std::unordered_set<u64> seen;
+        const u64 vs_hash = vs ? vs->pgm_hash : 0, ps_hash = ps ? ps->pgm_hash : 0;
+        const u64 id = (vs_hash * 0x9E3779B97F4A7C15ull) ^ (ps_hash << 1) ^ target;
+        std::scoped_lock lock{log_mutex};
+        if (seen.size() < 400 && seen.insert(id).second) {
+            std::printf("UI log: target %#llx%s %ux%u vs %08x ps %08x scene %u%s -> %s\n",
+                        static_cast<unsigned long long>(target), display ? " (display)" : "",
+                        regs.color_buffers[0] ? regs.color_buffers[0].Pitch() : 0,
+                        regs.color_buffers[0] ? regs.color_buffers[0].Height() : 0,
+                        static_cast<u32>(vs_hash), static_cast<u32>(ps_hash), scene,
+                        is_hudless ? " (hudless)" : "", squeeze ? "squeezed" : "as is");
+        }
+    }
+    return squeeze;
+}
+
+// bbport diagnosis: BB_VS_CHECK=1 — every vertex shader records its hash when it outputs a
+// non-finite or huge position (Shader::VertexCheck); VertexCheckPoll prints them per frame.
+namespace {
+u32* vertex_check_mapped = nullptr;
+
+void SetupVertexCheck(const Instance& instance) {
+    const char* env = std::getenv("BB_VS_CHECK");
+    if (!env || env[0] != '1' || Shader::VertexCheck::address) {
+        return;
+    }
+    if (!instance.GetPhysicalDevice().getFeatures().vertexPipelineStoresAndAtomics) {
+        std::printf("VS check: vertexPipelineStoresAndAtomics unsupported, off\n");
+        return;
+    }
+    const VkBufferCreateInfo buffer_ci{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 16 + Shader::VertexCheck::Slots * Shader::VertexCheck::RecordWords * 4,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+    };
+    const VmaAllocationCreateInfo alloc_ci{
+        .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                 VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,
+        .usage = VMA_MEMORY_USAGE_AUTO,
+        .requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    };
+    VkBuffer buffer{};
+    VmaAllocation allocation{};
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(instance.GetAllocator(), &buffer_ci, &alloc_ci, &buffer, &allocation,
+                        &info) != VK_SUCCESS || !info.pMappedData) {
+        std::printf("VS check: buffer creation failed, off\n");
+        return;
+    }
+    vertex_check_mapped = static_cast<u32*>(info.pMappedData);
+    std::memset(vertex_check_mapped, 0, 16 + Shader::VertexCheck::Slots * Shader::VertexCheck::RecordWords * 4);
+    Shader::VertexCheck::address = instance.GetDevice().getBufferAddress({.buffer = buffer});
+    std::printf("VS check: on (vertex shaders compiled now, none from the shader cache)\n");
+}
+} // namespace
+
+void VertexCheckPoll() {
+    if (!vertex_check_mapped) {
+        return;
+    }
+    static u64 frame = 0, total = 0;
+    ++frame;
+    const u32 count = __atomic_load_n(&vertex_check_mapped[0], __ATOMIC_ACQUIRE);
+    // Per shader this flip. Only the first Slots records are kept: past that, the counts are
+    // shares of a sample (the total stays exact).
+    std::map<u32, u32> per_shader;
+    std::map<u32, std::vector<const u32*>> samples;
+    for (u32 i = 0; i < std::min(count, Shader::VertexCheck::Slots); ++i) {
+        const u32* record = &vertex_check_mapped[4 + i * Shader::VertexCheck::RecordWords];
+        ++per_shader[record[0]];
+        auto& list = samples[record[0]];
+        if (list.size() < 4) {
+            list.push_back(record);
+        }
+    }
+    if (count) {
+        __atomic_store_n(&vertex_check_mapped[0], 0u, __ATOMIC_RELEASE);
+    }
+    total += count;
+    // Constant output (shaders culling vertices with a NaN position every frame) is printed
+    // once; a flip whose shaders or counts differ from the previous one is printed (a glitch
+    // for one frame shows as two such lines), and a summary every 600 flips.
+    static std::map<u32, u32> previous;
+    static u32 reports = 0;
+    const auto list_of = [](const std::map<u32, u32>& m) {
+        std::string list;
+        for (const auto& [hash, n] : m) {
+            list += fmt::format(" {:08x}x{}", hash, n);
+        }
+        return list.empty() ? std::string{" none"} : list;
+    };
+    if (per_shader != previous && reports++ < 3000) {
+        std::printf("VS check: flip %llu: %u bad vertex positions:%s\n",
+                    static_cast<unsigned long long>(frame), count, list_of(per_shader).c_str());
+        // Samples of the shaders that changed: vertex, instance, clip position.
+        for (const auto& [hash, n] : per_shader) {
+            const auto it = previous.find(hash);
+            if (it != previous.end() && it->second == n) {
+                continue;
+            }
+            std::string text;
+            for (const u32* r : samples[hash]) {
+                float pos[4];
+                std::memcpy(pos, &r[3], sizeof(pos));
+                text += fmt::format(" v{} i{} ({:g} {:g} {:g} {:g})", r[1], r[2], pos[0], pos[1],
+                                    pos[2], pos[3]);
+            }
+            std::printf("VS check:   %08x:%s\n", hash, text.c_str());
+        }
+    }
+    previous = std::move(per_shader);
+    if (frame % 600 == 0) {
+        std::printf("VS check: %llu bad vertex positions in %llu flips\n",
+                    static_cast<unsigned long long>(total), static_cast<unsigned long long>(frame));
+    }
+}
+
+/// bbport: a graphics pipeline being built on a compiler thread, from copies of what the GPU
+/// thread selected (the live stage infos change with every draw).
+struct AsyncGraphicsCompilation {
+    AsyncJob<std::shared_ptr<AsyncGraphicsCompilation>> job;
+    PipelineSelection selection;
+    std::array<std::unique_ptr<Shader::Info>, MaxShaderStages> infos;
+    std::array<std::vector<u32>, MaxShaderStages> user_data;
+    std::array<const Shader::Info*, MaxShaderStages> live_infos{};
+    GraphicsPipeline::SerializationSupport data;
+    std::unique_ptr<GraphicsPipeline> pipeline;
+    bool failure_logged = false;
+};
 
 using Shader::HwStage;
 using Shader::Output;
@@ -183,6 +358,8 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
             regs.clipper_control.clip_space == AmdGpu::ClipSpace::MinusWToW;
         info.hw.vs.clip_disable = regs.IsClipDisabled();
         info.hw.vs.motion_vectors = sel.motion;
+        info.hw.vs.ui_squeeze_bits =
+            sel.ui_squeeze ? std::bit_cast<u32>(runtime_ultrawide_scale) : 0u;
         break;
     }
     case HwStage::Fragment: {
@@ -294,6 +471,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                              AmdGpu::Liverpool* liverpool_, u32 sparse_page_shift)
     : instance{instance_}, scheduler{scheduler_}, liverpool{liverpool_},
       desc_heap{instance, scheduler.GetWorkSemaphore(), DescriptorHeapSizes} {
+    SetupVertexCheck(instance);
     sel.regs = &liverpool->regs;
     const auto& vk12_props = instance.GetVk12Properties();
     profile = Shader::Profile{
@@ -411,6 +589,29 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         driver_cache_saver = std::jthread([this](std::stop_token stop) { DriverCacheSaver(stop); });
     }
     g_exit_pipeline_cache = this;
+
+    // bbport: compiler threads for graphics pipelines (from the God of War III port). A new
+    // pipeline used to be built on the GPU thread while the game waited: a stutter at every
+    // new effect. The draws that need it now skip for the frames it takes to build.
+    // Off by default (BB_ASYNC_SHADERS=1: on): a draw the game makes only once is lost if it
+    // lands while its pipeline builds. In U3's mine, with a cold shader cache, the flashlight's
+    // glow was missing for the whole session in 4 of 6 runs (0 of 4 with the threads off); the
+    // background preload and the draw-preparation workers keep the stutter away without them
+    // (same worst frames in those runs).
+    const char* async_env = std::getenv("BB_ASYNC_SHADERS");
+    if (async_env && async_env[0] == '1' && instance.IsVertexInputDynamicState()) {
+        const unsigned threads = std::max(1u, std::thread::hardware_concurrency());
+        const unsigned count = std::clamp(threads / 2, 1u, 6u);
+        for (unsigned i = 0; i < count; ++i) {
+            auto [result, worker_cache] = instance.GetDevice().createPipelineCacheUnique({});
+            ASSERT_MSG(result == vk::Result::eSuccess, "Failed to create compiler pipeline cache");
+            worker_pipeline_caches.push_back(std::move(worker_cache));
+        }
+        compiler = std::make_unique<AsyncCompiler>(count, 64, [](unsigned index) {
+            Common::SetCurrentThreadName(("bb:PipelineCompile" + std::to_string(index)).c_str());
+        });
+        std::printf("Pipelines: built on %u compiler threads (BB_ASYNC_SHADERS=1)\n", count);
+    }
 }
 
 bool PipelineCache::DriverCacheHeaderMatches(const std::vector<char>& data) const {
@@ -429,8 +630,65 @@ bool PipelineCache::DriverCacheHeaderMatches(const std::vector<char>& data) cons
 
 PipelineCache::~PipelineCache() {
     g_exit_pipeline_cache = nullptr;
+    // The compiler threads use the device: they finish before anything is released.
+    if (compiler) {
+        compiler->Stop();
+    }
+    pending_graphics.clear();
     if (warm_thread.joinable()) {
         warm_thread.join();
+    }
+}
+
+PipelineCache::VramCounts PipelineCache::GetVramCounts() {
+    VramCounts c{};
+    {
+        std::shared_lock lock{pipelines_mutex};
+        c.graphics = graphics_pipelines.size();
+        c.compute = compute_pipelines.size();
+        c.batched = batched_pipelines.size() + batched_graphics.size();
+    }
+    {
+        std::shared_lock lock{programs_mutex};
+        c.programs = program_cache.size();
+    }
+    c.library_parts = LibraryParts::Count();
+    c.descriptor_pools = desc_heap.PoolCount();
+    return c;
+}
+
+bool PipelineCache::AsyncCompilation() const {
+    return compiler != nullptr;
+}
+
+void PipelineCache::PublishGraphics() {
+    for (auto it = pending_graphics.begin(); it != pending_graphics.end();) {
+        auto build = it.value();
+        auto result = build->job.Poll();
+        if (!result) {
+            if (build->job.Failed() && !build->failure_logged) {
+                std::printf("Pipelines: pipeline %#llx failed to build: %s\n",
+                            static_cast<unsigned long long>(std::hash<GraphicsPipelineKey>{}(it.key())),
+                            build->job.Error().c_str());
+                build->failure_logged = true;
+            }
+            ++it;
+            continue;
+        }
+        const auto key = it.key();
+        // bbport: one the driver could not create stays a null entry and is not saved.
+        if (build->pipeline->IsValid()) {
+            build->pipeline->PublishStages(build->live_infos);
+            RegisterPipelineData(key, std::hash<GraphicsPipelineKey>{}(key), build->data);
+        } else {
+            build->pipeline.reset();
+        }
+        {
+            std::unique_lock lock{pipelines_mutex}; // draw-preparation workers insert too
+            graphics_pipelines.emplace(key, std::move(build->pipeline));
+        }
+        ++num_new_pipelines;
+        it = pending_graphics.erase(it);
     }
 }
 
@@ -486,7 +744,18 @@ void PipelineCache::DriverCacheSaver(std::stop_token stop) {
 }
 
 void PipelineCache::SaveForExit() {
-    Storage::DataBase::Instance().Flush(3000);
+    // bbport: up to 10 s (was 3): right after a preparation thousands of shader files are still being written, and a
+    // game closed then lost them. Usually nothing is pending and this returns at once. Not longer: the writes can stall
+    // in Windows' file calls (seen once, all writers blocked in create/rename), and whatever is left is prepared again
+    // at the next start (files are renamed into place whole; the prepared marker only follows complete writes).
+    auto& db = Storage::DataBase::Instance();
+    if (const u32 pending = db.PendingWrites(); pending > 0) {
+        const auto start = std::chrono::steady_clock::now();
+        db.Flush(10000);
+        std::printf("Shader cache at exit: %u writes pending, %u left after %.1f s\n", pending, db.PendingWrites(),
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        std::fflush(stdout);
+    }
     if (driver_cache_dirty.load() != 0 && IsWarm()) {
         SaveDriverCache();
     }
@@ -501,6 +770,15 @@ void FlushPipelineCacheForExit() {
 // bbport: shader/pipeline compile time on the GPU thread, reported by BB_FRAME_STATS.
 std::atomic<u64> g_bb_compile_ns;
 std::atomic<u32> g_bb_compiles;
+/// bbport: the same since the start, never reset (the overlay's FPS counter shows them), and the compiles of the
+/// draw-preparation workers (off the GPU thread).
+std::atomic<u32> g_bb_compiles_total, g_bb_worker_compiles_total;
+std::atomic<u64> g_bb_compile_ns_total;
+/// bbport (BB_FRAME_STATS): where the compile time goes: GCN translation, SPIR-V emission,
+/// shader module creation, compute pipelines and graphics pipelines built on the GPU thread.
+std::atomic<u64> g_bb_translate_ns, g_bb_emit_ns, g_bb_module_ns, g_bb_cs_pipeline_ns,
+    g_bb_gfx_pipeline_ns;
+std::atomic<u32> g_bb_translations, g_bb_cs_pipelines, g_bb_gfx_pipelines;
 static std::atomic<s64> g_last_compile_ms{-1000000};
 static s64 NowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -511,6 +789,16 @@ bool PipelineCache::CompilingRecently() {
     return NowMs() - g_last_compile_ms.load(std::memory_order_relaxed) < 1000;
 }
 namespace {
+struct SpanTimer {
+    std::atomic<u64>& total;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    explicit SpanTimer(std::atomic<u64>& total_) : total{total_} {}
+    ~SpanTimer() {
+        total += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::steady_clock::now() - start)
+                         .count());
+    }
+};
 /// BB_COMPILE_LOG=1 prints one line per compile (kind, ms, thread, whether it ran on the GPU thread).
 struct CompileTimer {
     const char* kind;
@@ -530,12 +818,20 @@ struct CompileTimer {
         if (!worker) {
             g_bb_compile_ns += ns;
             ++g_bb_compiles;
+            g_bb_compiles_total.fetch_add(1, std::memory_order_relaxed);
+            g_bb_compile_ns_total.fetch_add(ns, std::memory_order_relaxed);
+        } else {
+            g_bb_worker_compiles_total.fetch_add(1, std::memory_order_relaxed);
         }
         g_last_compile_ms.store(NowMs(), std::memory_order_relaxed);
         static const bool log = std::getenv("BB_COMPILE_LOG") != nullptr;
         if (log) {
-            std::printf("Compile: %s %016llx %u %.2f ms\n", kind,
-                        static_cast<unsigned long long>(id), extra, double(ns) / 1e6);
+            const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count();
+            std::printf("Compile: %s %016llx %u %.2f ms at %lld\n", kind,
+                        static_cast<unsigned long long>(id), extra, double(ns) / 1e6,
+                        static_cast<long long>(wall));
         }
     }
 };
@@ -672,6 +968,30 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
             return nullptr;
         }
     }
+    // bbport (U2 chapter 1 train flash, 2026-11-03): the descriptors the worker read through table pointers
+    // (vertex attribute V#s and other sharps outside the flattened user data) are what the GPU thread would read
+    // now: not while a queued write (a copy shader the recording thread runs) still covers them, nor once one
+    // changed them. The draw is then set up here, where such reads wait for the write (BB_UD_READ_SYNC).
+    // Diagnosis, BB_PREP_DIRECT_CHECK=1: never fired at the train, so off by default.
+    static const bool direct_check = PrepDirectCheck();
+    if (direct_check) {
+        for (u32 i = 0; i < prepared.num_direct_reads; ++i) {
+            const auto& read = prepared.direct_reads[i];
+            const bool pending = g_prepared_read_pending && g_prepared_read_pending(read.address, read.size);
+            if (pending || std::memcmp(reinterpret_cast<const void*>(read.address), read.bytes,
+                                       std::min<size_t>(read.size, sizeof(read.bytes))) != 0) {
+                static std::atomic<u64> rejected[2]{};
+                const u64 n = rejected[pending ? 0 : 1].fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 4 || !(n & (n - 1))) {
+                    std::printf("Prepared draw: descriptor at %#llx %s (%llu so far): set up again\n",
+                                static_cast<unsigned long long>(read.address),
+                                pending ? "has a queued write" : "changed since the worker read it",
+                                static_cast<unsigned long long>(n));
+                }
+                return nullptr;
+            }
+        }
+    }
     std::shared_lock lock{pipelines_mutex};
     const auto it = graphics_pipelines.find(prepared.key);
     return it != graphics_pipelines.end() ? it->second.get() : nullptr;
@@ -680,6 +1000,9 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params,
                                                            const PreparedDraw* prepared) {
     EnsureWarm();
+    if (!pending_graphics.empty()) {
+        PublishGraphics();
+    }
     used_prepared = nullptr;
     if (prepared) {
         if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
@@ -698,6 +1021,52 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             return it->second.get();
         }
     }
+    if (AsyncCompilation() && !sel.regs->stage_enable.hs_en && !EmulatorSettings.IsShaderCollect()) {
+        if (!pending_graphics.contains(sel.graphics_key) && compiler->HasCapacity()) {
+            auto build = std::make_shared<AsyncGraphicsCompilation>();
+            build->selection = sel;
+            build->selection.regs = nullptr;
+            build->live_infos = sel.infos;
+            for (u32 i = 0; i < MaxShaderStages; ++i) {
+                if (sel.infos[i]) {
+                    build->infos[i] = std::make_unique<Shader::Info>(*sel.infos[i]);
+                    build->user_data[i].assign(sel.infos[i]->user_data.begin(),
+                                               sel.infos[i]->user_data.end());
+                    build->infos[i]->user_data = build->user_data[i];
+                    build->selection.infos[i] = build->infos[i].get();
+                }
+            }
+            const bool queued = build->job.Start(*compiler, [this, build] {
+                CompileTimer timer{"gpipe-w"}; // a compiler thread, not the GPU thread
+                auto& s = build->selection;
+                build->pipeline = std::make_unique<GraphicsPipeline>(
+                    instance, scheduler, desc_heap, profile, s.graphics_key,
+                    *worker_pipeline_caches[AsyncCompiler::WorkerIndex()], s.infos,
+                    s.runtime_infos, s.fetch_shader, s.modules, build->data, false);
+                return build;
+            });
+            if (queued) {
+                pending_graphics.emplace(sel.graphics_key, std::move(build));
+            }
+        }
+        // bbport diagnosis: BB_ASYNC_LOG=1 prints every 2 s how many draws waited for a pipeline
+        // building on a compiler thread and how many builds are pending.
+        static const bool async_log = std::getenv("BB_ASYNC_LOG") != nullptr;
+        if (async_log) {
+            static u64 skipped = 0;
+            static auto last = std::chrono::steady_clock::now();
+            ++skipped;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last > std::chrono::seconds(2)) {
+                std::printf("Pipelines: %llu draws waited for a compiler thread, %zu pending\n",
+                            static_cast<unsigned long long>(skipped), pending_graphics.size());
+                skipped = 0;
+                last = now;
+            }
+        }
+        sel.fetch_shader.reset();
+        return nullptr;
+    }
     // A draw-preparation worker may be building it right now: wait for that instead of
     // repeating the compile.
     const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(sel.graphics_key);
@@ -712,7 +1081,27 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         }
     }
     LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
+    {
+        // bbport (feature/stutter): why the GPU thread builds this one itself: no preparation for the draw, a worker
+        // still on it, a worker that failed, or a prepared pipeline that did not fit (BB_FRAME_STATS, every 5 s).
+        static std::atomic<u64> none{0}, pending{0}, failed{0}, mismatch{0};
+        const u32 state = prepared ? prepared->state.load(std::memory_order_acquire) : ~0u;
+        (state == ~0u ? none : state == PreparedDraw::Pending ? pending
+                              : state == PreparedDraw::Unavailable ? failed : mismatch) += 1;
+        static std::atomic<s64> last{0};
+        const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+        s64 seen = last.load();
+        if (now - seen >= 5 && last.compare_exchange_strong(seen, now)) {
+            std::printf("GPU-thread pipeline builds: %llu with no preparation, %llu a worker was still on, "
+                        "%llu a worker failed, %llu prepared but not fitting\n",
+                        static_cast<unsigned long long>(none.load()), static_cast<unsigned long long>(pending.load()),
+                        static_cast<unsigned long long>(failed.load()), static_cast<unsigned long long>(mismatch.load()));
+        }
+    }
     CompileTimer timer{"gpipe", pipeline_hash, sel.graphics_key.motion_vectors};
+    SpanTimer gfx_timer{g_bb_gfx_pipeline_ns};
+    ++g_bb_gfx_pipelines;
 
     GraphicsPipeline::SerializationSupport sdata{};
     auto pipeline = std::make_unique<GraphicsPipeline>(
@@ -720,8 +1109,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false);
     // bbport: the driver could not create it. A null entry keeps the key from being compiled
     // again on every draw; it is not saved, so the next start does not load it.
-    const bool pipeline_valid = pipeline->IsValid();
-    if (pipeline_valid) {
+    if (pipeline->IsValid()) {
         RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
         num_new_pipelines.fetch_add(1, std::memory_order_relaxed);
         driver_cache_dirty.fetch_add(1, std::memory_order_relaxed);
@@ -777,6 +1165,8 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool indirect) {
     }
     LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}", pipeline_hash);
     CompileTimer timer{"cpipe", pipeline_hash, u32(liverpool->CurrentQueueId())};
+    SpanTimer cs_timer{g_bb_cs_pipeline_ns};
+    ++g_bb_cs_pipelines;
 
     ComputePipeline::SerializationSupport sdata{};
     auto pipeline = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
@@ -936,6 +1326,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
                           regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs;
     }
     sel.motion = false;
+    sel.ui_squeeze = false;
 
     // First pass to fill render target information needed by shader recompiler
     for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
@@ -1016,6 +1407,13 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             return false;
         }
     }
+    if (UiSqueezeDraw(regs, sel)) {
+        sel.ui_squeeze = true;
+        if (!RefreshGraphicsStages(sel)) {
+            return false;
+        }
+        key.ui_squeeze = 1;
+    }
 
     // Second pass to mask out render targets not written by shader and fill remaining info
     u8 color_samples = 0;
@@ -1078,6 +1476,9 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     const auto& regs = (*sel.regs);
     auto& key = sel.graphics_key;
     sel.fetch_shader = std::nullopt;
+    // bbport (BB_GPL=1, study step 2a): every graphics pipeline uses the split layout.
+    sel.split_sets = instance.IsGraphicsPipelineLibrary();
+    key.split_sets = sel.split_sets ? 1u : 0u;
 
     Shader::Backend::Bindings binding{};
     const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
@@ -1111,6 +1512,12 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     sel.modules.fill(nullptr);
 
     bind_stage(HwStage::Fragment, SwStage::Fragment);
+    if (sel.split_sets) {
+        // The pre-raster stages get descriptor set 1 of their own, numbered from 0; the push data counters
+        // (buffer offsets, user data) stay shared, as the push constant block is.
+        binding.unified = 0;
+        binding.descriptor_set = 1;
+    }
 
     const auto* fs_info = sel.infos[static_cast<u32>(SwStage::Fragment)];
     key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
@@ -1182,7 +1589,8 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
 
     const auto* vs_info = sel.infos[static_cast<u32>(SwStage::Vertex)];
     // bbport: a draw whose vertex buffer table pointer is null (reported before a crash at the
-    // cutscene after Rom and in normal play) has no vertex input to build: skipped.
+    // cutscene after Rom and in normal play) has no vertex input to build: skipped. From
+    // SuperMedo's 15a31fb7, via drakolordx7's community fork.
     if (vs_info && sel.fetch_shader) {
         for (const auto& attrib : sel.fetch_shader->attributes) {
             if (vs_info->UdPointerNull(attrib.sgpr_base)) {
@@ -1220,66 +1628,209 @@ bool PipelineCache::RefreshComputeKey() {
     return true;
 }
 
-vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
-                                              const std::span<const u32>& code, size_t perm_idx,
-                                              Shader::Backend::Bindings& binding,
-                                              Shader::Pools& translate_pools) {
+bool BbMovieShaderScaled(u64 pgm_hash);
+static std::vector<u32> ScaleMovieShader(std::span<const u32> code);
+
+/// bbport (native batch): a profile for the translations of this thread (GetBatchedComputePipeline).
+static thread_local const Shader::Profile* t_profile_override = nullptr;
+
+const ComputePipeline* PipelineCache::GetBatchedComputePipeline(const ComputePipeline* base) {
+    {
+        std::shared_lock lock{pipelines_mutex};
+        if (const auto it = batched_pipelines.find(base); it != batched_pipelines.end()) {
+            return it->second.pipeline.get();
+        }
+    }
+    if (!batched_profile.batched_compute) {
+        batched_profile = profile;
+        batched_profile.batched_compute = true;
+    }
+    const auto& cs_pgm = liverpool->GetCsRegs();
+    const auto params = AmdGpu::GetParams(cs_pgm);
+    BatchedVariant variant;
+    variant.info = std::make_unique<Shader::Info>(HwStage::Compute, SwStage::Compute, params);
+    auto runtime_info = BuildRuntimeInfo(sel, HwStage::Compute, SwStage::Compute);
+    Shader::Backend::Bindings binding{};
+    std::vector<u32> spv;
+    t_profile_override = &batched_profile;
+    const auto module =
+        TranslateModule(*variant.info, runtime_info, params.code, 0xBA7C, binding, pools, spv);
+    t_profile_override = nullptr;
+    // The table is filled in the base program's buffer order: both must list the same buffers.
+    const auto& base_info = base->GetStage(Shader::SwStage::Compute);
+    bool same = variant.info->buffers.size() == base_info.buffers.size() &&
+                variant.info->ud_mask.mask == base_info.ud_mask.mask;
+    for (size_t i = 0; same && i < base_info.buffers.size(); ++i) {
+        same = variant.info->buffers[i].buffer_type == base_info.buffers[i].buffer_type &&
+               variant.info->buffers[i].is_written == base_info.buffers[i].is_written &&
+               variant.info->buffers[i].is_formatted == base_info.buffers[i].is_formatted &&
+               variant.info->buffers[i].used_types == base_info.buffers[i].used_types;
+    }
+    if (same && module) {
+        ComputePipeline::SerializationSupport sdata{};
+        const ComputePipelineKey key{HashCombine(params.hash, 0xBA7C4ED0ull)};
+        variant.pipeline = std::make_unique<ComputePipeline>(
+            instance, scheduler, desc_heap, batched_profile, *pipeline_cache, key, *variant.info,
+            module, sdata, false);
+        if (!variant.pipeline->IsValid()) {
+            variant.pipeline.reset();
+        }
+    }
+    std::printf("Native batch: cs %016llx batched variant %s\n",
+                static_cast<unsigned long long>(params.hash),
+                variant.pipeline ? "ready" : (same ? "failed to build" : "refused (buffers differ)"));
+    std::unique_lock lock{pipelines_mutex};
+    const auto [it, inserted] = batched_pipelines.try_emplace(base, std::move(variant));
+    return it->second.pipeline.get();
+}
+
+const GraphicsPipeline* PipelineCache::GetBatchedGraphicsPipeline(const GraphicsPipeline* base) {
+    if (base->batch_tried.load(std::memory_order_relaxed)) {
+        return base->batch_variant.load(std::memory_order_acquire);
+    }
+    base->batch_tried.store(true, std::memory_order_relaxed);
+    const auto& stages = base->GetStages();
+    const auto* base_vs = stages[u32(SwStage::Vertex)];
+    const auto* base_fs = stages[u32(SwStage::Fragment)];
+    const char* refused = nullptr;
+    for (u32 i = 0; i < MaxShaderStages; ++i) {
+        if (stages[i] && i != u32(SwStage::Vertex) && i != u32(SwStage::Fragment)) {
+            refused = "other stages";
+        }
+    }
+    const auto& regs = liverpool->regs;
+    if (!refused && (!base_vs || !base_fs)) {
+        refused = "no vertex or fragment shader";
+    } else if (!refused && base->GetFetchShader()) {
+        refused = "fetch shader (needs BB_INLINE_FETCH=1)";
+    } else if (!refused && regs.stage_enable.raw != AmdGpu::ShaderStageEnable::VgtStages::Vs) {
+        refused = "not VS+PS";
+    } else if (!refused && base_vs->stores.GetAny(Shader::IR::Attribute::Param0 +
+                                                 Shader::Profile::BatchDrawLocation)) {
+        refused = "location taken";
+    }
+    if (refused) {
+        static std::atomic<u32> logged{0};
+        if (logged.fetch_add(1) < 20) {
+            std::printf("Draw batch: pipeline %016llx not batched (%s)\n",
+                        static_cast<unsigned long long>(base_vs ? base_vs->pgm_hash : 0), refused);
+        }
+        return nullptr;
+    }
+    if (!batched_graphics_profile.batched_graphics) {
+        batched_graphics_profile = profile;
+        batched_graphics_profile.batched_graphics = true;
+    }
+    PipelineSelection bsel{};
+    bsel.regs = &regs;
+    bsel.graphics_key = base->GetGraphicsKey();
+    bsel.motion = bsel.graphics_key.motion_vectors != 0;
+    bsel.ui_squeeze = bsel.graphics_key.ui_squeeze != 0;
+    BatchedGraphicsVariant variant;
+    std::array<const Shader::Info*, MaxShaderStages> infos{};
+    std::array<vk::ShaderModule, MaxShaderStages> modules{};
+    Shader::Backend::Bindings binding{};
+    std::vector<u32> spv;
+    std::array<bool, 2> added{};
+    bool same = true;
+    // The fragment shader first, as RefreshGraphicsStages binds them (one binding counter).
+    const std::array<std::pair<HwStage, SwStage>, 2> order{
+        std::pair{HwStage::Fragment, SwStage::Fragment}, std::pair{HwStage::Vertex, SwStage::Vertex}};
+    for (u32 k = 0; k < 2 && same; ++k) {
+        const auto [hw, sw] = order[k];
+        const auto* pgm = regs.ProgramForStage(u32(hw));
+        const auto params = AmdGpu::GetParams(*pgm);
+        auto& info = variant.infos[k];
+        info = std::make_unique<Shader::Info>(hw, sw, params);
+        auto runtime_info = BuildRuntimeInfo(bsel, hw, sw);
+        t_profile_override = &batched_graphics_profile;
+        modules[u32(sw)] =
+            TranslateModule(*info, runtime_info, params.code, 0xBA7D, binding, pools, spv);
+        t_profile_override = nullptr;
+        // The table is filled in the normal variant's buffer order: the batched one lists the
+        // same buffers, plus at most a flat buffer at the end.
+        const auto& base_info = *stages[u32(sw)];
+        added[k] = info->buffers.size() == base_info.buffers.size() + 1;
+        same = modules[u32(sw)] && info->ud_mask.mask == base_info.ud_mask.mask &&
+               info->images.size() == base_info.images.size() &&
+               info->samplers.size() == base_info.samplers.size() &&
+               (info->buffers.size() == base_info.buffers.size() || added[k]);
+        for (size_t i = 0; same && i < base_info.buffers.size(); ++i) {
+            same = info->buffers[i].buffer_type == base_info.buffers[i].buffer_type &&
+                   info->buffers[i].is_written == base_info.buffers[i].is_written &&
+                   info->buffers[i].is_formatted == base_info.buffers[i].is_formatted;
+        }
+        infos[u32(sw)] = info.get();
+    }
+    if (same) {
+        GraphicsPipeline::SerializationSupport sdata{};
+        variant.pipeline = std::make_unique<GraphicsPipeline>(
+            instance, scheduler, desc_heap, batched_graphics_profile, bsel.graphics_key,
+            *pipeline_cache, infos, bsel.runtime_infos, std::nullopt, modules, sdata, false);
+        if (!variant.pipeline->IsValid()) {
+            variant.pipeline.reset();
+        } else {
+            variant.pipeline->batch_added_flatbuf = added;
+        }
+    }
+    static std::atomic<u32> logged{0};
+    if (logged.fetch_add(1) < 40) {
+        std::printf("Draw batch: vs %016llx ps %016llx batched variant %s\n",
+                    static_cast<unsigned long long>(base_vs->pgm_hash),
+                    static_cast<unsigned long long>(base_fs->pgm_hash),
+                    variant.pipeline ? "ready" : (same ? "failed to build" : "refused (resources differ)"));
+    }
+    const GraphicsPipeline* result = variant.pipeline.get();
+    if (result) {
+        std::unique_lock lock{pipelines_mutex};
+        batched_graphics.push_back(std::move(variant));
+    }
+    base->batch_variant.store(result, std::memory_order_release);
+    return result;
+}
+
+vk::ShaderModule PipelineCache::TranslateModule(Shader::Info& info,
+                                                Shader::RuntimeInfo& runtime_info,
+                                                const std::span<const u32>& code, size_t perm_idx,
+                                                Shader::Backend::Bindings& binding,
+                                                Shader::Pools& translate_pools,
+                                                std::vector<u32>& spv) {
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
-    CompileTimer timer{&translate_pools == &pools ? "shader" : "shader-w", info.pgm_hash, u32(perm_idx) | (u32(info.hw_stage) << 16) | ((info.hw_stage == HwStage::Vertex && runtime_info.hw.vs.motion_vectors) ||
-                                    (info.hw_stage == HwStage::Fragment && runtime_info.hw.fs.motion_vectors)
-                                ? 0x80000000u
-                                : 0u)};
 
-    const auto ir_program =
-        Shader::TranslateProgram(code, translate_pools, info, runtime_info, profile);
-    auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+    ++g_bb_translations;
+    auto translate_timer = std::make_optional<SpanTimer>(g_bb_translate_ns);
+    std::vector<u32> scaled_code;
+    std::span<const u32> program_code = code;
+    if (BbMovieShaderScaled(info.pgm_hash)) {
+        scaled_code = ScaleMovieShader(code);
+        program_code = scaled_code;
+    }
+    // bbport (native batch): the batched variant translates with its own profile.
+    const Shader::Profile& translate_profile = t_profile_override ? *t_profile_override : profile;
+    const auto ir_program = Shader::TranslateProgram(program_code, translate_pools, info,
+                                                     runtime_info, translate_profile);
+    translate_timer.reset();
+    {
+        SpanTimer emit_timer{g_bb_emit_ns};
+        spv = Shader::Backend::SPIRV::EmitSPIRV(translate_profile, runtime_info, ir_program,
+                                                binding);
+    }
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
-    // bbport: BB_CS_SPLIT_1024 - a 1024-thread group that needs 64 registers per thread asks for
-    // 64 * 1024 = 65536 registers, the whole register file of an SM, and Pascal fails the launch
-    // (SKEDCHECK19_CTA_REGISTER_CONSUMPTION). The same work runs as 1024/threads smaller groups;
-    // the dispatch multiplies the group count to match.
-    std::vector<u32> split_spv;
-    u32 split_threads = 0;
-    if (info.hw_stage == HwStage::Compute) {
-        const u32 target = SplitWorkgroupTarget();
-        const auto& size = runtime_info.hw.cs.workgroup_size;
-        if (target != 0 && size[0] == 1024 && size[1] == 1 && size[2] == 1) {
-            split_spv = spv;
-            if (SplitWorkgroup(split_spv, target)) {
-                split_threads = target;
-                std::printf("Compute shader %08x: 1024-thread group split into %u\n",
-                            u32(info.pgm_hash), target);
-                DumpShader(split_spv, info.pgm_hash, info.hw_stage, perm_idx, "split.spv");
-            } else {
-                std::printf("Compute shader %08x: 1024-thread group not split (index pattern, "
-                            "shared memory or barriers)\n",
-                            u32(info.pgm_hash));
-            }
-        }
-    }
-    info.split_workgroup = split_threads;
-
     vk::ShaderModule module;
+    SpanTimer module_timer{g_bb_module_ns};
 
     auto patch = GetShaderPatch(info.pgm_hash, info.hw_stage, perm_idx, "spv");
     const bool is_patched = patch && EmulatorSettings.IsPatchShaders();
+    t_spv_program_hash = info.pgm_hash;
+    t_spv_permutation = u32(perm_idx);
     if (is_patched) {
         LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
         module = CompileSPV(*patch, instance.GetDevice());
-        info.split_workgroup = 0; // a user patch replaces the module: keep the guest dispatch
     } else {
-        module = CompileSPV(split_threads != 0 ? std::span<const u32>(split_spv)
-                                               : std::span<const u32>(spv),
-                            instance.GetDevice());
-    }
-
-    // bbport: the autofocus fix is translated each run (BB_FOCUS_FIX=0 turns it off).
-    if (!Shader::Backend::SPIRV::IsForcedShader(info.pgm_hash) &&
-        !BbFocusFix::FocusCentreShader(info.pgm_hash)) {
-        RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
+        module = CompileSPV(spv, instance.GetDevice());
     }
 
     const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);
@@ -1287,6 +1838,102 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     if (EmulatorSettings.IsShaderCollect()) {
         DebugState.CollectShader(name, info.sw_stage, module, spv, code,
                                  patch ? *patch : std::span<const u32>{}, is_patched);
+    }
+    return module;
+}
+
+/// bbport: BB_RENDER_RES (runtime_ultrawide.c) renders U3 at another size, but its movie
+/// compute shader (YUV to RGB over the display buffer, c85d9816) samples the 1920x1080 movie at
+/// (x + 0.5) / 1920, (y + 0.5) / 1088 with those reciprocals as literals: they become the render
+/// size's, so the movie fills the frame. That shader is then neither loaded from nor saved to
+/// the shader cache (its translation depends on the size).
+static bool MovieShaderSize(u32* width, u32* height) {
+    static u32 w = 0, h = 0;
+    static const bool on = [] {
+        const char* res = std::getenv("BB_RENDER_RES");
+        unsigned a = 0, b = 0;
+        if (!res || std::sscanf(res, "%ux%u", &a, &b) != 2 || a < 640 || b < 360 || a > 7680 ||
+            b > 4320) {
+            return false;
+        }
+        w = a & ~15u;
+        h = b & ~7u;
+        return w != 1920 || h != 1080;
+    }();
+    if (on && width) {
+        *width = w;
+        *height = h;
+    }
+    return on;
+}
+
+bool BbMovieShaderScaled(u64 pgm_hash) {
+    return u32(pgm_hash) == 0xc85d9816u && MovieShaderSize(nullptr, nullptr);
+}
+
+static std::vector<u32> ScaleMovieShader(std::span<const u32> code) {
+    std::vector<u32> out(code.begin(), code.end());
+    u32 w = 1920, h = 1080;
+    MovieShaderSize(&w, &h);
+    const float vh = float(h) * 1088.0f / 1080.0f;
+    const struct {
+        float from, to;
+    } literals[] = {{1.0f / 1920.0f, 1.0f / float(w)},
+                    {1.0f / 3840.0f, 0.5f / float(w)},
+                    {1.0f / 1088.0f, 1.0f / vh},
+                    {1.0f / 2176.0f, 0.5f / vh}};
+    int replaced = 0;
+    for (auto& word : out) {
+        for (const auto& l : literals) {
+            u32 from, to;
+            std::memcpy(&from, &l.from, 4);
+            std::memcpy(&to, &l.to, 4);
+            if (word == from) {
+                // One replacement per word: at 3840x2160 1/1920 becomes 1/3840, which the next
+                // literal matched again (0.5/3840): movies showed 2x zoomed (issue #3).
+                word = to;
+                ++replaced;
+                break;
+            }
+        }
+    }
+    std::printf("Render resolution: movie shader scaled to %ux%u (%d constants)\n", w, h, replaced);
+    return out;
+}
+
+/// bbport: whether a shader is saved to the shader cache.
+static bool SaveShaderBinary(u64 pgm_hash, Shader::HwStage stage) {
+    return !Shader::Backend::SPIRV::IsForcedShader(pgm_hash) && !BbMovieShaderScaled(pgm_hash) &&
+           !BbNanGuard::BloomClampShader(pgm_hash) &&
+           !BbFocusFix::FocusCentreShader(pgm_hash) &&
+           !(Shader::VertexCheck::address && stage == Shader::HwStage::Vertex);
+}
+
+vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
+                                              const std::span<const u32>& code, size_t perm_idx,
+                                              Shader::Backend::Bindings& binding,
+                                              Shader::Pools& translate_pools) {
+    // Draw-preparation workers translate with their own pools ("-w": not the GPU thread).
+    const bool motion = (info.hw_stage == HwStage::Vertex && runtime_info.hw.vs.motion_vectors) ||
+                        (info.hw_stage == HwStage::Fragment && runtime_info.hw.fs.motion_vectors);
+    CompileTimer timer{&translate_pools == &pools ? "shader" : "shader-w", info.pgm_hash,
+                       u32(perm_idx) | (u32(info.hw_stage) << 16) | (motion ? 0x80000000u : 0u)};
+    std::vector<u32> spv;
+    // bbport (shader variant list): the reads this translation makes through user-data table pointers are
+    // recorded and stored with the variant's meta, with its user data, so it can be translated again from the
+    // code alone (TranslateFromRecord). Thread-local storage: a fault jumping out leaves nothing dangling.
+    static thread_local std::vector<Shader::UdRead> reads;
+    reads.clear();
+    Shader::t_translation_record = &reads;
+    const auto module =
+        TranslateModule(info, runtime_info, code, perm_idx, binding, translate_pools, spv);
+    Shader::t_translation_record = nullptr;
+    // The inputs are kept also for the shaders whose binary depends on settings (the scaled movie shader, the
+    // clamped bloom shader, ...): a variant list then holds them, and preparation translates them for the current
+    // settings, as the game would at first use.
+    RegisterShaderInputs(info, reads, perm_idx);
+    if (SaveShaderBinary(info.pgm_hash, info.hw_stage)) {
+        RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
     }
     return module;
 }
@@ -1532,7 +2179,6 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             const u64 perm_hash = HashCombine(params.hash, perm_idx);
             auto new_info = Shader::Info(hw_stage, sw_stage, params);
             module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding, pools);
-            info.split_workgroup = new_info.split_workgroup;
             fetch_shader = spec.fetch_shader_data;
 
             RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
@@ -1585,9 +2231,7 @@ bool PipelineCache::WorkerTranslate(PrepWorker& worker, HwStage hw_stage, SwStag
             auto new_info = Shader::Info(hw_stage, sw_stage, params);
             const auto module = CompileModule(new_info, runtime_info, params.code, perm_idx,
                                               local_binding, *worker.pools);
-            auto& info = worker.infos.at(program);
-            info.split_workgroup = new_info.split_workgroup;
-            program->info.split_workgroup = new_info.split_workgroup;
+            const auto& info = worker.infos.at(program);
             RegisterShaderMeta(info, spec->fetch_shader_data, *spec, perm_hash, perm_idx);
             std::unique_lock lk{programs_mutex};
             Shader::StageSpecialization stored{*spec};

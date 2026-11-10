@@ -76,11 +76,19 @@ static void EmitBarrierAtBlockStart(IR::Block* block) {
     ir.Barrier();
 }
 
+// Workgroup size of the shader being processed (shadPS4 #5429: a LocalInvocationId component
+// of a singleton workgroup dimension is uniform). Set by SharedMemoryBarrierPass.
+static thread_local const RuntimeInfo* g_barrier_runtime_info = nullptr;
+
 static bool IsDivergent(const IR::U1& cond) {
     return IR::BreadthFirstSearch(cond, [](IR::Inst* inst) -> std::optional<bool> {
                if (inst->GetOpcode() == IR::Opcode::GetAttributeU32 &&
                    inst->Arg(0).Attribute() == IR::Attribute::LocalInvocationId) {
-                   return true;
+                   const u32 component = inst->Arg(1).U32();
+                   if (!g_barrier_runtime_info || component >= 3 ||
+                       g_barrier_runtime_info->hw.cs.workgroup_size[component] > 1) {
+                       return true;
+                   }
                }
                return std::nullopt;
            }) == true;
@@ -421,6 +429,12 @@ void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_in
     if (program.info.hw_stage != HwStage::Compute) {
         return;
     }
+    g_barrier_runtime_info = &runtime_info;
+    struct ResetRuntimeInfo {
+        ~ResetRuntimeInfo() {
+            g_barrier_runtime_info = nullptr;
+        }
+    } reset_runtime_info;
     const auto& cs_info = runtime_info.hw.cs;
     const u32 shared_memory_size = cs_info.shared_memory_size;
     const u32 threadgroup_size =

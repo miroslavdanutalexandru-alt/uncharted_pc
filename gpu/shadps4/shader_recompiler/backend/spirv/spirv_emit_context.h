@@ -181,6 +181,13 @@ public:
     }
 
     Id EmitFlatbufferLoad(Id flatbuf_offset) {
+        if (Sirit::ValidId(batch_flat_base)) {
+            // Native batch: this workgroup's object's flat data (see Profile::batched_compute).
+            flatbuf_offset = OpIAdd(U32[1], batch_flat_base, flatbuf_offset);
+        }
+        return EmitFlatbufferLoadRaw(flatbuf_offset);
+    }
+    Id EmitFlatbufferLoadRaw(Id flatbuf_offset) {
         const auto& flatbuf_buffer{buffers[flatbuf_index]};
         ASSERT(flatbuf_buffer.binding >= 0 && flatbuf_buffer.buffer_type == BufferType::Flatbuf);
         const auto [flatbuf_buffer_id, flatbuf_pointer_type] =
@@ -262,6 +269,9 @@ public:
         return sw_stage == SwStage::Vertex && hw_stage == HwStage::Vertex &&
                runtime_info.hw.vs.motion_vectors && MotionVectors::positions_address != 0;
     }
+    [[nodiscard]] bool VertexCheck() const {
+        return hw_stage == HwStage::Vertex && Shader::VertexCheck::address != 0;
+    }
     [[nodiscard]] bool FragmentMotion() const {
         return sw_stage == SwStage::Fragment && runtime_info.hw.fs.motion_vectors;
     }
@@ -287,6 +297,16 @@ public:
     /// bbport: guest workgroups run as this many host workgroups (WorkgroupSplit).
     u32 workgroup_split{1};
     Id workgroup_id{};
+    /// Native batch (Profile::batched_compute): flat buffer index of this workgroup's entry, and
+    /// of its user data and flat data (set in the prologue, DefineBufferProperties).
+    Id batch_entry{};
+    Id batch_ud_base{};
+    Id batch_flat_base{};
+    /// Draw batching (Profile::batched_graphics): DrawIndex (vertex), the draw index varying
+    /// (vertex output, fragment input).
+    Id batch_draw_index{};
+    Id batch_draw_out{};
+    Id batch_draw_in{};
     Id num_workgroups_id{};
     Id workgroup_index_id{};
     Id local_invocation_id{};

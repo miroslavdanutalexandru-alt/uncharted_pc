@@ -23,6 +23,7 @@
 #include "common/unique_function.h"
 #include "video_core/amdgpu/cb_db_extent.h"
 #include "video_core/amdgpu/regs.h"
+#include "bbport_toggles.h"
 
 namespace Vulkan {
 class Rasterizer;
@@ -33,6 +34,9 @@ struct VideoOutPort;
 }
 
 namespace AmdGpu {
+
+/// bbport: direct dispatches by queue (BB_STAGEB_STATS).
+extern std::atomic<u64> g_dispatches_gfx, g_dispatches_asc;
 
 union PM4Header;
 
@@ -82,8 +86,8 @@ struct Liverpool {
     std::deque<PendingFence> pending_fences;
     void NotePendingFences(const auto& event);
     bool PendingFenceValue(VAddr address, u32& value);
+    bool FenceWritten(const PendingFence& fence) const;
     void NotePendingWrite(const struct PM4CmdWriteData& write_data, u32 num_bytes);
-    void NotePendingComputeFence(const struct PM4CmdReleaseMem& release);
     /// bbport: running checksum of graphics-register packets (see ApplyGraphicsRegisterPacket).
     u64 gfx_reg_checksum{};
     /// Top-level graphics submissions, numbered for the draw preparation workers.
@@ -99,6 +103,11 @@ struct Liverpool {
     static void ApplyComputeRegisterPacket(ComputeProgram& cs, const PM4Header* header);
 
 public:
+    /// bbport: runs the commands guest threads queued (SendCommand), from inside a packet.
+    void RunPendingCommands() {
+        ProcessCommands();
+    }
+
     explicit Liverpool();
     ~Liverpool();
 
@@ -109,8 +118,20 @@ public:
         std::scoped_lock lk{submit_mutex};
         mapped_queues[GfxQueueId].ccb_buffer_offset = 0;
         mapped_queues[GfxQueueId].dcb_buffer_offset = 0;
+        // BB_SUBMIT_MARKERS=1: the frame ends where it stands in the graphics queue (a marker)
+        // instead of when the command thread next runs dry.
+        if (SubmitMarkers()) {
+            done_markers.push(gfx_enqueued);
+        }
         submit_done = true;
         submit_cv.notify_one();
+    }
+    static bool SubmitMarkers() {
+        static const bool on = [] {
+            const char* env = std::getenv("BB_SUBMIT_MARKERS");
+            return env && env[0] == '1';
+        }();
+        return on;
     }
 
     void WaitGpuIdle() noexcept {
@@ -162,6 +183,36 @@ public:
             ++num_commands;
             submit_cv.notify_one();
         }
+    }
+
+    /// bbport: like SendCommand<true>, for work that may run in order with the draws on the
+    /// draw recording thread (guest write faults into GPU data, BufferCache::InvalidateMemory):
+    /// the command processor hands it over instead of waiting for that thread to run dry first
+    /// (~500 times a second in U3's Cartagena square, ~7% of the command processor).
+    /// BB_ORDERED_FAULTS=0: SendCommand<true>.
+    void SendOrderedCommand(auto&& func) {
+        std::binary_semaphore sem{0};
+        const auto queued = std::chrono::steady_clock::now();
+        {
+            std::scoped_lock lk{submit_mutex};
+            ordered_queue.emplace([&sem, &func, queued] {
+                const auto start = std::chrono::steady_clock::now();
+                func();
+                const auto end = std::chrono::steady_clock::now();
+                const auto picked = ordered_picked < queued ? start : ordered_picked;
+                const auto ns = [](auto d) {
+                    return std::chrono::duration_cast<std::chrono::nanoseconds>(d).count();
+                };
+                BbStats::ordered_faults.fetch_add(1, std::memory_order_relaxed);
+                BbStats::ordered_pickup_ns.fetch_add(ns(picked - queued), std::memory_order_relaxed);
+                BbStats::ordered_behind_ns.fetch_add(ns(start - picked), std::memory_order_relaxed);
+                BbStats::ordered_run_ns.fetch_add(ns(end - start), std::memory_order_relaxed);
+                sem.release();
+            });
+            ++num_commands;
+            submit_cv.notify_one();
+        }
+        sem.acquire();
     }
 
     void ReserveCopyBufferSpace() {
@@ -296,6 +347,16 @@ private:
     std::mutex submit_mutex;
     std::condition_variable_any submit_cv;
     std::queue<Common::UniqueFunction<void>> command_queue{};
+    std::queue<Common::UniqueFunction<void>> ordered_queue{}; ///< SendOrderedCommand
+    /// BB_SUBMIT_MARKERS (under submit_mutex): graphics submissions queued and done, and per
+    /// sceGnmSubmitDone the number queued before it.
+    u64 gfx_enqueued = 0, gfx_done = 0;
+    std::queue<u64> done_markers;
+    /// GPU command thread: the submission-done work for the markers the graphics queue reached
+    /// (labels written, then the guest's GPU idle interrupt). False: none reached.
+    bool RunDoneMarkers(bool signal);
+    /// When the command thread took the ordered command running on this thread (statistics).
+    static inline thread_local std::chrono::steady_clock::time_point ordered_picked{};
     static inline thread_local bool on_processor_thread = false;
     std::thread::id gpu_id;
 #if defined(__linux__) || defined(_WIN32)

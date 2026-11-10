@@ -4,7 +4,11 @@
 #pragma once
 
 #include <cstdlib>
+#include <atomic>
+#include <mutex>
 #include <span>
+#include <string>
+#include <thread>
 #include <unordered_map>
 
 #include "video_core/renderer_vulkan/vk_platform.h"
@@ -20,6 +24,20 @@ struct WindowSystemInfo;
 VK_DEFINE_HANDLE(VmaAllocator)
 
 namespace Vulkan {
+
+/// bbport: one lock for every submission, sparse bind and present on the graphics queue (the
+/// Vulkan recording thread submits too with BB_ASYNC_SUBMIT=1).
+inline std::mutex g_graphics_queue_mutex;
+/// BB_ASYNC_SUBMIT=1: draw scheduler flushes handed to its recording thread, and those submitted.
+inline std::atomic<u64> g_async_submits_queued{0}, g_async_submits_done{0};
+/// Waits until the recording thread has submitted every flush handed to it so far, so a
+/// submission or present made elsewhere keeps its place in the queue order.
+inline void WaitAsyncSubmits() {
+    const u64 queued = g_async_submits_queued.load(std::memory_order_acquire);
+    while (g_async_submits_done.load(std::memory_order_acquire) < queued) {
+        std::this_thread::yield();
+    }
+}
 
 class Instance {
 public:
@@ -91,6 +109,7 @@ public:
         return graphics_queue;
     }
 
+    /// bbport: the queue for sparse binds (the graphics queue unless its family has none).
     vk::Queue GetSparseQueue() const {
         return sparse_queue;
     }
@@ -192,6 +211,11 @@ public:
     /// VK_EXT_extended_dynamic_state3 is supported.
     bool IsDynamicColorWriteMaskSupported() const {
         return dynamic_state_3 && dynamic_state_3_features.extendedDynamicState3ColorWriteMask;
+    }
+
+    /// bbport: VK_EXT_graphics_pipeline_library enabled (BB_GPL=1): split-layout pipelines.
+    bool IsGraphicsPipelineLibrary() const {
+        return graphics_pipeline_library;
     }
 
     /// Returns true when VK_EXT_vertex_input_dynamic_state is supported.
@@ -402,6 +426,11 @@ public:
         return vk11_props.subgroupSize;
     }
 
+    /// bbport: the most workgroups one dispatch may have along x.
+    u32 MaxComputeWorkGroupCountX() const {
+        return properties.limits.maxComputeWorkGroupCount[0];
+    }
+
     /// Returns the maximum size of compute shared memory.
     u32 MaxComputeSharedMemorySize() const {
         return properties.limits.maxComputeSharedMemorySize;
@@ -528,6 +557,25 @@ public:
     /// bbport: one line with the memory split (BB_VRAM_LOG).
     void ReportMemory(const char* why = "") const;
 
+    /// bbport (BB_VRAM_STATS): the driver's usage and budget of the device-local heaps (less the
+    /// BB_VRAM_SIMULATE_MIB ballast; the budget capped as GetDeviceMemoryBudgetNow), VMA's blocks and allocations on them, and per heap
+    /// "h0 usage/budget/size" (every heap, "*": device-local) in MiB.
+    struct VramTotals {
+        u64 usage = 0, budget = 0, size = 0;
+        u64 vma_block_bytes = 0, vma_alloc_bytes = 0, vma_blocks = 0, vma_allocs = 0;
+        u64 ballast_bytes = 0;
+        std::string heaps;
+    };
+    VramTotals QueryVramTotals(bool with_heaps) const;
+
+    /// bbport (BB_VRAM_SIMULATE_MIB): writes a few bytes into every ballast block, so the driver
+    /// keeps them in video memory. Unused, Windows moves them to system memory over the session
+    /// and the simulated card grows back towards the real one. Outside a render pass.
+    void TouchBallast(vk::CommandBuffer cmdbuf) const;
+    [[nodiscard]] bool HasBallast() const {
+        return !ballast_memory.empty();
+    }
+
     /// Returns the total memory budget available to the device.
     [[nodiscard]] u64 GetTotalMemoryBudget() const {
         return total_memory_budget;
@@ -598,6 +646,7 @@ private:
     bool dynamic_state_3{};
     bool depth_range_unrestricted{};
     bool vertex_input_dynamic_state{};
+    bool graphics_pipeline_library{}; ///< bbport: BB_GPL=1
     bool list_restart{};
     bool provoking_vertex{};
     bool shader_stencil_export{};
@@ -621,6 +670,9 @@ private:
     bool supports_block_texel_view{};
     u64 total_memory_budget{};
     std::vector<size_t> valid_heaps;
+    /// BB_VRAM_SIMULATE_MIB ballast blocks, and a small buffer over each (made at the first touch).
+    std::vector<vk::DeviceMemory> ballast_memory;
+    mutable std::vector<vk::Buffer> ballast_buffers;
 };
 
 } // namespace Vulkan

@@ -15,6 +15,9 @@
 #include "bbport_overlay.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
+#include "video_core/cache_storage.h"
+#include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
+#include "video_core/renderer_vulkan/vk_low_latency.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/texture_cache/image.h"
 
@@ -104,9 +107,20 @@ bool CanBlitToSwapchain(const vk::PhysicalDevice physical_device, vk::Format for
     return MakeImageBlit(frame_width, frame_height, swapchain_width, swapchain_height, 0, 0);
 }
 
+// bbport: set by the loader when the game's view was widened to the window (runtime_ultrawide.c):
+// gameplay frames then fill the window; menus, loading screens and movies stay 16:9.
+extern "C" int runtime_ultrawide_fill;
+// bbport: the game renders at BB_RENDER_RES (runtime_ultrawide.c) with its 16:9 layout stretched over
+// it: frames that do not fill the window are shown at 16:9, not at the buffer's shape.
+extern "C" int runtime_render_resolution;
+
 static vk::Rect2D FitImage(s32 frame_width, s32 frame_height, s32 swapchain_width,
-                           s32 swapchain_height) {
-    float frame_aspect = static_cast<float>(frame_width) / frame_height;
+                           s32 swapchain_height, bool fill = false) {
+    if (fill) {
+        return vk::Rect2D{{0, 0}, {static_cast<u32>(swapchain_width), static_cast<u32>(swapchain_height)}};
+    }
+    float frame_aspect = runtime_render_resolution ? 16.0f / 9.0f
+                                                   : static_cast<float>(frame_width) / frame_height;
     float swapchain_aspect = static_cast<float>(swapchain_width) / swapchain_height;
 
     u32 dst_width = swapchain_width;
@@ -125,8 +139,8 @@ static vk::Rect2D FitImage(s32 frame_width, s32 frame_height, s32 swapchain_widt
 }
 
 [[nodiscard]] vk::ImageBlit MakeImageBlitFit(s32 frame_width, s32 frame_height, s32 swapchain_width,
-                                             s32 swapchain_height) {
-    const auto& dst_rect = FitImage(frame_width, frame_height, swapchain_width, swapchain_height);
+                                             s32 swapchain_height, bool fill = false) {
+    const auto& dst_rect = FitImage(frame_width, frame_height, swapchain_width, swapchain_height, fill);
 
     return MakeImageBlit(frame_width, frame_height, dst_rect.extent.width, dst_rect.extent.height,
                          dst_rect.offset.x, dst_rect.offset.y);
@@ -497,6 +511,112 @@ static void ShareShot(const Instance& instance, Scheduler& scheduler, vk::Comman
     });
 }
 
+// bbport diagnosis (U2 train flicker, 2026-11-02): BB_FLASH_LOG=<file>: per presented frame, the mean brightness of a
+// 16x9 grid of cells (every 8th row read back), appended as one record: u32 frame, then 144 u32 cell means read as
+// 8-bit channels and 144 as 10-bit channels (the frame's format is either). A one-frame white flash is a spike there.
+static void FlashSample(const Instance& instance, Scheduler& scheduler, vk::CommandBuffer cmdbuf,
+                        vk::Image image, vk::ImageLayout layout, u32 w, u32 h) {
+    static std::FILE* out = [] {
+        const char* path = std::getenv("BB_FLASH_LOG");
+        return path && *path ? std::fopen(path, "wb") : nullptr;
+    }();
+    static u32 frame = 0;
+    if (!out || w < 16 || h < 72) {
+        return;
+    }
+    constexpr u32 Step = 8;
+    const u32 rows = h / Step;
+    const VkBufferCreateInfo buffer_ci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                       .size = VkDeviceSize(w) * rows * 4,
+                                       .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    const VmaAllocationCreateInfo alloc_ci{
+        .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,
+        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST};
+    VkBuffer buffer{};
+    VmaAllocation allocation{};
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(instance.GetAllocator(), &buffer_ci, &alloc_ci, &buffer, &allocation,
+                        &info) != VK_SUCCESS) {
+        return;
+    }
+    std::vector<vk::BufferImageCopy> regions(rows);
+    for (u32 r = 0; r < rows; ++r) {
+        regions[r] = vk::BufferImageCopy{
+            .bufferOffset = VkDeviceSize(r) * w * 4,
+            .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .imageOffset = {0, s32(r * Step), 0},
+            .imageExtent = {w, 1, 1}};
+    }
+    cmdbuf.copyImageToBuffer(image, layout, buffer, regions);
+    // BB_FLASH_TIMES=<file>: "frame microseconds" per sampled frame (steady clock when presented), to line flashes up
+    // with other logs (BB_LATE_WRITE_CHECK).
+    static std::FILE* times = [] {
+        const char* path = std::getenv("BB_FLASH_TIMES");
+        return path && *path ? std::fopen(path, "w") : nullptr;
+    }();
+    if (times) {
+        std::fprintf(times, "%u %lld\n", frame,
+                     static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                std::chrono::steady_clock::now().time_since_epoch())
+                                                .count()));
+    }
+    scheduler.DeferPriorityOperation([allocator = instance.GetAllocator(), buffer, allocation, info,
+                                      w, rows, index = frame++] {
+        vmaInvalidateAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
+        const auto* px = static_cast<const u32*>(info.pMappedData);
+        // BB_FLASH_GRID=64: a 64x36 grid of one-byte means (8-bit channels, 0-255), record = u32 frame
+        // + 2304 bytes; otherwise 16x9 as below.
+        static const bool fine = [] {
+            const char* env = std::getenv("BB_FLASH_GRID");
+            return env && std::atoi(env) == 64;
+        }();
+        if (fine) {
+            constexpr u32 GW = 64, GH = 36;
+            std::vector<u64> sum(GW * GH);
+            std::vector<u32> cnt(GW * GH);
+            for (u32 r = 0; r < rows; ++r) {
+                const u32 cy = std::min<u32>(GH - 1, r * GH / rows);
+                for (u32 x = 0; x < w; ++x) {
+                    const u32 v = px[size_t(r) * w + x];
+                    const u32 cell = cy * GW + std::min<u32>(GW - 1, x * GW / w);
+                    sum[cell] += (v & 0xff) + ((v >> 8) & 0xff) + ((v >> 16) & 0xff);
+                    ++cnt[cell];
+                }
+            }
+            std::vector<u8> bytes(GW * GH);
+            for (u32 c = 0; c < GW * GH; ++c) {
+                bytes[c] = cnt[c] ? u8(sum[c] / (3 * cnt[c])) : 0;
+            }
+            std::fwrite(&index, sizeof(u32), 1, out);
+            std::fwrite(bytes.data(), 1, bytes.size(), out);
+            std::fflush(out);
+            vmaDestroyBuffer(allocator, buffer, allocation);
+            return;
+        }
+        std::array<u64, 144> sum8{}, sum10{};
+        std::array<u32, 144> count{};
+        for (u32 r = 0; r < rows; ++r) {
+            const u32 cy = std::min<u32>(8, r * 9 / rows);
+            for (u32 x = 0; x < w; ++x) {
+                const u32 v = px[size_t(r) * w + x];
+                const u32 cell = cy * 16 + std::min<u32>(15, x * 16 / w);
+                sum8[cell] += (v & 0xff) + ((v >> 8) & 0xff) + ((v >> 16) & 0xff);
+                sum10[cell] += (v & 0x3ff) + ((v >> 10) & 0x3ff) + ((v >> 20) & 0x3ff);
+                ++count[cell];
+            }
+        }
+        std::array<u32, 1 + 288> record{};
+        record[0] = index;
+        for (u32 c = 0; c < 144; ++c) {
+            record[1 + c] = count[c] ? u32(sum8[c] / count[c]) : 0;
+            record[145 + c] = count[c] ? u32(sum10[c] / count[c]) : 0;
+        }
+        std::fwrite(record.data(), sizeof(u32), record.size(), out);
+        std::fflush(out);
+        vmaDestroyBuffer(allocator, buffer, allocation);
+    });
+}
+
 Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                VAddr cpu_address) {
     // bbport: BB_FRAME_DUMP_TRIGGER=<file>: when the file exists it is removed and this frame's
@@ -504,7 +624,21 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     // as raw 32-bit pixels (menus and movies included; the upscaler dumps scene frames only).
     static const char* frame_dump_trigger = std::getenv("BB_FRAME_DUMP_TRIGGER");
     static int frame_dump_index = 0;
-    const bool frame_dump = frame_dump_trigger && std::remove(frame_dump_trigger) == 0;
+    // BB_FRAME_DUMP_BURST=N (diagnosis): one trigger dumps N consecutive frames.
+    static const int frame_dump_burst = [] {
+        const char* env = std::getenv("BB_FRAME_DUMP_BURST");
+        return env ? std::max(1, std::atoi(env)) : 1;
+    }();
+    static int frame_dump_left = 0;
+    // The file is looked for every 30th frame: a remove() each frame cost stage B ~1.4% in tests.
+    static u32 frame_dump_poll = 0;
+    if (frame_dump_trigger && frame_dump_poll++ % 30 == 0 && std::remove(frame_dump_trigger) == 0) {
+        frame_dump_left = frame_dump_burst;
+    }
+    const bool frame_dump = frame_dump_left > 0;
+    if (frame_dump) {
+        --frame_dump_left;
+    }
     // bbport: the screenshot key (bbgpu_share_take): this frame's display buffer is saved as a picture.
     const bool share_shot = bbgpu_share_take() != 0;
     // bbport: scaled upscaler presets: the output-size display buffer drawn by the port.
@@ -517,7 +651,27 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         texture_cache.UpdateImage(image_id);
     }
 
-    Frame* frame = GetRenderFrame();
+    // bbport: a widened gameplay frame fills the window (runtime_ultrawide.c).
+    const bool scene = rasterizer->TakeSceneFrame();
+    if (runtime_ultrawide_fill) {
+        static bool noted = false;
+        if (scene && !noted) {
+            noted = true;
+            std::printf("Ultrawide: gameplay frames fill the window (menus and movies stay 16:9)\n");
+        }
+        // BB_ULTRAWIDE_STATS=1 (diagnosis): the share of filled frames.
+        static const bool stats = [] {
+            const char* env = std::getenv("BB_ULTRAWIDE_STATS");
+            return env && env[0] == '1';
+        }();
+        static u32 frames = 0, filled = 0;
+        filled += scene;
+        if (stats && ++frames == 600) {
+            std::printf("Ultrawide: %u of the last 600 frames filled the window\n", filled);
+            frames = filled = 0;
+        }
+    }
+    Frame* frame = GetRenderFrame(runtime_ultrawide_fill && scene);
 
     const auto frame_subresources = vk::ImageSubresourceRange{
         .aspectMask = vk::ImageAspectFlagBits::eColor,
@@ -597,12 +751,18 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         }
         image_view = *image.FindView(view_info).image_view;
         image_size = vk::Extent2D{image.info.size.width, image.info.size.height};
+        // The FSR pass reads the picture in compute shaders (EASU when upscaling, RCAS), the post
+        // process pass in a fragment shader: the barrier covers both (from BilalReloaded's port
+        // 0.8.0: AMD menu flicker and black blocks).
         runtime.Transit(&image, vk::ImageLayout::eShaderReadOnlyOptimal,
-                        vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::PipelineStageFlagBits2::eFragmentShader |
+                            vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead);
         runtime.FlushBarriers();
     }
-    expected_ratio = static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
+    expected_ratio = runtime_render_resolution
+                         ? 16.0f / 9.0f
+                         : static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
 
     image_view = fsr_pass.Render(cmdbuf, image_view, image_size, {frame->width, frame->height},
                                  fsr_settings, frame->is_hdr);
@@ -611,19 +771,42 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     // the post process pass still sRGB encoded and has to be decoded there instead.
     pp_settings.srgb_input =
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
+    static const u32 downscale_filter = [] {
+        const char* env = std::getenv("BB_DOWNSCALE_FILTER");
+        return env && env[0] == '0' ? 0u : 1u;
+    }();
+    pp_settings.downscale = downscale_filter;
     pp_pass.Render(cmdbuf, image_view, image_size, *frame, pp_settings);
 
     // bbport: frame generation: the frames between the previous frame and this one.
     frame->generated_count = 0;
     // Above about 165 FPS (6 ms) the game is faster than displays show generated frames:
     // generating would only take GPU time from it.
-    const bool fast_game = game_frame_ms.load(std::memory_order_relaxed) < 6.0;
-    static bool reported_fast = false;
-    if (fast_game && frame_generator->Wanted() && !reported_fast) {
-        reported_fast = true;
-        std::printf("Frame generation: paused while the game runs above 165 FPS\n");
+    // With a margin (paused above ~175 FPS, back below ~158): one threshold flipped generation on
+    // and off around 165 FPS, which halved and doubled the frames shown (DLSS players near it
+    // reported stutter, 2026-11-05).
+    static bool fast_game = false;
+    static u32 fast_switches = 0;
+    {
+        const double ms = game_frame_ms.load(std::memory_order_relaxed);
+        const bool was = fast_game;
+        if (!fast_game && ms < 5.7) {
+            fast_game = true;
+        } else if (fast_game && ms > 6.3) {
+            fast_game = false;
+        }
+        if (was != fast_game && frame_generator->Wanted()) {
+            ++fast_switches;
+            if (fast_switches <= 20 || (fast_switches % 100) == 0) {
+                std::printf("Frame generation: %s (game %.1f FPS, switch %u)\n",
+                            fast_game ? "paused, the game runs above 175 FPS" : "back on",
+                            1000.0 / ms, fast_switches);
+            }
+        }
     }
-    if (frame_generator->Wanted() && !frame->is_hdr && !upscaled && !fast_game) {
+    // bbport: an upscaled frame (the upscaler's output-size image) is generated from too: its
+    // picture before the UI is captured at its own size (TemporalUpscaler::RunScaledVelocity).
+    if (frame_generator->Wanted() && !frame->is_hdr && !fast_game) {
         EnsureGenerated(frame);
         // The picture before the UI, composed like the frame (equal outside the UI).
         vk::Image hudless{};
@@ -688,6 +871,16 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         DumpRaw(instance, draw_scheduler, cmdbuf, frame->image, vk::ImageLayout::eGeneral,
                 frame->width, frame->height, "output", frame_dump_index);
         ++frame_dump_index;
+    }
+    static const bool flash_log = std::getenv("BB_FLASH_LOG") != nullptr;
+    if (flash_log) {
+        const vk::MemoryBarrier2 done{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                                      .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                                      .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                                      .dstAccessMask = vk::AccessFlagBits2::eTransferRead};
+        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &done});
+        FlashSample(instance, draw_scheduler, cmdbuf, frame->image, vk::ImageLayout::eGeneral,
+                    frame->width, frame->height);
     }
 
     // Flush frame creation commands.
@@ -827,6 +1020,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             game_frame_ms = game_frame_ms + (ms - game_frame_ms) * 0.1;
         }
         last_game_present = start;
+        BbOverlay::NoteGameFrame();
     }
     const auto step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
         std::chrono::duration<double, std::milli>(game_frame_ms / (generated + 1)));
@@ -864,18 +1058,25 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     if (shown && !behind()) {
         wait_until(start + step * shown);
     }
-    if (!PresentImage(frame, frame->image, true)) {
+    // bbport: low latency mode: the game's own frame carries its frame id (vk_low_latency.h).
+    const bool game_frame = !is_reusing_frame && is_game_frame;
+    const u64 latency_id = game_frame ? LowLatency::TakeGameFrame() : 0;
+    const bool presented = PresentImage(frame, frame->image, true, latency_id);
+    if (game_frame) {
+        LowLatency::GameFramePresented();
+    }
+    if (!presented) {
         free_frame();
         return;
     }
 
     free_frame();
-    if (!is_reusing_frame && is_game_frame) {
+    if (game_frame) {
         DebugState.IncFlipFrameNum();
     }
 }
 
-bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last) {
+bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, u64 latency_id) {
     if (!swapchain.AcquireNextImage()) {
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
         if (!swapchain.AcquireNextImage()) {
@@ -955,7 +1156,8 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last) {
                                vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
         cmdbuf.blitImage(image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
                          vk::ImageLayout::eTransferDstOptimal,
-                         MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height),
+                         MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height,
+                                          frame->fill),
                          vk::Filter::eLinear);
         // bbport: the settings menu / FPS counter over the frame, at display resolution.
         BbOverlay::NotePresent();
@@ -1021,17 +1223,52 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last) {
     }
     scheduler.Flush(info);
 
+    // bbport (hitch diagnosis, BB_HITCH_MS): a present slower than the hitch threshold prints where its time went.
+    // BB_PRESENT_GPU_WAIT=1 (experiment): wait for the GPU to finish this frame before taking the submit lock, which
+    // every scheduler's submissions share (a present that blocks while holding it stalls the draw recording thread),
+    // and log that wait too.
+    static const double slow_ms = [] {
+        const char* env = std::getenv("BB_HITCH_MS");
+        return env ? std::atof(env) : 0.0;
+    }();
+    static const bool gpu_wait = [] {
+        const char* env = std::getenv("BB_PRESENT_GPU_WAIT");
+        return env && env[0] == '1';
+    }();
+    using Clock = std::chrono::steady_clock;
+    const auto ms = [](Clock::time_point a, Clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto t0 = Clock::now();
+    if (gpu_wait) {
+        scheduler.Wait(scheduler.CurrentTick() - 1);
+    }
+    const auto t1 = Clock::now();
+
     // Present to swapchain.
     {
         std::scoped_lock submit_lock{Scheduler::submit_mutex};
-        if (!swapchain.Present() && window.GetWidth() != 0 && window.GetHeight() != 0) {
+        const auto t2 = Clock::now();
+        if (!swapchain.Present(latency_id) && window.GetWidth() != 0 && window.GetHeight() != 0) {
             swapchain.Recreate(window.GetWidth(), window.GetHeight());
+        }
+        const auto t3 = Clock::now();
+        if (slow_ms > 0 && ms(t0, t3) > slow_ms) {
+            char gpu_done[32] = "(not waited)";
+            if (gpu_wait) {
+                std::snprintf(gpu_done, sizeof(gpu_done), "%.1f ms", ms(t0, t1));
+            }
+            std::printf("Present slow: %.1f ms: GPU done after %s, submit lock %.1f ms, async submits %.1f ms, "
+                        "queue lock %.1f ms, present call %.1f ms\n",
+                        ms(t0, t3), gpu_done,
+                        ms(t1, t2), swapchain.last_async_ms, swapchain.last_queue_lock_ms,
+                        swapchain.last_present_call_ms);
         }
     }
     return true;
 }
 
-Frame* Presenter::GetRenderFrame() {
+Frame* Presenter::GetRenderFrame(bool fill) {
     const auto wait_begin = std::chrono::steady_clock::now();
     // Wait for free presentation frames
     Frame* frame;
@@ -1067,10 +1304,13 @@ Frame* Presenter::GetRenderFrame() {
                                                              wait_begin)
             .count()));
 
-    if (frame->width != expected_frame_width || frame->height != expected_frame_height ||
+    const u32 want_width = fill ? window_frame_width : expected_frame_width;
+    const u32 want_height = fill ? window_frame_height : expected_frame_height;
+    if (frame->width != want_width || frame->height != want_height ||
         frame->is_hdr != swapchain.GetHDR()) {
-        RecreateFrame(frame, expected_frame_width, expected_frame_height);
+        RecreateFrame(frame, want_width, want_height);
     }
+    frame->fill = fill;
 
     return frame;
 }
@@ -1081,6 +1321,9 @@ void Presenter::SetExpectedGameSize(s32 width, s32 height) {
     }
     const float ratio = (float)width / (float)height;
 
+    // A frame that fills the window is scaled to its whole size (FSR 1 scales each axis).
+    window_frame_width = width;
+    window_frame_height = height;
     expected_frame_height = height;
     expected_frame_width = width;
     if (ratio > expected_ratio) {
@@ -1088,6 +1331,37 @@ void Presenter::SetExpectedGameSize(s32 width, s32 height) {
     } else {
         expected_frame_height = static_cast<s32>(width / expected_ratio);
     }
+}
+
+void PrepareShadersWithoutWindow(AmdGpu::Liverpool* liverpool) {
+    // The renderer as the presenter builds it, on a device with no surface: the rasterizer starts the pipeline
+    // cache's warm-up, which prepares the list and marks the end. They are left alive (the process ends next).
+    auto* instance = new Instance(EmulatorSettings.GetGpuId(), EmulatorSettings.IsVkValidationEnabled());
+    auto* scheduler = new Scheduler(*instance, true);
+    auto* runtime = new Runtime(*instance, *scheduler);
+    new Rasterizer(*instance, *scheduler, *runtime, liverpool);
+    while (!BbOverlay::PreparationFinished()) {
+        BbOverlay::PrintPreparationProgress();
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    BbOverlay::PrintPreparationProgress();
+    // Every prepared shader and pipeline must reach the disk before the process ends (the exit flush waits at most
+    // 3 s: a first preparation's ~20,000 writes were mostly lost and the next start built them again).
+    const auto t_flush = std::chrono::steady_clock::now();
+    auto& db = Storage::DataBase::Instance();
+    const u32 to_write = std::max<u32>(1, db.PendingWrites());
+    while (db.PendingWrites() != 0 && std::chrono::steady_clock::now() - t_flush < std::chrono::minutes(2)) {
+        BbOverlay::SetShaderPreparation(4, to_write - std::min(to_write, db.PendingWrites()), to_write);
+        BbOverlay::PrintPreparationProgress();
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    BbOverlay::SetShaderPreparation(0, 0, 0);
+    FlushPipelineCacheForExit();
+    // Only a complete cache gets the "prepared" marker (else the next start prepares again).
+    const bool marked = WriteDeferredPreparedMarker();
+    std::printf("Preparation only: cache written in %.1f s (%u writes left; prepared marker %s)\n",
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_flush).count(),
+                db.PendingWrites(), marked ? "written" : "not written");
 }
 
 } // namespace Vulkan

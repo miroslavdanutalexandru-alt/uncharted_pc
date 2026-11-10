@@ -84,6 +84,10 @@ void runtime_set_guest_fpu(void);
 int32_t runtime_guest_errno(int host_errno);
 void *runtime_low_map(size_t size, int prot);
 void *runtime_image_map(size_t size, int prot);
+/* The loaded game's image (guest offset 0), or 0 before it is mapped. */
+uintptr_t runtime_image_base(void);
+/* Its size in bytes (0 before it is mapped). */
+size_t runtime_image_size(void);
 /* Windows: reserves the PS4 user address range as a placeholder (no-op elsewhere). */
 void runtime_memory_reserve(void);
 uintptr_t runtime_ajm_resolve(const char *name);
@@ -103,6 +107,43 @@ uintptr_t runtime_trophy_resolve(const char *name);
 void runtime_savedata_report(void);
 /* Waits up to timeout_ms for a save in progress: 0 none, 1 it finished, -1 timed out. */
 int runtime_savedata_wait_idle(unsigned timeout_ms);
+int runtime_savedata_mounted(void);
+/* "Quit" in the games' main menus (runtime_exit_menu.c). */
+void __attribute__((ms_abi)) runtime_exit_menu_u1_eu_add(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                         const uint64_t *regs);
+void __attribute__((ms_abi)) runtime_exit_menu_u1_us_add(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                         const uint64_t *regs);
+void __attribute__((ms_abi)) runtime_exit_menu_u1_eu_handler(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                             const uint64_t *regs);
+void __attribute__((ms_abi)) runtime_exit_menu_u1_us_handler(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                             const uint64_t *regs);
+void __attribute__((ms_abi)) runtime_exit_menu_u2_data(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+    const uint64_t *regs);
+void __attribute__((ms_abi)) runtime_exit_menu_u3_data(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+    const uint64_t *regs);
+void __attribute__((ms_abi)) runtime_exit_menu_u2_handler(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+    const uint64_t *regs);
+void __attribute__((ms_abi)) runtime_exit_menu_u3_handler(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+    const uint64_t *regs);
+/* Checkpoint jumps (runtime_checkpoint.c): the overlay asks for a task, the frame hook runs the game's own jump;
+ * practice mode sends the campaign save to a practice copy until the game restarts. */
+void runtime_checkpoint_request(uint32_t task);
+int runtime_checkpoint_practice(void);
+void runtime_checkpoint_set_practice(int on);
+int runtime_checkpoint_result(void);
+int runtime_checkpoint_available(void);
+void __attribute__((ms_abi)) runtime_checkpoint_frame_eu(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                        const uint64_t *regs);
+void __attribute__((ms_abi)) runtime_checkpoint_frame_us(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                        const uint64_t *regs);
+void __attribute__((ms_abi)) runtime_checkpoint_frame_u1_eu(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                           const uint64_t *regs);
+void __attribute__((ms_abi)) runtime_checkpoint_frame_u1_us(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                           const uint64_t *regs);
+void __attribute__((ms_abi)) runtime_checkpoint_frame_u2_eu(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                           const uint64_t *regs);
+void __attribute__((ms_abi)) runtime_checkpoint_frame_u2_us(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                           const uint64_t *regs);
 int runtime_savedata_pick(int32_t user, const char *title, const char (*names)[32], uint32_t count,
                           int which, const char *focus, char out[32], void *param_out);
 void runtime_thread_attach_host(const char *name);
@@ -138,10 +179,13 @@ typedef struct {
     uint64_t offset;
     const unsigned char *signature;
     size_t signature_size;
+    /* 1: the callback takes Mevlock's flat block instead (const uint64_t *regs: rbx r11 r10 r9 r8 rdx rcx
+     * rax rflags, then the 128-byte red zone, then at a function's start the return address: regs[9+16]);
+     * the thunk passes &RuntimeGuestRegs.rbx. */
+    int flat_regs;
 } RuntimeGuestCallback;
 /* 1 once a callback of the U3 image has been installed (the menus' markup differs from U2's: see runtime_pad.c) */
 extern volatile int runtime_u3_game;
-uint64_t runtime_image_base(void);   /* (diagnostic) where the guest image sits, to turn a vtable slot into an image offset */
 const RuntimeGuestCallback *runtime_guest_callbacks(size_t *count);
 /* Called for each entry of runtime_guest_callbacks() that was installed. */
 void runtime_guest_callback_installed(const RuntimeGuestCallback *callback);
@@ -152,4 +196,19 @@ int runtime_guest_callback_wanted(const RuntimeGuestCallback *c, uint64_t offset
 /* Before the search: verified[i] is 1 where entry i has a fixed offset whose code equals its signature in this image
  * (runtime_pad.c picks each game's mouse camera from it). */
 void runtime_guest_callbacks_verified(const uint8_t *verified, size_t count);
+/* BB_PAD_TIMING=1 (diagnosis): blocking waits noted per thread (name, start, duration); the pad
+ * read prints the ones since the last read. runtime_wait_begin returns 0 when off. */
+double runtime_wait_begin(void);
+void runtime_wait_end(const char *what, double start);
+/* Shader preparation page (on by default; BB_PREP_FREEZE=0: off, the game runs behind the page): while it shows, the game's threads stop at their next wait,
+ * lock, yield or sound output (runtime_freeze_point; cooperative: never inside a host lock) and all go on together
+ * when it closes, so the game starts afterwards as if the page took no time. runtime_freeze_guest: the page's switch. */
+extern volatile int runtime_freeze_flag;
+void runtime_freeze_wait(void);
+static inline void runtime_freeze_point(void) {
+    if (__builtin_expect(runtime_freeze_flag, 0)) runtime_freeze_wait();
+}
+void runtime_freeze_guest(int on);
+void runtime_wait_print(double now);
+void runtime_wait_caller(uint64_t caller, uint64_t arg);
 #endif

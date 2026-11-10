@@ -41,6 +41,8 @@ struct Frame {
     vk::Semaphore ready_semaphore;
     u64 ready_tick;
     bool is_hdr{false};
+    /// bbport: fills the window instead of being letterboxed (a widened gameplay frame).
+    bool fill{false};
     u8 id{};
 
     /// bbport: frame generation: frames between the previous game frame and this one,
@@ -116,7 +118,7 @@ public:
     Frame* PrepareLastFrame();
 
 private:
-    Frame* GetRenderFrame();
+    Frame* GetRenderFrame(bool fill = false);
 
     void RecreateFrame(Frame* frame, u32 width, u32 height);
     /// bbport: the images frame generation writes for `frame` (its size, made once).
@@ -125,12 +127,14 @@ private:
     /// bbport: blits `image` (General layout) into a swapchain image with the overlay and
     /// presents it. `last`: the game frame itself, which also signals the frame's fence.
     /// False when the swapchain could not give an image.
-    bool PresentImage(Frame* frame, vk::Image image, bool last);
+    bool PresentImage(Frame* frame, vk::Image image, bool last, u64 latency_id = 0);
 
     void SetExpectedGameSize(s32 width, s32 height);
 
 private:
     float expected_ratio{1920.0 / 1080.0f};
+    /// bbport: the window's size, for frames that fill it (widened gameplay frames).
+    u32 window_frame_width{1920}, window_frame_height{1080};
     u32 expected_frame_width{1920};
     u32 expected_frame_height{1080};
 
@@ -165,5 +169,9 @@ private:
     std::chrono::steady_clock::time_point last_game_present{};
     std::atomic<double> game_frame_ms{16.7}; ///< written by the present thread
 };
+
+/// bbport (BB_PREPARE_ONLY, the launcher's Prepare shaders button): prepares the shader list without a window and
+/// without the game, printing the progress for the launcher; returns once the cache is saved.
+void PrepareShadersWithoutWindow(AmdGpu::Liverpool* liverpool);
 
 } // namespace Vulkan

@@ -107,6 +107,12 @@ public:
     /// game's finished frame.
     void OnColorTarget(VideoCore::ImageId color);
 
+    /// bbport: the first draw into a display buffer, before CameraMotion::OnDisplayPass clears
+    /// the frame's depth and camera. Velocity mode (Uncharted) at a patched render size
+    /// (BB_RENDER_RES, BB_OUTPUT_RES): records this frame's motion vectors and keeps its depth
+    /// and jitter for the upscale at the first UI draw (RunScaledVelocity).
+    void BeforeDisplayPass(VAddr display);
+
     struct Target {
         vk::ImageView view;
         vk::ImageLayout layout;
@@ -118,7 +124,8 @@ public:
     /// for sampling, its channel swizzle.
     bool RedirectColor(VideoCore::ImageId color, const VideoCore::ImageViewInfo& view,
                        Target& target);
-    bool RedirectDepth(VideoCore::ImageId depth, Target& target);
+    /// `color_to_ui`: the pass's color target goes to the UI image (RedirectColor).
+    bool RedirectDepth(VideoCore::ImageId depth, Target& target, bool color_to_ui);
     /// A sampled image replaced by the upscaled frame (the display pass).
     bool RedirectSampled(VideoCore::ImageId image, const VideoCore::ImageViewInfo& info,
                          vk::ImageView& view, vk::ImageLayout& layout);
@@ -155,6 +162,18 @@ private:
     /// The scene depth and the game's motion vectors for frame generation (velocity mode).
     void CaptureFrameGen();
     void RunScaled();
+    /// Velocity mode at a patched render size: the finished frame in the display buffer
+    /// (`display`), upscaled to the output size before the game's UI, which then draws into the
+    /// output-size image the presenter shows.
+    /// `source`: the image the final composite drew the frame into; `target`: the one the UI
+    /// draws into (the texture cache may keep several images of the display buffer).
+    void RunScaledVelocity(VideoCore::ImageId source, VideoCore::ImageId target);
+    /// The upscale of RunScaled/RunScaledVelocity after the motion vectors: into ui_image.
+    bool DispatchToUi(vk::CommandBuffer cmdbuf, const VideoCore::Image& color,
+                      const VideoCore::Image& depth, vk::Image color_image,
+                      vk::ImageView color_view, vk::Format color_format, vk::Image depth_image,
+                      vk::ImageView depth_view, u32 source_width, u32 source_height, u32 w, u32 h,
+                      u32 ow, u32 oh);
     void RunUiOnly(VideoCore::ImageId color, VideoCore::ImageId depth);
     void EnsureUiResources(u32 width, u32 height, vk::Format color, vk::Format depth);
     void PrepareUiDepth(VideoCore::ImageId depth);
@@ -191,6 +210,8 @@ private:
     /// bbport: DLSS selected and the bridge is ready (NVIDIA RTX, bbport_dlss.dll).
     [[nodiscard]] bool UseDlss() const;
     /// Records DLSS into `cmdbuf` (output in General). `hdr`: linear scene color input.
+    /// bbport: true while DLSS's history should be reset for a fade in (see the .cpp).
+    bool FadeReset(vk::CommandBuffer cmdbuf, const Dlss::Resource& color, bool reset);
     bool RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource& color,
                     const Dlss::Resource& depth, u32 w, u32 h, u32 ow, u32 oh, float frame_ms,
                     bool hdr);
@@ -235,6 +256,8 @@ private:
     bool mask_ready = false;
     std::array<float, 2> jitter{};
     u32 jitter_index = 0;
+    u64 jitter_flip = ~0ull; ///< the flip the jitter last advanced at (once per shown frame)
+    u64 start_flip = ~0ull;  ///< the flip of the last OnFrameStart's frame bookkeeping
     bool reset = true;
     u64 frame_id = 0;
     std::chrono::steady_clock::time_point last_frame{};
@@ -255,6 +278,17 @@ private:
     vk::UniqueImageView ui_depth_view;
     bool depth_blit = false;
     bool scaled_session = false;
+    /// BeforeDisplayPass recorded this frame's motion vectors (velocity mode, patched size).
+    bool velocity_pending = false;
+    /// The UI phase belongs to RunScaledVelocity: the next display pass is not redirected.
+    bool velocity_ui = false;
+    u64 velocity_ui_flip = 0; ///< the flip count when RunScaledVelocity started the UI phase
+    u32 draw_vs = 0;          ///< the vertex shader of the draw OnDraw last saw
+    VideoCore::ImageId velocity_depth{};
+    VAddr velocity_address = 0;           ///< the display buffer of the frame
+    VideoCore::ImageId velocity_display{}; ///< the image the frame's first draw there used
+    std::array<float, 2> velocity_jitter{};
+    u32 velocity_width = 0, velocity_height = 0;
     u32 ui_width = 0, ui_height = 0;
     u32 render_width = 0, render_height = 0;
     /// Velocity mode (Uncharted): the game's own render size (BB_GAME_RES, else 1080p) and the
@@ -274,6 +308,7 @@ private:
     std::vector<MirrorView> ui_views;
     struct DisplayImage {
         VideoCore::UniqueImage image;
+        vk::Image alias{}; ///< RunScaledVelocity: ui_image stands for the display buffer
         std::vector<MirrorView> views;
         vk::Format format{};
         u32 width = 0, height = 0;

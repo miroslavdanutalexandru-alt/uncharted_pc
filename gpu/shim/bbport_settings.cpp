@@ -62,6 +62,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.show_fps = i != 0;
     } else if (key == "gyro_aim") {
         v.gyro_aim = i != 0;
+    } else if (key == "show_fps_graph") {
+        v.show_fps_graph = i != 0;
     } else if (key == "fsr4_auto_exposure") {
         v.fsr4_auto_exposure = i != 0;
     } else if (key == "fsr4_invert_jitter") {
@@ -239,13 +241,14 @@ void Save() {
                  "# bbport settings (in-game menu: Insert / L3+R3)\n"
                  "upscaler=%s\npreset=%d\nsharpen=%d\nsharpness=%.2f\njitter=%d\n"
                  "reactive=%d\nobject_motion=%d\nreactive_scale=%.2f\nreactive_threshold=%.2f\nreactive_max=%.2f\n"
-                 "debug_view=%d\nshow_fps=%d\ngyro_aim=%d\nfsr4_auto_exposure=%d\nfsr4_invert_jitter=%d\n"
+                 "debug_view=%d\nshow_fps=%d\nshow_fps_graph=%d\ngyro_aim=%d\nfsr4_auto_exposure=%d\nfsr4_invert_jitter=%d\n"
                  "display_mode=%s\n",
                  UpscalerName(v.upscaler), v.preset.load(), int(v.sharpen.load()),
                  v.sharpness.load(), int(v.jitter.load()), int(v.reactive.load()),
                  int(v.object_motion.load()),
                  v.reactive_scale.load(), v.reactive_threshold.load(), v.reactive_max.load(),
-                 v.debug_view.load(), int(v.show_fps.load()), int(v.gyro_aim.load()),
+                 v.debug_view.load(), int(v.show_fps.load()), int(v.show_fps_graph.load()),
+                 int(v.gyro_aim.load()),
                  int(v.fsr4_auto_exposure.load()), int(v.fsr4_invert_jitter.load()),
                  DisplayModeName(v.display_mode));
     // Read by patches.py at start.

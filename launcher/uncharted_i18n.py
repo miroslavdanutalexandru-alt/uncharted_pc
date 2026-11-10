@@ -1,8 +1,9 @@
 """Small launcher translation table with English fallback."""
+import ctypes
 import locale
 
-from bbport_lang import table as shared_translations
-from uncharted_i18n_extra import EXTRA_TRANSLATIONS, LAUNCHER_TRANSLATIONS, SAVES_TRANSLATIONS
+from bbport_lang import WINDOWS_LANGUAGES, table as shared_translations
+from uncharted_i18n_extra import EXTRA_TRANSLATIONS
 
 
 LANGUAGES = [
@@ -11,6 +12,7 @@ LANGUAGES = [
     ('es', 'Español'),
     ('pt', 'Português'),
     ('fr', 'Français'),
+    ('ru', 'Русский'),
     ('de', 'Deutsch'),
     ('it', 'Italiano'),
     ('ja', '日本語'),
@@ -20,9 +22,21 @@ LANGUAGES = [
 def language_code(value=''):
     if value in {code for code, _name in LANGUAGES if code}:
         return value
-    current = locale.getlocale()[0] or 'en'
-    code = current.split('_', 1)[0].lower()
+    code = windows_language()
+    if code is None:
+        current = locale.getlocale()[0] or 'en'
+        code = current.split('_', 1)[0].lower()
     return code if code in TRANSLATIONS else 'en'
+
+
+def windows_language():
+    """The Windows display language as a launcher code, None off Windows. locale.getlocale() gives
+    Windows names there ('Spanish_Spain'), so Automatic always picked English (review 2026-11-04)."""
+    try:
+        primary = ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3ff
+    except (AttributeError, OSError):
+        return None
+    return WINDOWS_LANGUAGES.get(primary, 'en')
 
 
 TRANSLATIONS = {
@@ -46,11 +60,11 @@ TRANSLATIONS = {
         'Show the FPS counter': 'Mostrar contador de FPS', 'Mouse': 'Ratón',
         'Look around with the mouse': 'Mover la cámara con el ratón',
         'Mouse sensitivity': 'Sensibilidad del ratón',
+        'Aiming sensitivity': 'Sensibilidad al apuntar',
+        'Vertical sensitivity': 'Sensibilidad vertical',
+        'Times the mouse sensitivity while aiming (right mouse button or L2): 1.00 turns as fast as looking around, 0.50 half as fast for finer aim. The in-game menu (Insert) changes it while you play.': 'Multiplica la sensibilidad del ratón mientras apuntas (botón derecho o L2): 1.00 gira igual de rápido que al mirar alrededor, 0.50 la mitad, para apuntar con más precisión. El menú del juego (Insert) la cambia mientras juegas.',
+        'Times the sensitivity for moving the mouse up and down, looking and aiming: 1.00 is the same as sideways.': 'Multiplica la sensibilidad al mover el ratón arriba y abajo, al mirar y al apuntar: 1.00 es igual que en horizontal.',
         'Invert the mouse vertically': 'Invertir verticalmente el ratón',
-        'Aiming': 'Apuntado',
-        'Aim assist': 'Asistencia de apuntado',
-        'On (game default)': 'Activada (predeterminado del juego)',
-        'Off: aiming no longer slows down near enemies or follows them (all three games).': 'Desactivada: el apuntado ya no se frena cerca de los enemigos ni los sigue (los tres juegos).',
         'Keyboard and mouse buttons': 'Teclado y botones del ratón',
         'Controller': 'Control', 'Default keys': 'Teclas predeterminadas',
         'Default controller buttons': 'Botones predeterminados del control',
@@ -164,11 +178,11 @@ TRANSLATIONS = {
         'Show the FPS counter': 'Mostrar contador de FPS', 'Mouse': 'Mouse',
         'Look around with the mouse': 'Mover a câmera com o mouse',
         'Mouse sensitivity': 'Sensibilidade do mouse',
+        'Aiming sensitivity': 'Sensibilidade ao mirar',
+        'Vertical sensitivity': 'Sensibilidade vertical',
+        'Times the mouse sensitivity while aiming (right mouse button or L2): 1.00 turns as fast as looking around, 0.50 half as fast for finer aim. The in-game menu (Insert) changes it while you play.': 'Multiplica a sensibilidade do mouse enquanto você mira (botão direito ou L2): 1.00 gira tão rápido quanto olhar ao redor, 0.50 na metade, para mirar com mais precisão. O menu do jogo (Insert) muda isso enquanto você joga.',
+        'Times the sensitivity for moving the mouse up and down, looking and aiming: 1.00 is the same as sideways.': 'Multiplica a sensibilidade ao mover o mouse para cima e para baixo, olhando e mirando: 1.00 é igual à horizontal.',
         'Invert the mouse vertically': 'Inverter o mouse verticalmente',
-        'Aiming': 'Mira',
-        'Aim assist': 'Assistência de mira',
-        'On (game default)': 'Ativada (padrão do jogo)',
-        'Off: aiming no longer slows down near enemies or follows them (all three games).': 'Desativada: a mira não fica mais lenta perto dos inimigos nem os acompanha (os três jogos).',
         'Keyboard and mouse buttons': 'Teclado e botões do mouse',
         'Controller': 'Controle', 'Default keys': 'Teclas padrão',
         'Default controller buttons': 'Botões padrão do controle',
@@ -282,11 +296,11 @@ TRANSLATIONS = {
         'Show the FPS counter': 'Afficher le compteur de FPS', 'Mouse': 'Souris',
         'Look around with the mouse': 'Orienter la caméra avec la souris',
         'Mouse sensitivity': 'Sensibilité de la souris',
+        'Aiming sensitivity': 'Sensibilité en visée',
+        'Vertical sensitivity': 'Sensibilité verticale',
+        'Times the mouse sensitivity while aiming (right mouse button or L2): 1.00 turns as fast as looking around, 0.50 half as fast for finer aim. The in-game menu (Insert) changes it while you play.': 'Multiplie la sensibilité de la souris pendant la visée (bouton droit ou L2) : 1.00 tourne aussi vite que pour regarder autour, 0.50 deux fois moins vite pour viser plus finement. Le menu en jeu (Insert) la change pendant la partie.',
+        'Times the sensitivity for moving the mouse up and down, looking and aiming: 1.00 is the same as sideways.': 'Multiplie la sensibilité pour les mouvements de souris vers le haut et le bas, en regardant et en visant : 1.00 = comme à l’horizontale.',
         'Invert the mouse vertically': 'Inverser verticalement la souris',
-        'Aiming': 'Visée',
-        'Aim assist': 'Aide à la visée',
-        'On (game default)': 'Activée (par défaut du jeu)',
-        'Off: aiming no longer slows down near enemies or follows them (all three games).': 'Désactivée : la visée ne ralentit plus près des ennemis et ne les suit plus (les trois jeux).',
         'Keyboard and mouse buttons': 'Clavier et boutons de la souris',
         'Controller': 'Manette', 'Default keys': 'Touches par défaut',
         'Default controller buttons': 'Boutons de manette par défaut',
@@ -384,11 +398,7 @@ TRANSLATIONS = {
 }
 
 for _code, _translations in EXTRA_TRANSLATIONS.items():
-    TRANSLATIONS[_code] = {**shared_translations(_code), **_translations}
-for _code, _translations in SAVES_TRANSLATIONS.items():
-    TRANSLATIONS.setdefault(_code, {}).update(_translations)
-for _code, _translations in LAUNCHER_TRANSLATIONS.items():
-    TRANSLATIONS.setdefault(_code, {}).update(_translations)
+    TRANSLATIONS[_code] = {**shared_translations(_code), **TRANSLATIONS.get(_code, {}), **_translations}
 
 
 def translate(language, text):

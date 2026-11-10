@@ -9,6 +9,9 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <cstdlib>
+#include <cstdio>
+#include <mutex>
 #include "common/assert.h"
 #include "common/thread.h"
 #include "common/elf_info.h"
@@ -24,11 +27,13 @@
 #include "video_core/renderer_vulkan/vk_draw_pipe.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_low_latency.h"
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
 extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
 
 namespace Libraries::VideoOut {
+extern std::atomic<u64> flip_status_reads, vblank_status_reads;
 
 static std::unique_ptr<VideoOutDriver> driver;
 
@@ -189,6 +194,10 @@ s32 PS4_SYSV_ABI sceVideoOutSubmitFlip(s32 handle, s32 bufferIndex, s32 flipMode
     LOG_DEBUG(Lib_VideoOut, "bufferIndex = {}, flipMode = {}, flipArg = {}", bufferIndex, flipMode,
               flipArg);
 
+    if (bufferIndex != -1) {
+        Vulkan::LowLatency::RenderSubmit(); // bbport: low latency mode, the game's frame goes out (before the BB_FRAME_PACE wait)
+        PaceGuestFlip(); // bbport: BB_FRAME_PACE
+    }
     if (!driver->SubmitFlip(port, bufferIndex, flipArg)) {
         LOG_ERROR(Lib_VideoOut, "Flip queue is full");
         return ORBIS_VIDEO_OUT_ERROR_FLIP_QUEUE_FULL;
@@ -271,6 +280,7 @@ s32 PS4_SYSV_ABI sceVideoOutGetFlipStatus(s32 handle, FlipStatus* status) {
         *status = port->flip_status;
     }
     NoteGuestStatusRead(false, status->count, status->process_time);
+    ++flip_status_reads;
 
     LOG_TRACE(Lib_VideoOut,
               "count = {}, processTime = {}, tsc = {}, submitTsc = {}, flipArg = {}, gcQueueNum = "
@@ -296,6 +306,7 @@ s32 PS4_SYSV_ABI sceVideoOutGetVblankStatus(int handle, SceVideoOutVblankStatus*
     std::unique_lock lock{port->vo_mutex};
     *status = port->vblank_status;
     NoteGuestStatusRead(true, status->count, status->process_time);
+    ++vblank_status_reads;
     return ORBIS_OK;
 }
 
@@ -307,6 +318,12 @@ s32 PS4_SYSV_ABI sceVideoOutGetResolutionStatus(s32 handle, SceVideoOutResolutio
     }
 
     *status = port->resolution;
+    // bbport: whether and when the game asks for its output size (BB_INTERNAL_WIDTH/HEIGHT).
+    static std::atomic<u32> asked{0};
+    if (asked.fetch_add(1, std::memory_order_relaxed) < 3) {
+        std::printf("VideoOut: the game asked for the output resolution: %dx%d reported\n",
+                    status->full_width, status->full_height);
+    }
     return ORBIS_OK;
 }
 
@@ -357,6 +374,7 @@ s32 PS4_SYSV_ABI sceVideoOutGetBufferLabelAddress(s32 handle, uintptr_t* label_a
     return 16;
 }
 
+
 s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32 mode, s64 flip_arg, void** unk) {
     auto* port = driver->GetPort(handle);
     if (!port) {
@@ -406,10 +424,15 @@ s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32 mode, s64 flip_arg, voi
             // recording or a copy thread runs on the landing thread instead", U3 RX 6600) or
             // deadlocked on the submit lock. Only the GPU command thread and the draw recording
             // thread (stage B) flip in place. After Mevlock's 28cb99fc.
+            // BB_EOP_FLIP_STRESS=1 (diagnosis): every end-of-pipe flip goes to the command thread.
+            static const bool stress = [] {
+                const char* env = std::getenv("BB_EOP_FLIP_STRESS");
+                return env && env[0] == '1';
+            }();
             const bool in_place =
                 (AmdGpu::Liverpool::OnProcessorThread() || Vulkan::DrawPipe::OnStageB()) &&
                 !Vulkan::Scheduler::OnRecorderThread();
-            if (in_place) {
+            if (in_place && !stress) {
                 submit();
             } else {
                 static std::atomic<u32> posted{0};

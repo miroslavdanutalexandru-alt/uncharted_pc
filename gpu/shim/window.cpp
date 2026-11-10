@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,15 @@ namespace {
 // bbport: mouse input for runtime_pad.c (keyboard and mouse controls). The window thread adds
 // the motion, buttons and wheel of its events; the pad sampling takes them (bbgpu_mouse_sample).
 std::mutex mouse_mutex;
+// The mouse's movement with the event times (SDL ns), for bbgpu_mouse_rate: the cameras take the
+// mouse's rate over a short window instead of whatever reached the last pad read.
+struct MouseMark {
+    u64 ns;
+    double x, y;
+};
+std::array<MouseMark, 512> mouse_marks{};
+size_t mouse_mark_next = 0, mouse_mark_count = 0;
+double mouse_cum_x = 0.0, mouse_cum_y = 0.0;
 int mouse_wheel{};
 u32 mouse_buttons{};
 std::atomic<bool> mouse_look{false}, mouse_captured{false};
@@ -29,6 +39,24 @@ std::atomic<bool> menu_drag{false}; // the mouse turns the 3D model of a menu (l
 std::atomic<bool> game_menu{false}; // a game menu is open: the cursor is free
 std::atomic<bool> menu_cursor_hidden{false}; // menu keys on but no menu drawn (loading, cutscene): no cursor
 bool window_focused{true};
+// The game window is in front (Windows' own answer, set each event poll): the controller is read
+// only then (runtime_pad.c, bbgpu_window_foreground). SDL's keyboard focus can be lost while the
+// window stays in front, and with it SDL dropped the gamepad events (from BilalReloaded's port).
+std::atomic<bool> window_foreground{true};
+// Alt+Enter switched between window and fullscreen: its Enter is kept from the game until released
+// (Enter is a default key for Options).
+std::atomic<bool> enter_swallowed{false};
+// Alt+Enter switches only between shapes the game was set up for: the ultrawide field of view and the
+// native render size are taken once at start (runtime_ultrawide.c: the screen in fullscreen, else
+// BB_WINDOW_SIZE), so another shape would be stretched or pillarboxed. start_aspect: that shape;
+// windowed_w/h: the window's own size (as created, or the last size while not fullscreen).
+double start_aspect = 0.0;
+int windowed_w = 0, windowed_h = 0;
+
+double DesktopAspect(SDL_Window* window) {
+    const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(window));
+    return mode && mode->w > 0 && mode->h > 0 ? double(mode->w) / double(mode->h) : 0.0;
+}
 
 // bbport: the screenshot key (key.share): two bindings, kinds as bbgpu_overlay_key_configure. A press sets
 // share_requested; the presenter takes it (bbgpu_share_take) and saves the next frame.
@@ -425,6 +453,33 @@ extern "C" void bbgpu_mouse_latch(void) {
         flip_period_ns.store(p + (s64(now - last) - s64(p)) / 16);
     }
 }
+// The mouse's movement over the last `window_s` seconds, per second (pixels/s), from the event times.
+extern "C" void bbgpu_mouse_rate(double window_s, float* rate_x, float* rate_y) {
+    std::scoped_lock lock{mouse_mutex};
+    *rate_x = *rate_y = 0.0f;
+    const u64 now = SDL_GetTicksNS();
+    const u64 from = now - static_cast<u64>(window_s * 1e9);
+    // the movement up to `from`: the newest mark at or before it (all marks newer: the ring's start)
+    double base_x = mouse_mark_count < mouse_marks.size() ? 0.0 : mouse_cum_x;
+    double base_y = mouse_mark_count < mouse_marks.size() ? 0.0 : mouse_cum_y;
+    bool found = false;
+    for (size_t i = 0; i < mouse_mark_count; ++i) { // newest first
+        const auto& m = mouse_marks[(mouse_mark_next + mouse_marks.size() - 1 - i) % mouse_marks.size()];
+        if (m.ns <= from) {
+            base_x = m.x;
+            base_y = m.y;
+            found = true;
+            break;
+        }
+    }
+    if (!found && mouse_mark_count == mouse_marks.size()) { // the ring is newer than the window: its oldest
+        const auto& m = mouse_marks[mouse_mark_next];
+        base_x = m.x;
+        base_y = m.y;
+    }
+    *rate_x = static_cast<float>((mouse_cum_x - base_x) / window_s);
+    *rate_y = static_cast<float>((mouse_cum_y - base_y) / window_s);
+}
 
 extern "C" int bbgpu_mouse_sample(float* dx, float* dy, uint32_t* buttons, int* wheel) {
     std::scoped_lock lock{mouse_mutex};
@@ -465,13 +520,33 @@ extern "C" void bbgpu_menu_drag(int on) {
     menu_drag = on != 0;
 }
 
+#ifdef _WIN32
+// Declared here: windows.h clashes with names used by this file's headers.
+extern "C" __declspec(dllimport) void* __stdcall GetForegroundWindow();
+extern "C" __declspec(dllimport) void* __stdcall GetAncestor(void* hwnd, unsigned int flags);
+#endif
+
+extern "C" int bbgpu_window_foreground(void) {
+    return window_foreground.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+extern "C" int bbgpu_window_enter_swallowed(void) {
+    return enter_swallowed.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
 namespace Frontend {
 
 WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}, height{height_} {
     // Gamepads are sampled by runtime_pad.c; their events are pumped here with the window's.
-    // The controller keeps playing while another window has the focus (the game on one monitor,
-    // other apps on the keyboard and mouse); the keyboard and mouse look already stop then.
-    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    // Their events come whatever SDL thinks of the keyboard focus; whether the game is in front
+    // is decided from Windows instead (window_foreground). BB_PAD_BACKGROUND=0: as before;
+    // BB_PAD_BACKGROUND=1: the game also takes them while another window is in front (runtime_pad.c).
+    if (const char* env = std::getenv("BB_PAD_BACKGROUND"); !(env && env[0] == '0')) {
+        SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    }
+    // Controllers are updated by this window's event pump (SDL's default): this build's runtime_pad.c reads them on
+    // the game thread with drakolordx7's active-pad selection and has no pad thread of its own (Mevlock 0.3.6.44's
+    // BB_PAD_THREAD, which turned the pump's updates off, is not part of it).
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         UNREACHABLE_MSG("Failed to initialize SDL video: {}", SDL_GetError());
     }
@@ -519,6 +594,16 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
     SetWindowIcon(window);
     if (display_mode == BbSettings::DisplayExclusive) {
         ApplyDisplayMode(window, display_mode);
+    }
+    windowed_w = width_;
+    windowed_h = height_;
+    start_aspect = display_mode != BbSettings::DisplayWindowed ? DesktopAspect(window)
+                                                      : double(width_) / double(height_ > 0 ? height_ : 1);
+    // bbport: a game started from the collection menu (run.py sets BB_RAISE_WINDOW) opened behind
+    // other windows, as the menu's process had ended: no input until the window was clicked.
+    if (const char* raise = std::getenv("BB_RAISE_WINDOW"); raise && raise[0] == '1') {
+        SDL_SetHint(SDL_HINT_FORCE_RAISEWINDOW, "1");
+        SDL_RaiseWindow(window);
     }
 
     const char* driver = SDL_GetCurrentVideoDriver();
@@ -591,6 +676,19 @@ bool WindowSDL::PollEvents() {
     if (!text_active) {
         BbOverlay::UpdateTextInput(window);
     }
+#ifdef _WIN32
+    {
+        // In front: the game window, a window it owns (an overlay in exclusive fullscreen), or
+        // SDL's keyboard focus on it.
+        void* hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+                                            SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+        void* foreground = GetForegroundWindow();
+        constexpr unsigned int GA_ROOTOWNER = 3;
+        window_foreground = !hwnd || foreground == hwnd ||
+                            (foreground && GetAncestor(foreground, GA_ROOTOWNER) == hwnd) ||
+                            SDL_GetKeyboardFocus() == window;
+    }
+#endif
     // Mouse look holds the cursor in the window (relative mode) while the game has the focus;
     // the settings menu, text entry, a game menu and (in play) a held Left Alt give it back.
     {
@@ -653,6 +751,36 @@ bool WindowSDL::PollEvents() {
             }
             UpdateTextTitle();
             continue;
+        }
+        // Alt+Enter: window <-> fullscreen while playing (the launcher's Fullscreen is SDL's borderless
+        // fullscreen on the desktop's mode, as here). The swapchain follows the size change through the
+        // resize events below (the presenter recreates it when the window size differs). Leaving
+        // fullscreen gives the window its own size back (BB_WINDOW_SIZE as the game started, or the
+        // last window size). The Enter is kept from the game (Options) until it is released.
+        // Only when the screen and the window have the same shape (within 1%): the game's field of
+        // view and render size stay as they were set up at start (start_aspect above).
+        if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+            (event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER) && (event.key.mod & SDL_KMOD_ALT)) {
+            const bool full = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
+            const double target = full ? double(windowed_w) / double(windowed_h > 0 ? windowed_h : 1)
+                                       : DesktopAspect(window);
+            if (start_aspect <= 0.0 || target <= 0.0 || std::abs(target / start_aspect - 1.0) > 0.01) {
+                LOG_WARNING(Frontend,
+                            "Alt+Enter: window and screen shapes differ ({:.3f} set up at start, {:.3f} for {}); "
+                            "not switched, change it in the launcher",
+                            start_aspect, target, full ? "the window" : "fullscreen");
+                std::printf("Alt+Enter: window and screen shapes differ; change it in the launcher\n");
+                std::fflush(stdout);
+            } else if (SDL_SetWindowFullscreen(window, !full)) {
+                LOG_INFO(Frontend, "Alt+Enter: {}", full ? "window" : "fullscreen");
+            } else {
+                LOG_WARNING(Frontend, "Alt+Enter: could not switch: {}", SDL_GetError());
+            }
+            enter_swallowed = true;
+            continue;
+        }
+        if (event.type == SDL_EVENT_KEY_UP && (event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER)) {
+            enter_swallowed = false;
         }
         // BB_TEXTURE_DUMP=1: F10 saves the textures of the next frame (user/texture_dump).
         if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_F10 && !event.key.repeat) {
@@ -734,6 +862,11 @@ bool WindowSDL::PollEvents() {
             if (mouse_captured || menu_drag) {
                 std::scoped_lock lock{mouse_mutex};
                 MouseReportAdd(event.motion.timestamp, event.motion.xrel, event.motion.yrel);
+                mouse_cum_x += event.motion.xrel;
+                mouse_cum_y += event.motion.yrel;
+                mouse_marks[mouse_mark_next] = {event.motion.timestamp, mouse_cum_x, mouse_cum_y};
+                mouse_mark_next = (mouse_mark_next + 1) % mouse_marks.size();
+                mouse_mark_count = std::min(mouse_mark_count + 1, mouse_marks.size());
             }
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
@@ -761,6 +894,7 @@ bool WindowSDL::PollEvents() {
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST: {
             window_focused = false;
+            enter_swallowed = false; // its key-up may go to another window
             std::scoped_lock lock{mouse_mutex};
             mouse_buttons = 0;
             break;
@@ -771,6 +905,11 @@ bool WindowSDL::PollEvents() {
             SDL_GetWindowSizeInPixels(window, &w, &h);
             width = w;
             height = h;
+            if (event.type == SDL_EVENT_WINDOW_RESIZED && event.window.data1 > 0 && event.window.data2 > 0 &&
+                !(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN)) {
+                windowed_w = event.window.data1;
+                windowed_h = event.window.data2;
+            }
             break;
         }
         case SDL_EVENT_QUIT:
@@ -780,6 +919,12 @@ bool WindowSDL::PollEvents() {
         default:
             break;
         }
+    }
+    // The window mode change (or another window holding the keys meanwhile) can swallow Enter's key-up:
+    // once neither Enter is held, the game gets Enter again.
+    if (enter_swallowed.load(std::memory_order_relaxed)) {
+        const bool* keys = SDL_GetKeyboardState(nullptr);
+        if (!keys || (!keys[SDL_SCANCODE_RETURN] && !keys[SDL_SCANCODE_KP_ENTER])) enter_swallowed = false;
     }
     return is_open;
 }

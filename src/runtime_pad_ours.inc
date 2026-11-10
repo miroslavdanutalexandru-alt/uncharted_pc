@@ -236,7 +236,7 @@ static void o_follow_camera(uint64_t camera, uint32_t dir_offset, uint32_t arc_o
     }
     if (dy!=0.0f && arc_offset) {
         float *arc=(float *)(uintptr_t)(camera+arc_offset);
-        const float pitch=o_arc_to_pitch(arc_table,*arc)-(input.mouse_invert_y ? -dy : dy)*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity;
+        const float pitch=o_arc_to_pitch(arc_table,*arc)-(input.mouse_invert_y ? -dy : dy)*input.mouse_vertical*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity;
         const float v=o_pitch_to_arc(arc_table,pitch);
         *arc=v<0.0f ? 0.0f : v>1.0f ? 1.0f : v;
     }
@@ -341,7 +341,7 @@ static int o_u2_mouse_turn(o_U2Turn *t, int queue, uint64_t camera, float *yaw, 
     o_camera_take(queue,&dx,&dy);
     if (!(o_u2_frame_dt()>0.0f)) return 0;
     const float k=MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity;
-    *yaw=dx*k; *pitch=(input.mouse_invert_y ? -dy : dy)*k;
+    *yaw=dx*k; *pitch=(input.mouse_invert_y ? -dy : dy)*input.mouse_vertical*k;
     t->frame_us=now; t->frame_camera=camera; t->frame_yaw=*yaw; t->frame_pitch=*pitch;
     return 1;
 }
@@ -566,7 +566,7 @@ static void o_cover_camera(float *dir, float *pitch, const float *limits) {
     }
     o_cover_view=o_heading_of(dir);
     if (dy!=0.0f && limits) {
-        float v=*pitch-(input.mouse_invert_y ? -dy : dy)*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity;
+        float v=*pitch-(input.mouse_invert_y ? -dy : dy)*input.mouse_vertical*MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity;
         if (v>limits[0]) v=limits[0];
         if (v<-limits[1]) v=-limits[1];
         *pitch=v;
@@ -689,7 +689,7 @@ static void o_raw_aim(const char *game, uint64_t controller, const RuntimeGuestR
     pop_us=now;
     if (dx!=0.0f || dy!=0.0f) {
         turned_yaw+=dx*k;
-        turned_pitch+=-(input.mouse_invert_y ? -dy : dy)*k;
+        turned_pitch+=-(input.mouse_invert_y ? -dy : dy)*input.mouse_vertical*k;
     }
     const float yaw=turned_yaw-given[slot].yaw, pitch=turned_pitch-given[slot].pitch;
     if (yaw!=0.0f || pitch!=0.0f) o_aim_turn(dir,yaw,pitch);
@@ -802,7 +802,7 @@ static void o_mouse_sticks(float *pad, const o_AimCurve *aim) {
         if (!aiming && o_gyro_on() && o_cover_hook_us && now-o_cover_hook_us<200000) dx=dy=0.0f; /* the cover camera too (a slow frame rate calls it rarely) */
         /* following through the joypad: the shortfall is made up within about a quarter second */
         const float extra=!aiming && following && !o_follow_direct ? o_follow_correction*4.0f : 0.0f;
-        const float ry=(input.mouse_invert_y ? -dy : dy)*scale;
+        const float ry=(input.mouse_invert_y ? -dy : dy)*input.mouse_vertical*scale;
         if (aiming) {
             x=o_stick_for_rate(&aim->h,dx*scale);
             y=o_stick_for_rate(&aim->v,ry);
@@ -885,7 +885,7 @@ static void o_mouse_block(PadData *d, int captured, float mdx, float mdy, uint64
             /* turn rate in degrees/s, smoothed over 12 ms (mouse reports arrive in bursts) */
             const float alpha=1.0f-SDL_expf(-dt/0.012f), scale=MOUSE_DEGREES_PER_PIXEL*input.mouse_sensitivity;
             mouse_vx+=alpha*(mdx/dt*scale-mouse_vx);
-            mouse_vy+=alpha*((input.mouse_invert_y ? -mdy : mdy)/dt*scale-mouse_vy);
+            mouse_vy+=alpha*((input.mouse_invert_y ? -mdy : mdy)*input.mouse_vertical/dt*scale-mouse_vy);
             if (mdx==0 && mouse_vx>-1.0f && mouse_vx<1.0f) mouse_vx=0;
             if (mdy==0 && mouse_vy>-1.0f && mouse_vy<1.0f) mouse_vy=0;
         }

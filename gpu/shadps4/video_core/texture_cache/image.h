@@ -80,6 +80,8 @@ struct UniqueImage {
     /// bbport: the collector's pressure verdict of its latest pass; Recycle() keeps nothing
     /// while it holds.
     static void SetMemoryPressure(bool pressure);
+    /// bbport (BB_VRAM_STATS): bytes of the images kept for recycling.
+    static u64 RecycledBytes();
 
     /// bbport: Create() calls on this thread may take a recycled image. Only for images whose
     /// contents are overwritten before use: a recycled one holds its old contents.
@@ -222,6 +224,16 @@ public:
     boost::container::static_vector<u64, 16> mip_hashes{};
     u64 lru_id{};
     u64 hash{};
+    /// bbport: pages of a GPU-written image the CPU faulted on since its last refresh, with
+    /// hashes of their contents from before the write (TextureCache::InvalidateMemory).
+    /// RefreshImage compares these pages instead of hashing every mip level; whole_check_needed
+    /// when a write came another way or too many pages were written.
+    boost::container::small_vector<std::pair<VAddr, u64>, 4> cpu_write_pages;
+    bool whole_check_needed = false;
+    /// bbport: noted pages whose write watch this image dropped on its own (the rest of the image
+    /// stays watched, so writes to other pages fault and are noted too). TextureCache::
+    /// RestoreWatchHoles adds the watches back before the tracked range changes.
+    boost::container::small_vector<VAddr, 8> watch_holes;
 
 private:
     static Common::IncrementalIdProvider<u64> global_image_uid;

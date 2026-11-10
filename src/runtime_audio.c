@@ -8,6 +8,7 @@
  * ports only follow the clock. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "gpu/bbgpu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,10 +73,11 @@ static void audio_note(const char *format, ...) {
     fflush(stdout);
 }
 static pthread_mutex_t sdl_lock=PTHREAD_MUTEX_INITIALIZER; /* device queries vs. the driver switch; after table_lock */
-/* The speaker layout the games are told (sceAudioOutGetPortState: channel) and that 8-channel
- * ports are mixed down to here: 2, 6 (5.1) or 8 (7.1). BB_SPEAKERS = auto (the default
- * output device's channel count; Windows' speaker setup picks it), stereo/2, 5.1/6, 7.1/8.
- * A device that reports no channels (WASAPI cannot read the format of some sound cards) counts as stereo. */
+/* From drakolordx7's change in the upstream port (a50d3ff8, PR #392): the speaker layout the games are told
+ * (sceAudioOutGetPortState: channel) and that 8-channel ports are mixed down to here: 2, 6 (5.1) or 8 (7.1).
+ * BB_SPEAKERS = auto (the default output device's channel count; Windows' speaker setup picks it), stereo/2,
+ * 5.1/6, 7.1/8. A device that reports no channels (WASAPI cannot read the format of some sound cards) counts
+ * as stereo. */
 static int speaker_count(void) {
     static int count;
     pthread_mutex_lock(&sdl_lock);
@@ -222,8 +224,9 @@ static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_
     p->sample_bytes=p->is_float ? 4 : 2; p->frames=(int)length; p->std_layout=format>=6;
     for (int c=0;c<8;++c) p->volume[c]=VOLUME_0DB;
     if (sdl_audio()) {
-        /* A stereo-only game mix leaves the surround channels empty: SDL's own 7.1 to stereo
-           downmix scales the front pair by about 0.3 (far too quiet), so fold here instead. */
+        /* The game mixes for the layout it is told (speaker_count). A stereo-only mix leaves the surround
+           channels empty: SDL's own 7.1 to stereo downmix scales the front pair by about 0.3 (far too quiet),
+           so fewer speakers than 7.1 are folded here instead. */
         p->out_channels = p->channels==8 ? speaker_count() : p->channels;
         SDL_AudioSpec spec={p->is_float ? SDL_AUDIO_F32 : SDL_AUDIO_S16, p->out_channels, 48000};
         p->stream=open_stream(id,&spec);
@@ -258,9 +261,23 @@ static ABI int32_t audio_close(int32_t handle) {
     pthread_mutex_unlock(&table_lock);
     return p ? 0 : error;
 }
+/* bbport: the game's sound while the shader preparation page shows (BB_PREP_AUDIO): 'a' audible (default: the page
+ * keeps to half the threads, or the music stuttered); experiments: 'm' mute (it plays on silently and is heard from
+ * where it got to), 'p' pause (the output call waits until the page closes; U3 then asserted in DestroyMutex,
+ * 0x80020010: a lock still held by the waiting sound thread). vk_pipeline_serialization.cpp reads the same switch for
+ * the thread count. */
+static char prep_audio_mode(void) {
+    static char mode;
+    if (!mode) { const char *e=getenv("BB_PREP_AUDIO"); mode=e && (e[0]=='m' || e[0]=='p') ? e[0] : 'a'; }
+    return mode;
+}
 /* `pace`: wait for this port's next period. sceAudioOutOutputs waits once for all its ports. */
 static int32_t output_port(int32_t handle, const void *data, int pace) {
     int32_t error=0;
+    if (prep_audio_mode()=='p') {
+        while (bbgpu_preparation_screen()) SDL_Delay(10);
+    }
+    runtime_freeze_point();
     pthread_mutex_lock(&table_lock);
     Port *p=port_of(handle,&error);
     pthread_mutex_unlock(&table_lock);
@@ -272,7 +289,9 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
         /* Apply per-channel volume and map PS4 8ch (L R C LFE SL SR BL BR) to SDL 7.1 order. */
         unsigned char converted[2048*8*4];
         static const int remap[8]={0,1,2,3,6,7,4,5};
-        for (size_t f=0;f<(size_t)p->frames;++f) for (int c=0;c<p->channels;++c) {
+        /* No SDL stream (timer sink, BB_AUDIO=none) and no dump: nothing takes the samples. */
+        const int wanted=p->stream || p->dump;
+        if (wanted) for (size_t f=0;f<(size_t)p->frames;++f) for (int c=0;c<p->channels;++c) {
             int target=p->channels==8 && !p->std_layout ? remap[c] : c;
             size_t from=f*(size_t)p->channels+(size_t)c, to=f*(size_t)p->channels+(size_t)target;
             float gain=(float)p->volume[c]/VOLUME_0DB;
@@ -286,7 +305,7 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
         const unsigned char *queue_data=converted;
         size_t queue_bytes=bytes;
         unsigned char folded[2048*6*4];
-        if (p->channels==8 && p->out_channels<8) {
+        if (p->stream && p->channels==8 && p->out_channels>0 && p->out_channels<8) {
             const int n=p->out_channels;
             for (size_t f=0;f<(size_t)p->frames;++f) {
                 float s[8], o[6];
@@ -333,8 +352,8 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
             /* The device drains the queue in quanta (21 ms on PipeWire), so the level
                is a sawtooth: its minimum over ~32 buffers is what gets controlled. */
             int qb=(int)queue_bytes, low=2*qb, queued=SDL_GetAudioStreamQueued(p->stream);
+            static const unsigned char silence[2048*8*4];
             if (queued<qb) {
-                static const unsigned char silence[2048*8*4];
                 SDL_PutAudioStreamData(p->stream,silence,low-queued<qb ? low-queued : qb);
                 queued=low;
             }
@@ -344,7 +363,10 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
                 p->window_count=0;
             }
             p->next_deadline_ns+=(uint64_t)p->adjust_ns;
-            SDL_PutAudioStreamData(p->stream,queue_data,qb);
+            /* BB_PREP_AUDIO=mute: silent while the preparation page shows; the game's output goes on at its pace,
+             * only its samples are replaced. */
+            const int silent=prep_audio_mode()=='m' && bbgpu_preparation_screen() && qb<=(int)sizeof(silence);
+            SDL_PutAudioStreamData(p->stream,silent ? (const void *)silence : queue_data,qb);
         }
         ++buffers_out;
     }

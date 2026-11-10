@@ -7,6 +7,7 @@
 #include "bbport_nan_guard.h"
 #include "bbport_game_size.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
+#include "shader_recompiler/cta_split.h"
 #include "shader_recompiler/ir/attribute.h"
 #include "shader_recompiler/ir/microinstruction.h"
 #include "shader_recompiler/ir/patch.h"
@@ -49,6 +50,13 @@ static std::pair<Id, bool> OutputAttrComponentType(EmitContext& ctx, IR::Attribu
 }
 
 Id EmitGetUserData(EmitContext& ctx, IR::ScalarReg reg) {
+    if (Sirit::ValidId(ctx.batch_ud_base)) {
+        // Native batch: this workgroup's object's user data (DefineBufferProperties).
+        const Id ud_reg{ctx.EmitFlatbufferLoadRaw(ctx.OpIAdd(
+            ctx.U32[1], ctx.batch_ud_base, ctx.ConstU32(ctx.info.ud_mask.Index(reg))))};
+        ctx.Name(ud_reg, fmt::format("ud_{}", u32(reg)));
+        return ud_reg;
+    }
     const u32 index = ctx.binding.user_data + ctx.info.ud_mask.Index(reg);
     const u32 half = PushData::UdRegsIndex + (index >> 2);
     const Id ud_ptr{ctx.OpAccessChain(ctx.TypePointer(spv::StorageClass::PushConstant, ctx.U32[1]),
@@ -63,8 +71,10 @@ Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset) {
     const u32 flatbuf_off_dw = inst->Flags<u32>();
     if (flatbuf_off_dw & ReadConstWindowFlag) {
         // bbport: the lane's dword of the block's window (ReadConstWindowFlag)
-        const Id index =
-            ctx.OpUMin(ctx.U32[1], offset, ctx.ConstU32(ReadConstWindowDwords - 1));
+        const u32 dwords = (flatbuf_off_dw & ReadConstSmallWindowFlag)
+                               ? ReadConstSmallWindowDwords
+                               : ReadConstWindowDwords();
+        const Id index = ctx.OpUMin(ctx.U32[1], offset, ctx.ConstU32(dwords - 1));
         return ctx.EmitFlatbufferLoad(
             ctx.OpIAdd(ctx.U32[1], ctx.ConstU32(flatbuf_off_dw & 0xFFFFu), index));
     }
@@ -248,21 +258,40 @@ Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, u32 comp) {
     case IR::Attribute::WorkgroupIndex:
         return ctx.workgroup_index_id;
     case IR::Attribute::WorkgroupId: {
-        const Id id =
-            ctx.OpCompositeExtract(ctx.U32[1], ctx.OpLoad(ctx.U32[3], ctx.workgroup_id), comp);
-        // bbport: split workgroups (WorkgroupSplit): guest workgroup = host workgroup / split.
-        if (ctx.workgroup_split > 1 && comp == 0) {
-            return ctx.OpUDiv(ctx.U32[1], id, ctx.ConstU32(ctx.workgroup_split));
+        if (ctx.profile.batched_compute && comp == 0) {
+            return ctx.u32_zero_value; // native batch: every object is one workgroup
         }
-        return id;
+        const Id wg =
+            ctx.OpCompositeExtract(ctx.U32[1], ctx.OpLoad(ctx.U32[3], ctx.workgroup_id), comp);
+        // bbport (Umar-Qayyum-dev): split workgroups (WorkgroupSplit): guest workgroup = host workgroup / split.
+        if (ctx.workgroup_split > 1 && comp == 0) {
+            return ctx.OpUDiv(ctx.U32[1], wg, ctx.ConstU32(ctx.workgroup_split));
+        }
+        if (ctx.workgroup_split > 1 || !Shader::IsSplitCtaProgram(ctx.info.pgm_hash) || comp != 0) {
+            return wg;
+        }
+        // bbport: physical groups 2n and 2n+1 are the two halves of logical group n.
+        return ctx.OpShiftRightLogical(ctx.U32[1], wg, ctx.ConstU32(1u));
     }
     case IR::Attribute::LocalInvocationId: {
-        const Id id = ctx.OpCompositeExtract(
-            ctx.U32[1], ctx.OpLoad(ctx.U32[3], ctx.local_invocation_id), comp);
+        const Id lid =
+            ctx.OpCompositeExtract(ctx.U32[1], ctx.OpLoad(ctx.U32[3], ctx.local_invocation_id),
+                                   comp);
         if (ctx.workgroup_split > 1 && comp == 0) {
-            return SplitLocalInvocation(ctx, id);
+            return SplitLocalInvocation(ctx, lid);
         }
-        return id;
+        if (ctx.workgroup_split > 1 || !Shader::IsSplitCtaProgram(ctx.info.pgm_hash) || comp != 0) {
+            return lid;
+        }
+        // bbport: the second physical group of a logical group continues at local index 512, so
+        // the shader's own wg*1024 + lid arithmetic still yields the same global index.
+        const Id wg =
+            ctx.OpCompositeExtract(ctx.U32[1], ctx.OpLoad(ctx.U32[3], ctx.workgroup_id), 0);
+        const Id half = ctx.OpBitwiseAnd(ctx.U32[1], wg, ctx.ConstU32(1u));
+        return ctx.OpIAdd(
+            ctx.U32[1], lid,
+            ctx.OpIMul(ctx.U32[1], half,
+                       ctx.ConstU32(ctx.runtime_info.hw.cs.workgroup_size[0] / 2)));
     }
     case IR::Attribute::LocalInvocationIndex: {
         const Id index = ctx.OpLoad(ctx.U32[1], ctx.local_invocation_index);

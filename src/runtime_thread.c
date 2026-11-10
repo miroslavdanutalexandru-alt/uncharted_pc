@@ -59,6 +59,34 @@ static ThreadAttr *attributes;
 static GuestThread *threads;
 static _Thread_local GuestThread *current;
 static _Thread_local int32_t guest_errno;
+/* runtime_freeze_point (runtime.h): the game's own threads (created by it, and the main thread) stop there while the
+ * flag is set; host threads that only call guest callbacks (decoders, GPU interrupts) never do. */
+static _Thread_local int freezable;
+volatile int runtime_freeze_flag;
+static pthread_mutex_t freeze_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t freeze_cv=PTHREAD_COND_INITIALIZER;
+void runtime_freeze_wait(void) {
+    if (!freezable) return;
+    pthread_mutex_lock(&freeze_lock);
+    while (runtime_freeze_flag) pthread_cond_wait(&freeze_cv,&freeze_lock);
+    pthread_mutex_unlock(&freeze_lock);
+}
+void runtime_guest_clock_pause(int on); /* runtime_kernel.c */
+void runtime_freeze_guest(int on) {
+    static int enabled=-1;
+    if (enabled<0) { const char *e=getenv("BB_PREP_FREEZE"); enabled=!(e && e[0]=='0'); }
+    if (!enabled) return;
+    pthread_mutex_lock(&freeze_lock);
+    /* The game's clocks stop with its threads, so it resumes as if no time passed (the hold freezes a running game).
+     * They start again before the threads are released, so a woken thread never reads a stopped clock. */
+    if (!on) runtime_guest_clock_pause(0);
+    runtime_freeze_flag=on;
+    if (on) runtime_guest_clock_pause(1);
+    if (!on) pthread_cond_broadcast(&freeze_cv);
+    pthread_mutex_unlock(&freeze_lock);
+    printf("Runtime: game threads %s (shader preparation page)\n",on ? "frozen" : "resumed");
+    fflush(stdout);
+}
 static void apply_affinity(GuestThread *t,int current_thread);
 static void apply_priority(GuestThread *t,int current_thread);
 static const unsigned char *tls_template;
@@ -137,9 +165,12 @@ void runtime_thread_attach_host(const char *name) {
     snprintf(t->name,sizeof(t->name),"%s",name ? name : "host");
 }
 const char *runtime_thread_name_here(void) { return current ? current->name : NULL; }
+static void set_host_name(const char *name);
 void runtime_thread_attach_main(void) {
     GuestThread *t=runtime_thread_current();
+    freezable=1;
     snprintf(t->name,sizeof(t->name),"main");
+    set_host_name(t->name);
 }
 static GuestThread *find_thread(void *handle) {
     GuestThread *found=NULL;
@@ -257,6 +288,13 @@ static void set_host_name(const char *name) {
     char host[16]={0};
     memcpy(host,name,strnlen(name,sizeof(host)-1));
     pthread_setname_np(pthread_self(),host);
+#ifdef _WIN32
+    /* The Windows thread description, "g:<name>": profilers and BB_SAMPLE_THREADS=g: find the
+     * game's threads by it. */
+    wchar_t wide[48]=L"g:";
+    for (size_t i=0;name[i] && i+3<sizeof(wide)/sizeof(wide[0]);++i) wide[i+2]=(wchar_t)(unsigned char)name[i];
+    SetThreadDescription(GetCurrentThread(),wide);
+#endif
 }
 #ifdef _WIN32
 #define exit_setjmp(t) bb_setjmp((t)->exit_jump)
@@ -295,6 +333,7 @@ static void *host_start(void *p) {
     runtime_orbis_fpu();
     GuestThread *t=p;
     attach(t);
+    freezable=1;
     set_host_name(t->name);
     runtime_set_guest_fpu();
     if (t->attr.prio!=DEFAULT_PRIO) apply_priority(t,1);
@@ -367,7 +406,7 @@ static ABI __attribute__((noreturn)) void thread_exit(void *value) {
     /* No host unwinder: guest frames have no registered FDEs. */
     exit_longjmp(t);
 }
-static ABI int32_t thread_yield(void) { sched_yield(); return 0; }
+static ABI int32_t thread_yield(void) { runtime_freeze_point(); sched_yield(); return 0; }
 static ABI int32_t thread_get_prio(GuestThread *t,int *prio) {
     if (!find_thread(t)) return ERR(3);
     if (!prio) return ERR(22);

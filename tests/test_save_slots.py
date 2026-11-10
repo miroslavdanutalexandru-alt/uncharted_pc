@@ -1,6 +1,5 @@
 """Save slots (launcher/uncharted_slots.py): migration, swaps, store-back, recovery, slot management."""
 from paths import ROOT
-import importlib.util
 import io
 import os
 from pathlib import Path
@@ -48,13 +47,6 @@ def usr(user, name, title=TITLE):
 def slot_usr(user, game, slot_id, name, title=TITLE):
     path = slots.slots_root(user) / game / slot_id / 'data' / 'savedata' / '1' / title / name / 'USR-DATA'
     return path.read_bytes() if path.exists() else None
-
-
-def load_launcher():
-    spec = importlib.util.spec_from_file_location('uncharted_launcher_slots', ROOT / 'launcher/uncharted_launcher.py')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 class SaveSlotTests(unittest.TestCase):
@@ -514,65 +506,6 @@ class SaveSlotTests(unittest.TestCase):
             slots.duplicate_slot(self.user, 'u1', 'main', 'Hauptslot', shown=shown)
         self.assertEqual(slots.rename_slot(self.user, 'u1', other, 'Other', shown=shown), 'Other')   # itself is fine
         self.assertTrue(slots.create_slot(self.user, 'u1', 'Hauptslot'))   # no translation in play: fine
-
-    def test_the_launcher_names_the_slots_a_restore_replaces(self):
-        launcher = load_launcher()
-        other = slots.create_slot(self.user, 'u1', 'Crushing run')
-        cls = launcher.Launcher
-        fake = mock.Mock()
-        fake.slot_list = lambda game: slots.list_slots(self.user, game)
-        fake.active_slot = lambda game, found: other if game == 'u1' else next(s['id'] for s in found if s['in_place'])
-        fake.slot_name = lambda slot: cls.slot_name(fake, slot)
-        self.assertEqual(cls.restore_replaces(fake, {'format': saves.FORMAT, 'game': 'u1'}),
-                         "Drake's Fortune: Crushing run")
-        both = cls.restore_replaces(fake, {'format': saves.FORMAT, 'game': 'all'})
-        self.assertTrue(both.startswith("Drake's Fortune: Crushing run, Among Thieves: Main"))
-        self.assertEqual(cls.restore_replaces(fake, {'format': saves.FORMAT, 'game': 'shared'}), '')
-
-    # ---- the launcher's launch paths -------------------------------------------------------------
-    def test_empty_slot_launch_path_and_store_back(self):
-        launcher = load_launcher()
-        fresh = slots.create_slot(self.user, 'u1', 'Fresh')
-        settings = {**launcher.APP_DEFAULTS, 'user_dir': str(self.user), 'start': 'u1', 'auto_backup': False,
-                    'save_slots': {'u1': fresh}}
-        user = self.user
-
-        class FakeGame:
-            """Stands in for run.py: no game starts; it 'saves' a new campaign when it ends."""
-            def __init__(self, *_args, **_kwargs):
-                assert usr(user, 'SAVEDATA010') is None   # the empty slot is in place
-                assert usr(user, 'SAVEDATA01P') == b'u1-profile'
-                self.stdout = io.BytesIO(b'game output\n')
-
-            def wait(self):
-                make_save(user, 'SAVEDATA010', b'u1-fresh-campaign', 'Campaign 1% Complete')
-                return 0
-        with mock.patch.object(launcher, 'game_environment', return_value={}), \
-                mock.patch.object(launcher.uncharted_saves, 'game_process_running', return_value=False), \
-                mock.patch.object(launcher.subprocess, 'Popen', FakeGame), \
-                mock.patch.object(launcher, 'attach_stdio'):
-            self.assertEqual(launcher.play_without_window(settings), 0)
-        self.assertEqual(slot_usr(self.user, 'u1', fresh, 'SAVEDATA010'), b'u1-fresh-campaign')
-        self.assertEqual(slot_usr(self.user, 'u1', 'main', 'SAVEDATA010'), b'u1-main')
-        found = self.names('u1')
-        self.assertTrue(found[fresh]['last_played'])
-        self.assertFalse(found['main']['last_played'])
-        log = (self.user / 'last_run.log').read_text(encoding='utf-8')
-        self.assertIn(f'Save slot swapped in: u1 {fresh}\ngame output\nSave stored in slot: u1 {fresh}\n', log)
-
-    def test_launch_path_refuses_a_swap_while_a_game_runs(self):
-        launcher = load_launcher()
-        other = slots.create_slot(self.user, 'u1', 'Other')
-        settings = {**launcher.APP_DEFAULTS, 'user_dir': str(self.user), 'start': 'u1', 'auto_backup': False,
-                    'save_slots': {'u1': other}}
-        popen = mock.Mock()
-        with mock.patch.object(launcher, 'game_environment', return_value={}), \
-                mock.patch.object(launcher.uncharted_saves, 'game_process_running', return_value=True), \
-                mock.patch.object(launcher.subprocess, 'Popen', popen), \
-                mock.patch.object(launcher, 'attach_stdio'), mock.patch.object(launcher.sys, 'stderr', io.StringIO()):
-            self.assertEqual(launcher.play_without_window(settings), 1)
-        popen.assert_not_called()
-        self.assertEqual(usr(self.user, 'SAVEDATA010'), b'u1-main')
 
 
 if __name__ == '__main__':

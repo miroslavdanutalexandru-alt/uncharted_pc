@@ -4,7 +4,15 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
+#include <atomic>
+
+#include <mutex>
+#include <unordered_map>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <boost/container/flat_map.hpp>
 #include <queue>
 #include <xbyak/xbyak.h>
@@ -35,6 +43,26 @@ static Xbyak::CodeGenerator g_srt_codegen(32_MB);
 // bbport: shaders are translated on several threads; the walker code buffer is shared.
 static std::mutex g_srt_mutex;
 static const u8* g_srt_codegen_start = nullptr;
+// bbport: identical walkers share one copy of their code. Every cached shader registers its walker at each start and
+// the buffer is fixed: a large cache (or a long session) filled it and the next translation threw "code is too big".
+// Many permutations share a table layout, so most walkers are byte-identical. Guarded by g_srt_mutex.
+static std::unordered_multimap<size_t, std::pair<const u8*, size_t>> g_srt_walkers;
+
+static const u8* FindWalker(const u8* code, size_t size) {
+    const size_t key = std::hash<std::string_view>{}({reinterpret_cast<const char*>(code), size});
+    const auto [first, last] = g_srt_walkers.equal_range(key);
+    for (auto it = first; it != last; ++it) {
+        if (it->second.second == size && std::memcmp(it->second.first, code, size) == 0) {
+            return it->second.first;
+        }
+    }
+    return nullptr;
+}
+
+static void KeepWalker(const u8* code, size_t size) {
+    const size_t key = std::hash<std::string_view>{}({reinterpret_cast<const char*>(code), size});
+    g_srt_walkers.emplace(key, std::make_pair(code, size));
+}
 
 namespace {
 static bool SrtWalkerSignalHandler(void* context, void* fault_address);
@@ -82,9 +110,13 @@ PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size) {
     RegisterSrtWalkerFaultHandler();
     SuspendFaultRecovery no_recovery;
     std::scoped_lock lock{g_srt_mutex};
+    if (const u8* existing = FindWalker(ptr, size)) {
+        return (PFN_SrtWalker)existing;
+    }
     const auto func_addr = (PFN_SrtWalker)g_srt_codegen.getCurr();
     g_srt_codegen.db(ptr, size);
     g_srt_codegen.ready();
+    KeepWalker(reinterpret_cast<const u8*>(func_addr), size);
     return func_addr;
 }
 
@@ -165,6 +197,31 @@ static bool SrtWalkerSignalHandler(void* context, void* fault_address) {
            operands[1].type == ZYDIS_OPERAND_TYPE_MEMORY);
 
     size_t len = instruction.length;
+#ifdef _WIN32
+    // bbport: this read only yields zero: the walker is left as it is (patched, it read zero for
+    // every later draw of the shader too, whose pointers are fine).
+    {
+        auto* record = reinterpret_cast<EXCEPTION_POINTERS*>(context)->ContextRecord;
+        switch (operands[0].reg.value) {
+        case ZYDIS_REGISTER_RDI:
+            record->Rdi = 0;
+            break;
+        case ZYDIS_REGISTER_R10D:
+            record->R10 = 0;
+            break;
+        default:
+            UNREACHABLE_MSG("Unsupported register for SRT walker fault");
+            return false;
+        }
+        record->Rip += len;
+        static std::atomic<u32> reports{0};
+        if (reports.fetch_add(1, std::memory_order_relaxed) < 16) {
+            LOG_WARNING(Render_Recompiler, "SRT walker read at {} skipped, fault address {}", code,
+                        fault_address);
+        }
+        return true;
+    }
+#endif
     const size_t patch_size = 3;
     u8* code_patch = const_cast<u8*>(reinterpret_cast<const u8*>(code));
 
@@ -251,6 +308,10 @@ struct PassInfo {
 
     // Bumped during codegen to assign offsets to readconsts
     u16 dst_off_dw;
+    // bbport: dwords of a ReadConst window: ReadConstWindowDwords() in compute shaders (U2's tiled
+    // lighting reads up to 128 lights through one), the small size in graphics stages, where the
+    // copy goes with every draw and the large one cost ~4% in U3's Cartagena square.
+    u32 window_dwords = ReadConstSmallWindowDwords;
 
     PtrUserList* GetUsesAsPointer(IR::Inst* inst) {
         auto it = pointer_uses.find(inst);
@@ -684,7 +745,8 @@ static bool ComputeOffset(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& p
     }
 }
 
-static inline bool PushPtr(Xbyak::CodeGenerator& c, PassInfo& pass_info, const IR::Value& off_dw) {
+static inline bool PushPtr(Xbyak::CodeGenerator& c, PassInfo& pass_info, const IR::Value& off_dw,
+                           u32 read_bytes) {
     c.push(rdi);
     if (off_dw.IsImmediate()) {
         c.mov(rdi, ptr[rdi + (off_dw.U32() << 2)]);
@@ -696,6 +758,26 @@ static inline bool PushPtr(Xbyak::CodeGenerator& c, PassInfo& pass_info, const I
     }
     c.mov(r10, 0xFFFFFFFFFFFFULL);
     c.and_(rdi, r10);
+#ifdef _WIN32
+    // bbport: the table and the bytes read there into the thread's SrtReadLog, if one is set.
+    Xbyak::Label no_log, full;
+    for (const u8 byte : {0x65, 0x4C, 0x8B, 0x14, 0x25, 0x28, 0x00, 0x00, 0x00}) {
+        c.db(byte); // mov r10, gs:[0x28]
+    }
+    c.test(r10, r10);
+    c.jz(no_log);
+    c.push(rax);
+    c.mov(eax, dword[r10]);
+    c.cmp(eax, SrtReadLogCapacity);
+    c.jae(full);
+    c.inc(dword[r10]);
+    c.shl(eax, 4);
+    c.mov(qword[r10 + rax + 8], rdi);
+    c.mov(qword[r10 + rax + 16], read_bytes);
+    c.L(full);
+    c.pop(rax);
+    c.L(no_log);
+#endif
     return true;
 }
 
@@ -711,12 +793,22 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
         return;
     }
 
-    if (!PushPtr(c, pass_info, off_dw)) {
+    PassInfo::PtrUserList* use_list = pass_info.GetUsesAsPointer(subtree);
+    ASSERT(use_list);
+    // The bytes of this table the walk reads: pointers are two dwords, offsets that are not
+    // immediates read within the window.
+    u32 read_dw = 0;
+    for (const auto& [src_off_dw, use] : *use_list) {
+        if (src_off_dw.IsImmediate()) {
+            read_dw = std::max(read_dw, src_off_dw.U32() + (pass_info.GetUsesAsPointer(use) ? 2 : 1));
+        } else {
+            read_dw = std::max(read_dw, pass_info.window_dwords);
+        }
+    }
+    if (!PushPtr(c, pass_info, off_dw, read_dw * 4)) {
         LOG_ERROR(Render_Recompiler, "Failed to compute offset for SRT walker");
         return;
     }
-    PassInfo::PtrUserList* use_list = pass_info.GetUsesAsPointer(subtree);
-    ASSERT(use_list);
 
     // First copy all the src data from this tree level
     // That way, all data that was contiguous in the guest SRT is also contiguous in the
@@ -750,16 +842,20 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
         pass_info.dst_off_dw++;
     }
     // bbport: reads at offsets that vary per lane share a copy of the block's first
-    // ReadConstWindowDwords dwords (ReadConstWindowFlag).
+    // ReadConstWindowDwords() dwords (ReadConstWindowFlag). Flat buffer offsets are 16-bit: a
+    // window that would not leave room for the rest gets the small size (and its flag).
     if (!windowed.empty()) {
         const u32 start = pass_info.dst_off_dw;
-        for (u32 i = 0; i < ReadConstWindowDwords; ++i) {
+        const bool fits = start + pass_info.window_dwords + 4096u <= 0xFFFFu;
+        const u32 dwords = fits ? pass_info.window_dwords : ReadConstSmallWindowDwords;
+        for (u32 i = 0; i < dwords; ++i) {
             c.mov(r10d, ptr[rdi + (i << 2)]);
             c.mov(ptr[rsi + ((start + i) << 2)], r10d);
         }
-        pass_info.dst_off_dw += ReadConstWindowDwords;
+        pass_info.dst_off_dw += dwords;
         for (IR::Inst* use : windowed) {
-            use->SetFlags<u32>(start | ReadConstWindowFlag);
+            use->SetFlags<u32>(start | ReadConstWindowFlag |
+                               (dwords == ReadConstWindowDwords() ? 0u : ReadConstSmallWindowFlag));
         }
     }
 
@@ -798,6 +894,14 @@ static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
 
     info.srt_info.walker_func_size =
         c.getCurr() - reinterpret_cast<const u8*>(info.srt_info.walker_func);
+    // The same code emitted before: that copy is used and this one given back.
+    const auto* emitted = reinterpret_cast<const u8*>(info.srt_info.walker_func);
+    if (const u8* existing = FindWalker(emitted, info.srt_info.walker_func_size)) {
+        c.setSize(emitted - c.getCode());
+        info.srt_info.walker_func = reinterpret_cast<PFN_SrtWalker>(const_cast<u8*>(existing));
+    } else {
+        KeepWalker(emitted, info.srt_info.walker_func_size);
+    }
 
     if (EmulatorSettings.IsDumpShaders()) {
         DumpSrtProgram(info, reinterpret_cast<const u8*>(info.srt_info.walker_func),
@@ -882,6 +986,9 @@ void SimplifyReadConstAddressAdd(IR::Inst& inst) {
 void FlattenExtendedUserdataPass(IR::Program& program) {
     auto& post_order = program.post_order_blocks;
     PassInfo pass_info;
+    if (program.info.hw_stage == HwStage::Compute) {
+        pass_info.window_dwords = ReadConstWindowDwords();
+    }
 
     // traverse at end and assign offsets to duplicate readconsts, using
     // vn_to_inst as the source

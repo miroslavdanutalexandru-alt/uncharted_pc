@@ -33,6 +33,7 @@ static uint64_t pool_size_bytes(void) {
         uint64_t mb = env ? strtoull(env, NULL, 10) : 0;
         if (mb < 5056 || mb > 16384) mb = 5056;
         size = mb * 1024 * 1024;
+        printf("Direct memory: %llu MiB\n", (unsigned long long)mb);
     }
     return size;
 }
@@ -70,11 +71,32 @@ static pthread_rwlock_t lock=PTHREAD_RWLOCK_INITIALIZER;
 static __thread unsigned exclusive_depth;
 /* Odd while a writer holds the lock; readers' region caches are valid for one even value. */
 static uint64_t table_generation;
-static void write_lock(void) {
-    if (!exclusive_depth++) { pthread_rwlock_wrlock(&lock); __atomic_add_fetch(&table_generation,1,__ATOMIC_ACQ_REL); }
+/* BB_WLOCK_LOG=1 (diagnosis, U2 train flicker 2026-11-02): each outermost write lock is printed with the code that
+ * took it and how long it was held (first 4000). */
+static int wlock_log(void) {
+    static int value=-1;
+    if (value<0) { const char *v=getenv("BB_WLOCK_LOG"); value=v && v[0]=='1'; }
+    return value;
 }
-static void write_unlock(void) {
-    if (!--exclusive_depth) { __atomic_add_fetch(&table_generation,1,__ATOMIC_RELEASE); pthread_rwlock_unlock(&lock); }
+static __thread void *wlock_caller;
+static __thread uint64_t wlock_since;
+static uint64_t wlock_now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (uint64_t)t.tv_sec*1000000u+(uint64_t)t.tv_nsec/1000u; }
+static __attribute__((noinline)) void write_lock(void) {
+    if (!exclusive_depth++) {
+        pthread_rwlock_wrlock(&lock); __atomic_add_fetch(&table_generation,1,__ATOMIC_ACQ_REL);
+        if (wlock_log()) { wlock_caller=__builtin_return_address(0); wlock_since=wlock_now_us(); }
+    }
+}
+static __attribute__((noinline)) void write_unlock(void) {
+    if (!--exclusive_depth) {
+        if (wlock_log()) {
+            static long printed;
+            const uint64_t held=wlock_now_us()-wlock_since;
+            if (__atomic_add_fetch(&printed,1,__ATOMIC_RELAXED)<=4000)
+                printf("Write lock: %p held %" PRIu64 " us (at %" PRIu64 " ms)\n",wlock_caller,held,wlock_since/1000u);
+        }
+        __atomic_add_fetch(&table_generation,1,__ATOMIC_RELEASE); pthread_rwlock_unlock(&lock);
+    }
 }
 static void read_lock(void) { if (!exclusive_depth) pthread_rwlock_rdlock(&lock); }
 static void read_unlock(void) { if (!exclusive_depth) pthread_rwlock_unlock(&lock); }
@@ -208,26 +230,76 @@ static size_t save_protections(uintptr_t start, uintptr_t end, ProtRun **runs, s
 /* A partial map/unmap of a view (below) unmaps the whole view and maps the untouched pages back:
  * for that moment other threads (guest threads, GPU copy threads, draw preparation) found pages
  * missing that were never unmapped (a fatal fault). Faults inside the window wait for the carve
- * to end and retry (runtime_memory_wait_carve, from the fault handler). The pages come back
+ * to end and retry (runtime_memory_carve_retry, from the fault handler). The pages come back
  * writable (a view can't be raised above the protection it was mapped with: read-only first
  * stopped the game at the first partial unmap) and get their saved protections, GPU write
  * tracking included, right after each side is mapped: a write in that short gap is still not
  * tracked. Carves run under the write lock, so one at a time. */
 static volatile uintptr_t carve_lo, carve_hi;
 static volatile DWORD carve_thread;
-static volatile LONG carve_active;
-int runtime_memory_wait_carve(uintptr_t address) {
-    if (!InterlockedCompareExchange(&carve_active,0,0)) return 0;
-    if (address<carve_lo || address>=carve_hi || GetCurrentThreadId()==carve_thread) return 0;
-    while (InterlockedCompareExchange(&carve_active,0,0)) YieldProcessor();
+/* Odd while a carve runs (bumped after carve_lo/hi are set, and again at the end). A fault raised
+ * inside a carve can reach the handler just after the carve ended (exception dispatch takes
+ * microseconds); it must be retried too, not reported as fatal (code review 2026-11-04), so the
+ * last finished carve's range is kept in done_lo/hi (written only while carve_seq is odd). */
+static volatile LONG carve_seq;
+static volatile uintptr_t done_lo, done_hi;
+static __thread uintptr_t retried_page; static __thread LONG retried_seq;
+static int page_allows(uintptr_t address, int access) {
+    MEMORY_BASIC_INFORMATION m;
+    if (!VirtualQuery((void *)address,&m,sizeof(m)) || m.State!=MEM_COMMIT || (m.Protect & (PAGE_GUARD|PAGE_NOACCESS))) return 0;
+    const DWORD p=m.Protect&0xff;
+    if (access==1) return p==PAGE_READWRITE || p==PAGE_WRITECOPY || p==PAGE_EXECUTE_READWRITE || p==PAGE_EXECUTE_WRITECOPY;
+    if (access==8) return p==PAGE_EXECUTE || p==PAGE_EXECUTE_READ || p==PAGE_EXECUTE_READWRITE || p==PAGE_EXECUTE_WRITECOPY;
     return 1;
 }
+/* access: the access violation's kind (ExceptionInformation[0]: 0 read, 1 write, 8 execute).
+ * Returns 1 when the faulting access should simply run again. */
+int runtime_memory_carve_retry(uintptr_t address, int access) {
+    const LONG seq=InterlockedCompareExchange(&carve_seq,0,0);
+    if (seq&1) {
+        if (address<carve_lo || address>=carve_hi || GetCurrentThreadId()==carve_thread) return 0;
+        /* Spin briefly, then give the CPU away: the carver makes several Win32 calls, and
+         * higher-priority guest/GPU threads spinning on every core could starve it. */
+        for (unsigned n=0; InterlockedCompareExchange(&carve_seq,0,0)==seq; ++n) {
+            if (n<128) YieldProcessor();
+            else if (n<4096) { if (!SwitchToThread()) YieldProcessor(); }
+            else Sleep(1);
+        }
+        return 1;
+    }
+    /* No carve now: retry once if the page lies in the last carve's range (read consistently:
+     * no carve ended meanwhile) and allows this access now. Once per page and carve, so a fault
+     * the page really causes (a GPU-tracked write) still goes on to the other handlers. */
+    if (!seq) return 0;
+    const uintptr_t lo=done_lo, hi=done_hi;
+    if (InterlockedCompareExchange(&carve_seq,0,0)!=seq || address<lo || address>=hi) return 0;
+    const uintptr_t page=address&~(uintptr_t)(PAGE-1);
+    if ((retried_page==page && retried_seq==seq) || !page_allows(address,access)) return 0;
+    retried_page=page; retried_seq=seq;
+    return 1;
+}
+int runtime_memory_wait_carve(uintptr_t address) { return runtime_memory_carve_retry(address,0); }
 static void restore_protections(const ProtRun *runs, size_t from, size_t to) {
     for (size_t i=from;i<to;++i) {
         DWORD old;
         if (runs[i].protect!=PAGE_READWRITE && !VirtualProtect((void *)runs[i].start,runs[i].end-runs[i].start,runs[i].protect,&old))
             win_fail("restoring page protection",runs[i].start,runs[i].end-runs[i].start);
     }
+}
+/* A carve that keeps a mapped view around the hole unmaps the whole view and maps both sides back:
+ * with one large view per mapping that costs ~16 ms per partial unmap (a fork's U3 cutscene-start
+ * report: 244 MiB freed in 1 MiB pieces from a 2.9 GB mapping, 3.8 s of stalls). Slow ones are
+ * logged (diagnostics, always on: only carves over 4 ms print, the first 40 then every 50th). */
+static void carve_note(LARGE_INTEGER t0, uintptr_t lo, uintptr_t hi, uintptr_t a, uintptr_t b) {
+    static LARGE_INTEGER freq; static long slow; static double total;
+    LARGE_INTEGER t1; QueryPerformanceCounter(&t1);
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    const double ms=(double)(t1.QuadPart-t0.QuadPart)*1000.0/(double)freq.QuadPart;
+    if (ms<4.0) return;
+    ++slow; total+=ms;
+    if (slow<=40 || slow%50==0)
+        printf("Memory: slow carve %.1f ms: a %" PRIu64 " KiB hole in a %" PRIu64 " MiB view (%ld slow, %.0f ms in all)\n",
+               ms,(uint64_t)((b-a)>>10),(uint64_t)((hi-lo)>>20),slow,total);
 }
 /* Leaves [a,b) as exactly one unmapped placeholder; returns its region index. */
 static size_t carve_host(uintptr_t a, uintptr_t b) {
@@ -242,9 +314,11 @@ static size_t carve_host(uintptr_t a, uintptr_t b) {
     ProtRun *runs=NULL; size_t nruns=0, capacity=0, left_runs=0;
     if (keep_left) left_runs=nruns=save_protections(lo,a,&runs,nruns,&capacity);
     if (keep_right) nruns=save_protections(b,hi,&runs,nruns,&capacity);
+    LARGE_INTEGER carve_t0={0};
+    if (keep_left || keep_right) QueryPerformanceCounter(&carve_t0);
     if (keep_left || keep_right) {
         carve_lo=lo; carve_hi=hi; carve_thread=GetCurrentThreadId();
-        InterlockedExchange(&carve_active,1);
+        InterlockedIncrement(&carve_seq);
     }
     for (size_t i=first;i<last;++i) if (regions[i].mapped) {
         if (!UnmapViewOfFile2(GetCurrentProcess(),(void *)regions[i].start,MEM_PRESERVE_PLACEHOLDER))
@@ -276,20 +350,28 @@ static size_t carve_host(uintptr_t a, uintptr_t b) {
             restore_protections(runs,left_runs,nruns);
         }
     }
-    if (keep_left || keep_right) InterlockedExchange(&carve_active,0);
+    if (keep_left || keep_right) { done_lo=lo; done_hi=hi; InterlockedIncrement(&carve_seq); }
+    if (keep_left || keep_right) carve_note(carve_t0,lo,hi,a,b);
     free(runs);
     return at;
 }
-/* Large mappings become one view per 16 MiB (address-aligned): a partial unmap remaps the rest of
- * its view (carve_host), and games free video memory in 1 MiB pieces from the start of a 3 GB
- * mapping (U3's cutscenes: ~16 ms each, seconds in total). */
+/* Large mappings become one view per 16 MiB (address-aligned), from Alex's fork (ec638b52): a partial
+ * unmap remaps the rest of its view (carve_host), and the games free video memory in 1 MiB pieces from
+ * the start of a 3-4 GB mapping (U3 loads and cutscene starts: 5-33 ms each here, ~16 ms on his PC,
+ * seconds in all on a slow one). host_protect already works view by view. BB_VIEW_CHUNKS=0: one view. */
 #define VIEW_CHUNK (UINT64_C(16)<<20)
+static int view_chunks(void) {
+    static int value=-1;
+    if (value<0) { const char *v=getenv("BB_VIEW_CHUNKS"); value=!(v && v[0]=='0'); }
+    return value;
+}
 static int host_map(uintptr_t address, uint64_t size, int prot, int reserved, uint64_t phys) {
     size_t i=carve_host(address,address+size);
     if (reserved) return 0;
     const uintptr_t end=address+size;
+    const int chunks=view_chunks();
     for (uintptr_t at=address; at<end; ++i) {
-        uintptr_t next=(at+VIEW_CHUNK)&~(uintptr_t)(VIEW_CHUNK-1);
+        uintptr_t next=chunks ? (at+VIEW_CHUNK)&~(uintptr_t)(VIEW_CHUNK-1) : end;
         if (next>=end) next=end;
         else {
             if (!VirtualFree((void *)at,next-at,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)) win_fail("splitting a placeholder",at,next-at);
@@ -389,16 +471,72 @@ static void queue_hook(int kind, uintptr_t address, uint64_t size) {
     }
     pending[pending_count++]=(PendingHook){kind,address,size};
 }
+/* bbport: the GPU hooks run one at a time, in the order they were queued. Several threads drain
+ * the queue, and each popped one hook and ran it outside the lock: an UNMAP and the MAP of the
+ * same range that followed it could run in the opposite order, and the GPU side then took live
+ * memory for unmapped (code review 2026-11-01). Taken without the region lock held; nests on
+ * one thread (a hook that maps memory). */
+static pthread_mutex_t hook_mutex=PTHREAD_MUTEX_INITIALIZER;
+static __thread unsigned hook_depth;
+static void hooks_lock(void) { if (!hook_depth++) pthread_mutex_lock(&hook_mutex); }
+static void hooks_unlock(void) { if (!--hook_depth) pthread_mutex_unlock(&hook_mutex); }
 /* Runs queued GPU notifications; callers invoke it after dropping the lock. */
 static void flush_hooks(void) {
+    hooks_lock();
     for (;;) {
         write_lock();
-        if (!pending_count) { write_unlock(); return; }
+        if (!pending_count) { write_unlock(); break; }
         PendingHook h=pending[0];
         memmove(pending,pending+1,--pending_count*sizeof(*pending));
         GpuRange hook = h.kind==HOOK_MAP ? hook_map : h.kind==HOOK_UNMAP ? hook_unmap : hook_invalidate;
         write_unlock();
         if (hook) hook(h.address,h.size);
+    }
+    hooks_unlock();
+}
+/* bbport (BB_UNMAP_V2=0: as before): memory leaves only after the GPU side forgot it. Only
+ * sceKernelMunmap did that; releasing direct memory, batch unmaps and fixed maps over live
+ * mappings told the GPU afterwards (release: after the pages were zeroed) or never (a fixed map
+ * replacing a mapping), so GPU and copy threads could still read the range, and the GPU kept
+ * caching the old contents (code review 2026-11-01). */
+static size_t vma_index(uintptr_t a);
+static int unmap_v2(void) {
+    static int value=-1;
+    if (value<0) { const char *v=getenv("BB_UNMAP_V2"); value=!(v && v[0]=='0'); }
+    return value;
+}
+/* Tells the GPU side about every live mapping in [start,end) before the caller removes or
+ * replaces it; called without the region lock (the hook waits for the GPU command thread). */
+static int pre_unmap(uintptr_t start, uintptr_t end) {
+    if (!hook_unmap || !unmap_v2() || start>=end) return 0;
+    hooks_lock();
+    for (uintptr_t at=start; at<end;) {
+        uintptr_t found[32][2]; size_t n=0;
+        read_lock();
+        for (size_t i=vma_index(at); i<vma_count && vmas[i].start<end && n<32; ++i) {
+            if (vmas[i].kind==KIND_RESERVED) continue;
+            found[n][0]=vmas[i].start>at ? vmas[i].start : at;
+            found[n][1]=vmas[i].end<end ? vmas[i].end : end;
+            ++n;
+        }
+        read_unlock();
+        if (!n) break;
+        for (size_t i=0;i<n;++i) hook_unmap(found[i][0],found[i][1]-found[i][0]);
+        at=found[n-1][1];
+    }
+    hooks_unlock();
+    return 1;
+}
+/* An operation announced with pre_unmap failed (unallocated physical memory, the flexible
+ * budget, a release that lost a race, a bad alignment): what is still
+ * mapped in [start,end) is announced again, or the GPU side would take live memory for unmapped
+ * and miss its CPU writes (code review 2026-11-04). Called with the region lock held, before
+ * write_unlock, so the MAP is queued ahead of anything a later operation queues. */
+static void reannounce_locked(uintptr_t start, uintptr_t end) {
+    for (size_t i=vma_index(start); i<vma_count && vmas[i].start<end; ++i) {
+        if (vmas[i].kind==KIND_RESERVED) continue;
+        uintptr_t a=vmas[i].start>start ? vmas[i].start : start, b=vmas[i].end<end ? vmas[i].end : end;
+        queue_hook(HOOK_MAP,a,b-a);
     }
 }
 static int flex_test(uint64_t page) { return (int)((flex_bitmap[page/64]>>(page%64))&1); }
@@ -442,9 +580,8 @@ static int split_at(uintptr_t a) {
     if (i==vma_count || vmas[i].start>=a) return 0;
     Vma right=vmas[i];
     right.start=a;
-    /* Flexible mappings are backed by the same pool and keep a phys offset too: the right half has
-     * to move with its start, or write_backing writes into the left half's page and drop_range
-     * frees pages the left half still uses (#497). */
+    /* Flexible mappings have a backing offset in the pool too (upstream issue #497, iannitram):
+     * left alone, the right half wrote to and freed the left half's pages. */
     if (right.kind==KIND_DIRECT || right.kind==KIND_FLEXIBLE) right.phys+=a-vmas[i].start;
     vmas[i].end=a;
     return vma_insert(i+1,right);
@@ -598,9 +735,17 @@ static double memory_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC
 static ABI int32_t direct_map(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {
     const double t0=memory_ms();
     void *requested=out ? *out : NULL;
+    /* Only a map that can replace a live mapping announces it: MAP_NO_OVERWRITE fails instead,
+     * and the argument checks of map_direct_locked are made first (a failed map keeps it). */
+    int announced=0;
+    if ((flags & MAP_FIXED_FLAG) && !(flags & MAP_NO_OVERWRITE) && requested && size && !(size%PAGE) &&
+        !((uintptr_t)requested%PAGE) && physical>=0 && !((uint64_t)physical%PAGE) && !(prot & ~0x37) &&
+        (!alignment || valid_alignment(alignment)))
+        announced=pre_unmap((uintptr_t)requested,(uintptr_t)requested+size);
     void *where=requested;
     write_lock();
     int32_t result=map_direct_locked(out ? &where : NULL,size,prot,flags,physical,alignment);
+    if (result && announced) reannounce_locked((uintptr_t)requested,(uintptr_t)requested+size);
     write_unlock();
     if (out && !result) *out=where;
     flush_hooks();
@@ -617,7 +762,7 @@ static ABI int32_t direct_map_named(void **out, uint64_t size, int prot, int fla
 static int32_t unmap_locked(uintptr_t start, uint64_t size) {
     if (start%PAGE || !size) return INVALID;
     uint64_t end=start+align_up(size,PAGE);
-    for (size_t i=vma_index(start); i<vma_count && vmas[i].start<end; ++i)
+    for (size_t i=vma_index(start); i<vma_count && vmas[i].start<end && !unmap_v2(); ++i)
         if (vmas[i].kind!=KIND_RESERVED) {
             uintptr_t a=vmas[i].start>start ? vmas[i].start : start, b=vmas[i].end<end ? vmas[i].end : end;
             queue_hook(HOOK_UNMAP,a,b-a);
@@ -632,20 +777,57 @@ static int32_t unmap_locked(uintptr_t start, uint64_t size) {
 static ABI int32_t direct_unmap(void *address, uint64_t size) {
     const double t0=memory_ms();
     /* The GPU forgets the range before it disappears (as shadPS4's early GPU unmap). */
-    if (hook_unmap && !((uintptr_t)address%PAGE) && size) hook_unmap((uintptr_t)address,align_up(size,PAGE));
+    int announced=0;
+    if (unmap_v2()) {
+        if (!((uintptr_t)address%PAGE) && size) announced=pre_unmap((uintptr_t)address,(uintptr_t)address+align_up(size,PAGE));
+    } else if (hook_unmap && !((uintptr_t)address%PAGE) && size) {
+        hook_unmap((uintptr_t)address,align_up(size,PAGE));
+    }
     write_lock();
     size_t before=pending_count;
     int32_t result=unmap_locked((uintptr_t)address,size);
     pending_count=before; /* already notified above */
+    if (result && announced) reannounce_locked((uintptr_t)address,(uintptr_t)address+align_up(size,PAGE));
     write_unlock();
+    if (result && announced) flush_hooks();
     if (memory_log()) printf("Memory: unmap %p size=0x%" PRIx64 " result=0x%x %.3f ms\n",address,size,(unsigned)result,memory_ms()-t0);
     return result;
 }
 static ABI int32_t direct_release(uint64_t start, uint64_t size) {
     if (start % PAGE || size % PAGE) return INVALID;
     if (!size) return 0;
+    uintptr_t (*ranges)[2]=NULL; size_t n=0;
+    if (unmap_v2() && hook_unmap) {
+        /* The guest ranges mapping the released pages, before the pages go (and are zeroed).
+         * An invalid release is refused first: it must not make the GPU forget live ranges. */
+        size_t capacity=0;
+        read_lock();
+        if (!direct_range_allocated(start,size)) { read_unlock(); return INVALID; }
+        for (size_t i=0; i<vma_count; ++i) {
+            const Vma *v=&vmas[i];
+            uint64_t length=v->end-v->start;
+            if (v->kind!=KIND_DIRECT || v->phys>=start+size || start>=v->phys+length) continue;
+            uint64_t a=v->phys>start ? v->phys : start, b=v->phys+length<start+size ? v->phys+length : start+size;
+            if (n==capacity) {
+                capacity=capacity ? capacity*2 : 16;
+                uintptr_t (*grown)[2]=realloc(ranges,capacity*sizeof(*ranges));
+                if (!grown) { fputs("STOP: out of memory for GPU memory notifications\n",stderr); runtime_quit(21); }
+                ranges=grown;
+            }
+            ranges[n][0]=v->start+(a-v->phys); ranges[n][1]=v->start+(b-v->phys); ++n;
+        }
+        read_unlock();
+        for (size_t i=0;i<n;++i) pre_unmap(ranges[i][0],ranges[i][1]);
+    }
     write_lock();
-    if (!direct_range_allocated(start,size)) { write_unlock(); return INVALID; }
+    if (!direct_range_allocated(start,size)) {
+        /* Released by another thread between the check and here: what is still mapped stays known. */
+        for (size_t i=0;i<n;++i) reannounce_locked(ranges[i][0],ranges[i][1]);
+        write_unlock(); free(ranges);
+        if (n) flush_hooks();
+        return INVALID;
+    }
+    free(ranges);
     /* Mappings of released physical pages disappear with them. */
     for (size_t i=0; i<vma_count;) {
         Vma v=vmas[i];
@@ -687,9 +869,17 @@ static int32_t map_flexible_locked(void **inout, uint64_t size, int prot, int fl
 }
 static ABI int32_t map_flexible(void **inout, uint64_t size, int prot, int flags) {
     if (memory_log()) printf("Memory: map flexible want=%p size=0x%" PRIx64 " prot=0x%x flags=0x%x\n",inout ? *inout : NULL,size,prot,flags);
-    void *where=inout ? *inout : NULL;
+    /* As direct_map: announced only when the map can replace a live mapping, and re-announced
+     * when it then fails (the flexible budget is checked under the lock). */
+    void *requested=inout ? *inout : NULL;
+    int announced=0;
+    if ((flags & MAP_FIXED_FLAG) && !(flags & MAP_NO_OVERWRITE) && requested && size && !(size%PAGE) &&
+        !((uintptr_t)requested%PAGE) && !(prot & ~0x37))
+        announced=pre_unmap((uintptr_t)requested,(uintptr_t)requested+size);
+    void *where=requested;
     write_lock();
     int32_t result=map_flexible_locked(inout ? &where : NULL,size,prot,flags);
+    if (result && announced) reannounce_locked((uintptr_t)requested,(uintptr_t)requested+size);
     write_unlock();
     if (inout && !result) *inout=where;
     flush_hooks();
@@ -788,9 +978,21 @@ static ABI int32_t direct_memory_type(uint64_t phys, int *type, void **start, vo
 static ABI int32_t batch_map2(BatchEntry *entries, int count, int *processed, int flags) {
     if (!entries || count<0) return INVALID;
     int32_t result=0; int done=0;
-    write_lock();
+    const int per_entry=unmap_v2();
+    if (!per_entry) write_lock();
     for (; done<count; ++done) {
         BatchEntry *e=&entries[done];
+        const uintptr_t first=(uintptr_t)e->start, last=first+align_up(e->length,PAGE);
+        int announced=0;
+        if (per_entry) {
+            /* Maps are fixed here (or MAP_FIXED): what they replace is announced like an unmap
+             * (not for MAP_NO_OVERWRITE or a size the map refuses anyway; see direct_map). */
+            const int map=(e->operation==0 || e->operation==3) && (flags & MAP_FIXED_FLAG) &&
+                          !(flags & MAP_NO_OVERWRITE) && !(e->length%PAGE);
+            if ((e->operation==1 || map) && e->length && !(first%PAGE))
+                announced=pre_unmap(first,last);
+            write_lock();
+        }
         if (memory_log())
             printf("Memory: batch op=%d start=%p length=0x%" PRIx64 " offset=0x%" PRIx64 " prot=0x%x type=%d flags=0x%x\n",
                    (int)e->operation,e->start,(uint64_t)e->length,(uint64_t)e->offset,(unsigned)(uint8_t)e->prot,(int)e->type,flags);
@@ -803,10 +1005,12 @@ static ABI int32_t batch_map2(BatchEntry *entries, int count, int *processed, in
         case 4: result=protect_locked((uintptr_t)where,e->length,(uint8_t)e->prot,e->type); break;
         default: result=INVALID;
         }
-        if (!result) e->start=where;
+        if (result && announced) reannounce_locked(first,last);
+        if (per_entry) write_unlock();
+        if (!result) e->start=where; /* after unlocking in the default mode */
         if (result) break;
     }
-    write_unlock();
+    if (!per_entry) write_unlock();
     flush_hooks();
     if (processed) *processed=done;
     return result;
@@ -942,20 +1146,8 @@ void runtime_memory_set_gpu_hooks(GpuRange map, GpuRange unmap, GpuRange invalid
     flush_hooks();
 }
 /* Writes through the backing view; 0 when part of the range has no backing. */
-int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t size) {
-    read_lock();
-    int ok=1;
-    for (uintptr_t at=address, end=address+size; at<end && ok;) {
-        size_t i=vma_index(at);
-        if (i==vma_count || vmas[i].start>at || vmas[i].kind==KIND_RESERVED) { ok=0; break; }
-        uint64_t n=(vmas[i].end<end ? vmas[i].end : end)-at;
-        memcpy(backing_base+vmas[i].phys+(at-vmas[i].start),(const unsigned char *)data+(at-address),n);
-        at+=n;
-    }
-    read_unlock();
-    return ok;
-}
-/* Reads through the backing view (never faults); 0 when part of the range has no backing. */
+/* Reads guest memory through the backing mapping: pages protected for GPU tracking do not fault
+ * (the GPU threads snapshot guest data there, BufferCache baselines). 0 outside mapped memory. */
 int runtime_memory_read_backing(uintptr_t address, void *out, uint64_t size) {
     read_lock();
     int ok=1;
@@ -969,17 +1161,107 @@ int runtime_memory_read_backing(uintptr_t address, void *out, uint64_t size) {
     read_unlock();
     return ok;
 }
+int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t size) {
+    read_lock();
+    int ok=1;
+    for (uintptr_t at=address, end=address+size; at<end && ok;) {
+        size_t i=vma_index(at);
+        if (i==vma_count || vmas[i].start>at || vmas[i].kind==KIND_RESERVED) { ok=0; break; }
+        uint64_t n=(vmas[i].end<end ? vmas[i].end : end)-at;
+        memcpy(backing_base+vmas[i].phys+(at-vmas[i].start),(const unsigned char *)data+(at-address),n);
+        at+=n;
+    }
+    read_unlock();
+    return ok;
+}
+/* Writes `data` only where guest memory still holds `expected`, per aligned 8-byte word (byte by
+ * byte at unaligned edges), each with a compare-exchange: a guest write that lands while the
+ * merge runs is kept, not overwritten (the GPU's landing of a shared page, buffer_cache.cpp). */
+static void merge_bytes(unsigned char *dst, const unsigned char *expected, const unsigned char *data,
+                        uint64_t n) {
+    uint64_t i=0;
+    for (; i<n && ((uintptr_t)(dst+i)&7); ++i) {
+        unsigned char want=expected[i];
+        __atomic_compare_exchange_n(dst+i,&want,data[i],0,__ATOMIC_SEQ_CST,__ATOMIC_RELAXED);
+    }
+    for (; i+8<=n; i+=8) {
+        uint64_t want, value;
+        memcpy(&want,expected+i,8);
+        memcpy(&value,data+i,8);
+        if (want!=value)
+            __atomic_compare_exchange_n((uint64_t *)(dst+i),&want,value,0,__ATOMIC_SEQ_CST,__ATOMIC_RELAXED);
+    }
+    for (; i<n; ++i) {
+        unsigned char want=expected[i];
+        __atomic_compare_exchange_n(dst+i,&want,data[i],0,__ATOMIC_SEQ_CST,__ATOMIC_RELAXED);
+    }
+}
+int runtime_memory_merge_backing(uintptr_t address, const void *expected, const void *data, uint64_t size) {
+    read_lock();
+    int ok=1;
+    for (uintptr_t at=address, end=address+size; at<end && ok;) {
+        size_t i=vma_index(at);
+        if (i==vma_count || vmas[i].start>at || vmas[i].kind==KIND_RESERVED) { ok=0; break; }
+        uint64_t n=(vmas[i].end<end ? vmas[i].end : end)-at;
+        merge_bytes(backing_base+vmas[i].phys+(at-vmas[i].start),
+                    (const unsigned char *)expected+(at-address),(const unsigned char *)data+(at-address),n);
+        at+=n;
+    }
+    read_unlock();
+    return ok;
+}
 /* Per-thread cache of recently found regions for the GPU's per-draw queries:
  * entries hold for as long as the table generation they were read at. */
 typedef struct { uint64_t generation; uintptr_t start, end; int kind; } CachedRegion;
 static __thread CachedRegion region_cache[8];
 static __thread unsigned region_cache_next;
+/* BB_REGION_CACHE=0 turns it off. */
+static int region_cache_enabled(void) {
+    static int value=-1;
+    if (value<0) { const char *v=getenv("BB_REGION_CACHE"); value=!(v && v[0]=='0'); }
+    return value;
+}
+/* BB_REGION_CACHE_CHECK=1 (diagnosis, U2 train flicker 2026-11-02): every hit is looked up again under the lock and
+ * compared; a different region at the same table generation is a wrong answer, a changed generation a hit used while
+ * the table changed. */
+static int region_cache_check(void) {
+    static int value=-1;
+    if (value<0) { const char *v=getenv("BB_REGION_CACHE_CHECK"); value=v && v[0]=='1'; }
+    return value;
+}
+static void check_cached_region(const CachedRegion *c, uintptr_t address) {
+    static long hits, wrong, raced;
+    read_lock();
+    const uint64_t now=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+    const size_t i=vma_index(address);
+    const int found=i<vma_count && vmas[i].start<=address;
+    const uintptr_t s=found ? vmas[i].start : 0, e=found ? vmas[i].end : 0;
+    const int kind=found ? vmas[i].kind : -1;
+    read_unlock();
+    const long n=__atomic_add_fetch(&hits,1,__ATOMIC_RELAXED);
+    if (now!=c->generation) {
+        const long r=__atomic_add_fetch(&raced,1,__ATOMIC_RELAXED);
+        if (r<=20 || !(r & (r-1)))
+            printf("Region cache check: hit used while the table changed (#%ld of %ld hits): %#" PRIxPTR " cached [%#" PRIxPTR ",%#" PRIxPTR ") kind %d gen %" PRIu64 ", now [%#" PRIxPTR ",%#" PRIxPTR ") kind %d gen %" PRIu64 "\n",
+                   r,n,address,c->start,c->end,c->kind,c->generation,s,e,kind,now);
+    } else if (!found || s!=c->start || e!=c->end || kind!=c->kind) {
+        const long w=__atomic_add_fetch(&wrong,1,__ATOMIC_RELAXED);
+        if (w<=50 || !(w & (w-1)))
+            printf("Region cache check: WRONG (#%ld of %ld hits): %#" PRIxPTR " cached [%#" PRIxPTR ",%#" PRIxPTR ") kind %d, table [%#" PRIxPTR ",%#" PRIxPTR ") kind %d, gen %" PRIu64 "\n",
+                   w,n,address,c->start,c->end,c->kind,s,e,kind,now);
+    }
+    if (!(n & ((1L<<24)-1))) printf("Region cache check: %ld hits, %ld wrong, %ld used while the table changed\n",n,wrong,raced);
+}
 static const CachedRegion *cached_region(uintptr_t address) {
+    if (!region_cache_enabled()) return NULL;
     uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
     if (generation & 1) return NULL;
     for (unsigned i=0;i<8;++i) {
         const CachedRegion *c=&region_cache[i];
-        if (c->generation==generation && c->end && c->start<=address && address<c->end) return c;
+        if (c->generation==generation && c->end && c->start<=address && address<c->end) {
+            if (region_cache_check()) check_cached_region(c,address);
+            return c;
+        }
     }
     return NULL;
 }
@@ -990,8 +1272,10 @@ static void cache_region(size_t i) {
     region_cache[region_cache_next++ % 8]=(CachedRegion){generation,vmas[i].start,vmas[i].end,vmas[i].kind};
 }
 /* Mapped length from address, up to size, across adjacent mappings. */
+/* BB_TOGGLE_FILE second number: 128 / 256 / 512 = no region cache for runtime_memory_clamp / _region / _is_mapped
+ * alone (diagnosis, U2 train flicker 2026-11-02). */
 uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
-    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
+    const CachedRegion *c=(runtime_disabled_optimizations & 1) || (runtime_disabled_optimizations2 & 128) ? NULL : cached_region(address);
     if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return size;
     read_lock();
     { size_t i=vma_index(address); if (i<vma_count && vmas[i].start<=address) cache_region(i); }
@@ -1005,8 +1289,16 @@ uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
 }
 /* Region around address: [start,end) mapped or a gap; 0 past the last mapping. */
 int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, int *mapped) {
-    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
-    if (c) { *start=c->start; *end=c->end; *mapped=c->kind!=KIND_RESERVED; return 1; }
+    const CachedRegion *c=(runtime_disabled_optimizations & 1) || (runtime_disabled_optimizations2 & 256) ? NULL : cached_region(address);
+    if (c) {
+        /* BB_REGION_FENCE (diagnosis, U2 train flicker 2026-11-02): 1 = a full fence on a hit, 2 = the read lock
+         * taken and dropped on a hit (the answer still from the cache). */
+        static int fence=-1;
+        if (fence<0) { const char *v=getenv("BB_REGION_FENCE"); fence=v ? atoi(v) : 0; }
+        if (fence==1) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        else if (fence==2) { read_lock(); read_unlock(); }
+        *start=c->start; *end=c->end; *mapped=c->kind!=KIND_RESERVED; return 1;
+    }
     read_lock();
     size_t i=vma_index(address);
     int found=i<vma_count;
@@ -1034,7 +1326,7 @@ void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int 
 }
 /* Host view of a guest range, for the GPU backend: the range must be mapped. */
 int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
-    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
+    const CachedRegion *c=(runtime_disabled_optimizations & 1) || (runtime_disabled_optimizations2 & 512) ? NULL : cached_region(address);
     if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return 1;
     read_lock();
     int result=covered(address,address+size,0);

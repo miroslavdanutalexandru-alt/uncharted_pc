@@ -7,6 +7,7 @@ BB_GAME_DIR_U1 / _U2 / _U3   optional: the folder of a game that was dumped on i
               that game instead of BB_GAME_DIR (its executable may be that folder's eboot.bin)
 BB_EXE        u1 / u2 / u3 or an executable name (default u1: eboot.bin, the collection menu)
 BB_USER_DIR   saves and shader caches (default user/ beside this script)
+BB_SKIP_COLLECTION_MENU=1  u1 starts at Drake's Fortune's title, not the collection menu
 Extra arguments go to bb-probe. When the game starts another executable of the collection
 (sceSystemServiceLoadExec), that one is prepared and started in its place.
 The in-game "Apply and restart" runs this script again through BB_RESTART_COMMAND;
@@ -22,7 +23,6 @@ import sys
 PORT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PORT / 'scripts'))
 import cheats
-import local_guards
 from prepare import collection_folder
 EXECUTABLES = {'u1': 'eboot.bin', 'u2': 'big2-ps4_Shipping.elf', 'u3': 'big3-ps4_Shipping.elf'}
 LOADEXEC_EXIT = 101  # runtime_services.c: the game asked for another executable
@@ -232,6 +232,61 @@ def game_res(env):
              if pool - (TEX_HEAP_MIB if tex_sys else 0) > POOL_HEADROOM_MIB else ''), flush=True)
 
 
+def isa_rewrite_args(probe, out):
+    """['--isa-rewrite', table] when this CPU lacks instructions the game uses (Intel Sandy and Ivy Bridge:
+    BMI1, MOVBE, LZCNT, F16C), else []. bb-probe rewrites those instructions at load time from a table of
+    their places (scripts/isa_rewrite.py, needs the Python package iced-x86). BB_FORCE_LEGACY_CPU=1
+    does it on any CPU (tests)."""
+    check = subprocess.run([str(probe), '--cpu-features'], stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, errors='replace', creationflags=no_console())
+    if check.returncode:   # AVX, SSE4.2 or POPCNT missing: bb-probe has shown why
+        sys.stderr.write(check.stderr)
+        sys.exit(check.returncode)
+    missing = check.stdout.strip()
+    if not missing.startswith('CPU: missing'):
+        return []
+    print(f"{missing}; the game's instructions of those sets are rewritten at load time", flush=True)
+    table, linked = out / 'isa-rewrite.bin', out / 'boot-linked.bin'
+    if not table.is_file() or table.stat().st_mtime < max(linked.stat().st_mtime, (PORT / 'scripts' / 'isa_rewrite.py').stat().st_mtime):
+        try:
+            run_script('isa_rewrite.py', linked, '--out', out)
+        except SystemExit:
+            if missing == 'CPU: missing MOVBE' and not os.environ.get('BB_FORCE_LEGACY_CPU'):
+                return []   # AMD FX without iced-x86: bb-probe emulates its MOVBE in the fault handler, as before
+            fail(f'{missing}\nThe game needs its instructions rewritten for this processor, which needs the Python '
+                 'package iced-x86 (pip install iced-x86) in the Python that runs this script.')
+    return ['--isa-rewrite', table]
+
+
+def adopt_saves_cache(old, new):
+    """Up to 0.3.6.31 the shader cache lived in the saves folder (old); now it lives in the install (new). Copy what
+    the install lacks from the saves folder once: the game folders (<title id>-<build>) and the shader locations
+    (shader_locations_<title id>.txt). Without them the first start rebuilds every shader and, with no saved
+    locations, may read all the game files (many minutes on a hard drive). The saves folder keeps its copy for
+    older versions. Each folder is copied aside and renamed, so a cut copy is redone next time."""
+    import shutil
+    try:
+        if not old.is_dir() or old.resolve() == new.resolve():
+            return
+        new.mkdir(parents=True, exist_ok=True)
+        for item in sorted(old.iterdir()):
+            target = new / item.name
+            if target.exists():
+                continue
+            if item.is_dir() and '.' not in item.name:
+                print(f'Shader cache: copying {item.name} from the saves folder ...', flush=True)
+                partial = new / f'{item.name}.copying'
+                shutil.rmtree(partial, ignore_errors=True)
+                shutil.copytree(item, partial)
+                partial.rename(target)
+            elif item.is_file() and item.name.startswith('shader_locations_') and item.suffix == '.txt':
+                shutil.copy2(item, target)
+                print(f'Shader cache: copied {item.name} from the saves folder', flush=True)
+    except OSError as error:
+        print(f'Shader cache: could not copy from the saves folder ({error}); the shaders are built again',
+              flush=True)
+
+
 def main():
     args = sys.argv[1:]
     if len(args) >= 2 and args[0] == '--after':
@@ -259,8 +314,10 @@ def main():
     env.setdefault('BB_VELOCITY_PS', 'f4b18264')
     env.setdefault('BB_UPSCALE_BEFORE_CS', 'aec539f0')
     env.setdefault('BB_HUDLESS_PS', '484cdbf5')
-    # These passes need the scene's jitter too: sun shadow reconstruction, U1 boat details,
-    # and U3 London bar surfaces drawn against secondary scene depth (otherwise they flicker).
+    # Full-screen passes that rebuild positions from the jittered scene depth get the upscaler's
+    # jitter too: U1's sun shadow pass (kj2223's fork; without it its shadows flickered), U1's
+    # boat details and U3's London bar surfaces drawn against secondary scene depth (Alex,
+    # upstream 0.3.12; they flickered too).
     env.setdefault('BB_JITTER_PS', 'f614041e,b2a42acf,1a08df2d')
     # Keep HTILE fast clears of retired depth images for Uncharted 1 only, unless the player chose.
     player_htile_keep = env.get('BB_HTILE_KEEP_CLEARS')
@@ -282,29 +339,22 @@ def main():
     user_dir.mkdir(parents=True, exist_ok=True)
     # GPU caches (shaders, pipelines) beside the saves; read before main(), so set here.
     env.setdefault('BB_GPU_USER_DIR', str(user_dir))
+    # The shader cache stays beside this install even when the saves (BB_USER_DIR) are elsewhere: each version of the
+    # port keeps its own (BB_GPU_CACHE_DIR overrides).
+    if 'BB_GPU_CACHE_DIR' not in env:
+        env['BB_GPU_CACHE_DIR'] = str((data / 'user' / 'cache').resolve())
+        adopt_saves_cache(user_dir / 'cache', Path(env['BB_GPU_CACHE_DIR']))
     env.setdefault('BB_VBLANK_HZ', '60')
     loadexec = out_root / 'loadexec.txt'
     env['BB_LOADEXEC_FILE'] = str(loadexec)
     guest_argv = None
-    # Uncharted 2 reads the results of GPU work (grenade explosions, vehicle damage, the convoy
-    # of chapter 21) from memory it also writes: merging leaves them on the GPU, so it runs with
-    # accurate GPU memory (BB_GPU_MERGE=0) unless the player chose otherwise.
-    # Aim and turret blur: the game reads a tiny render result (focus depth) on the CPU, so it is read back
-    # (BB_TINY_READBACK). On for U2 and U3: no measurable cost in U3 (square and chateau fight). U1 unchanged.
-    player_merge = env.get('BB_GPU_MERGE')
-    player_tiny = env.get('BB_TINY_READBACK')
+    # Aim and turret blur (the game reads a tiny render result, the focus depth, on the CPU): read back by the
+    # runtime's default since Mevlock's 0.3.6 (BB_READBACK_SMALL, all three games).
     player_walk = env.get('BB_WALK_MIN')
     player_small = env.get('BB_READBACK_SMALL_BUFFERS')
-    player_gate = env.get('BB_READBACK_SMALL_GATE')
     player_copy = env.get('BB_SCALAR_COPY64_SYNC')
-    player_copy_eop = env.get('BB_COPY64_EOP_READBACK')
     all_cheats = env.setdefault('BB_CHEATS_ALL', env.get('BB_CHEATS', ''))
     while True:
-        if player_merge is None:
-            if exe == EXECUTABLES['u2']:
-                env['BB_GPU_MERGE'] = '0'
-            else:
-                env.pop('BB_GPU_MERGE', None)
         # PS4 thread priorities: off for all three games by the runtime default since 0.3.11 (the job wait
         # fixes the 4-core crash they were for; U1 also stopped on job asserts with them on: #620, #594).
         # Walk key: Uncharted 1 ignores stick bytes within about 43 of the centre on each axis, so a walk
@@ -314,16 +364,10 @@ def main():
                 env['BB_WALK_MIN'] = '55'
             else:
                 env.pop('BB_WALK_MIN', None)
-        if player_tiny is None:
-            env['BB_TINY_READBACK'] = '1' if exe in (EXECUTABLES['u2'], EXECUTABLES['u3']) else '0'
         # Weapons need the small results the GPU writes (a few bytes the CPU reads back) to reach
         # guest memory: without it guns draw black and untextured (and, reported for U3, characters
         # sink into the ground: #601, #590). On for U2 and U3: the bytes land on the landing thread
         # once the GPU is done with them, so nothing waits (U3 Cartagena square: 60 FPS with and without).
-        # Sinking characters: in U3 the selective gate (Automatic) still let characters sink for players
-        # (fork #4, #622, #692); the full gate fixes it there. U2 keeps the selective gate.
-        if player_gate is None and exe == EXECUTABLES['u3']:
-            env['BB_READBACK_SMALL_GATE'] = '1'
         if player_small is None:
             env['BB_READBACK_SMALL_BUFFERS'] = '1' if exe in (EXECUTABLES['u2'], EXECUTABLES['u3']) else '0'
         # The mesh raycaster copies land in guest memory too (iSubMesh after checkpoints; U1 crashes
@@ -333,18 +377,10 @@ def main():
             copy_on = exe in (EXECUTABLES['u1'], EXECUTABLES['u2'])
             env['BB_SCALAR_COPY64_SYNC'] = '2' if copy_on else '0'
             env['BB_SCALAR_COPY64_DEFER'] = '1' if copy_on else '0'
-        # U3 runs the 64-dword raycaster copy on the GPU (BB_SCALAR_COPY64_SYNC off), so without this the
-        # CPU reads stale ground-hit records and characters sink: its small outputs are read back at the
-        # end-of-pipe fence (fork #25/#4, #692, #751).
-        if player_copy_eop is None:
-            if exe == EXECUTABLES['u3']:
-                env['BB_COPY64_EOP_READBACK'] = '1'
-            else:
-                env.pop('BB_COPY64_EOP_READBACK', None)
-        # Chained end-of-shader labels (toggle2 4) and met display-label waits without a drain
-        # (toggle2 8) were measured in U2 only: off for U1 and U3 until they are.
+        # Chained end-of-shader labels (toggle2 8) and met display-label waits without a drain
+        # (toggle2 16) were measured in U2 only: off for U1 and U3 until they are.
         if exe in (EXECUTABLES['u1'], EXECUTABLES['u3']):
-            env.setdefault('BB_TOGGLE2', '12')
+            env.setdefault('BB_TOGGLE2', '24')
         game, file = locate(env, exe)
         if not game:
             fail('Set BB_GAME_DIR to the game folder (the one with eboot.bin).')
@@ -367,8 +403,11 @@ def main():
         if player_htile_keep is None:
             env['BB_HTILE_KEEP_CLEARS'] = '1' if exe == EXECUTABLES['u1'] else '0'
         env['BB_CHEATS'] = game_cheats(all_cheats, exe)
-        patches = cheats.build(game / exe, out, [c for c in env['BB_CHEATS'].split(',') if c])
-        patches = local_guards.build(game / exe, out, patches)
+        # Unlock all rewards (launcher Game page, BB_UNLOCK_REWARDS=1): every game, code patches + kept switches.
+        enabled = [c for c in env['BB_CHEATS'].split(',') if c] + (['rewards'] if env.get('BB_UNLOCK_REWARDS') == '1'
+                                                                     else [])
+        patches = cheats.build(game / exe, out, enabled)
+        env['BB_KEEP_BYTES'] = cheats.keep_bytes(game / exe, enabled)
         env['BB_RESTART_COMMAND'] = subprocess.list2cmdline([sys.executable, *this, '--after', str(os.getpid()), *args])
         command = [str(probe), str(out / 'boot-linked.bin'), '--content-profile', str(out / 'content.bin'),
                    '--app0', str(game), '--user', str(user_dir), '--timeout', env.get('BB_TIMEOUT', '0')]
@@ -390,8 +429,16 @@ def main():
             fail('The game asked for another executable without a name.')
         print(f'Switching to {target}')
         exe = target
+        # Back from U2/U3 the collection menu shows again (the skip is for the first start).
+        env.pop('BB_SKIP_COLLECTION_MENU', None)
+        # The window of the game the player picked takes the focus (window.cpp).
+        env['BB_RAISE_WINDOW'] = '1'
+        # The arguments given to sceSystemServiceLoadExec are the whole argv, argv[0] included
+        # (the collection menu passes "eboot.bin", "ispartofuccollection"). Put after the path, the
+        # program name became U2's and U3's first argument, which they load as a level: a white
+        # screen. Without arguments the path is argv[0].
         guest_argv = out_root / 'guest-argv.txt'
-        guest_argv.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        guest_argv.write_text('\n'.join(lines[1:] or lines[:1]) + '\n', encoding='utf-8')
 
 
 if __name__ == '__main__':

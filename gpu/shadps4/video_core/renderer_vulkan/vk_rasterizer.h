@@ -4,16 +4,19 @@
 #pragma once
 
 #include <optional>
+#include <atomic>
 #include <mutex>
 #include <vector>
 
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
+#include "shader_recompiler/ir/passes/srt.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_bind_helper.h"
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
 #include "video_core/renderer_vulkan/vk_constant_ring.h"
+#include "video_core/renderer_vulkan/vk_ring_collector.h"
 #include "video_core/renderer_vulkan/vk_scene_resolution.h"
 #include "video_core/renderer_vulkan/vk_object_motion.h"
 #include "video_core/renderer_vulkan/vk_draw_pipe.h"
@@ -36,9 +39,9 @@ namespace Vulkan {
 class GraphicsPipeline;
 class Runtime;
 
-/// bbport: prints the last commands the CPU recorded and how far the GPU got (fault-handler
-/// safe: no driver calls).
-void ReportRecentCheckpoints(u32 max_records);
+/// bbport diagnosis (BB_SUBMIT_CHECK): a graphics submission was handed over / finished.
+void SubmitCheckPush();
+void SubmitCheckPop();
 
 class Rasterizer {
 public:
@@ -54,6 +57,10 @@ public:
         return buffer_cache;
     }
 
+    /// bbport: whether the game drew a 3D scene since the last call (dozens of depth-tested
+    /// draws on a full-size depth buffer): menus, loading screens and movies have none or few.
+    /// Read when a frame is prepared for display.
+    [[nodiscard]] bool TakeSceneFrame() noexcept;
     [[nodiscard]] TemporalUpscaler& GetUpscaler() noexcept {
         return *upscaler;
     }
@@ -63,10 +70,15 @@ public:
     }
 
     void Draw(bool is_indexed, u32 index_offset = 0, const PreparedDraw* prepared = nullptr);
+    void NoteNullPipelineDraw();
 
     /// bbport: draw preparation workers (vk_draw_prep.h), fed and consumed by Liverpool.
     DrawPreparation& GetDrawPreparation() {
         return *draw_prep;
+    }
+    /// bbport: the async compute queues' pipelines built ahead (BB_PREP_ASYNC_COMPUTE=1), fed by Liverpool::SubmitAsc.
+    ComputePreparation& GetComputePreparation() {
+        return *compute_prep;
     }
     void DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 size, u32 max_count,
                       VAddr count_address, u16 vertex_sgpr_offset, u16 instance_sgpr_offset);
@@ -93,7 +105,9 @@ public:
     void FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds);
     void CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds);
     u32 ReadDataFromGds(u32 gsd_offset);
-    bool InvalidateMemory(VAddr addr, u64 size, bool assume_locks = false);
+    /// before_write (bbport): a write fault, the CPU has not written yet (TextureCache).
+    bool InvalidateMemory(VAddr addr, u64 size, bool assume_locks = false,
+                          bool before_write = false);
     /// GPU thread, before a write the guest can observe (see Scheduler::WaitHostCopies).
     void WaitHostCopies() {
         DrainDrawPipe();
@@ -105,12 +119,39 @@ public:
     /// `line`/`function`: the caller, for the statistics of where stage A waits.
     void DrainDrawPipe(u32 reason = DrawPipe::ReasonRasterizer, u32 line = __builtin_LINE(),
                        const char* function = __builtin_FUNCTION());
+    /// Diagnosis (U2 train flicker, 2026-11-03): BB_HLE_WAIT_AT=<mask>: stage A waits until the recording thread
+    /// has run the last copy shader queued, at the places in the mask (1 draws/dispatches, 2 other graphics
+    /// packets, 4 compute queue packets, 8 constant engine packets).
+    void WaitHleCopies(u32 where);
+    static u32 HleWaitAt();
+    std::atomic<u64> hle_copy_end{0};
+    /// The copies stage A has not seen run yet, oldest first, with the draw count at each (stage A only): the
+    /// lead bound counts from the oldest, so copies coming every few draws cannot restart it (code review A3).
+    struct HleCopy {
+        u64 end, draw;
+    };
+    static constexpr u32 HleCopySlots = 32;
+    HleCopy hle_copies[HleCopySlots]{};
+    u32 hle_copy_first = 0, hle_copy_count = 0;
+    u64 hle_draws = 0;
     /// Runs `task(rasterizer, copy of data)` in order with the draws: on the draw recording
     /// thread while the draw pipeline is in use (PipelinedTasks), else here after a drain.
     using OrderedTask = void (*)(Rasterizer& rasterizer, const u8* data);
     /// Returns true when the task was handed to the recording thread (not run yet).
+    /// drain (diagnosis): run it after a drain anyway (BB_TOGGLE_FILE second number, per task kind).
     bool RunInOrder(OrderedTask task, const void* data, u32 size,
-                    u64 toggle = BbToggle::PipelinedTasks);
+                    u64 toggle = BbToggle::PipelinedTasks, bool drain = false);
+    /// Stage A: a GPU write handed to the recording thread (fence, copy) may still change these
+    /// bytes.
+    bool HasPendingGpuWrite(VAddr address, u64 size) {
+        return PendingWriteOverlaps(address, size);
+    }
+    /// Submits the work recorded so far, in order with the draws handed to the recording thread
+    /// (no drain: stage A goes on decoding).
+    void FlushInOrder();
+    /// Runs `task` on the draw recording thread before the draws already queued for it (here
+    /// after a drain when the pipeline is off).
+    void RunNext(Common::UniqueFunction<void> task);
     /// Stage A: the draw pipe position after the last handed-over packet, and whether the
     /// recording thread has run everything before a position.
     [[nodiscard]] u64 DrawPipeHead() const {
@@ -129,30 +170,39 @@ public:
     /// Stage A: guest memory the recording thread will write for work handed to it (storage
     /// buffers, DMA, WriteData, fences); constants overlapping it are bound there, not copied here.
     void NotePendingGpuWrite(VAddr address, u64 size);
-    /// bbport: small buffers (up to 64 bytes) a compute shader writes are read by the game's CPU
-    /// code (the auto-exposure multiplier of Uncharted, among others). The dispatch notes them and
-    /// the next end-of-pipe event copies them to guest memory (BB_READBACK_SMALL_BUFFERS=0: off).
-    /// True when the shader wrote a small result whose landing holds back the label (gated):
-    /// the dispatch is then submitted at once, so that the landing waits for it alone and not
-    /// for the rest of the frame recorded after it.
-    bool NoteSmallWrittenBuffers(const Shader::Info& stage);
-    /// bbport (BB_COPY64_EOP_READBACK=1): the dwords a dispatch of the 64-dword copy shader
-    /// (6a6422a9) writes, when they total 64 KiB or less, are read back at the next end-of-pipe
-    /// event, and that event's label waits for them. True when the dispatch noted such a range
-    /// (it is then submitted at once, like a gated small result).
-    bool NoteCopy64Readback(const Shader::Info& stage);
+    /// bbport: set while PostDraw prepares a packet (its written resources are noted before the
+    /// packet is committed): such notes last until that packet has run, not the one before it.
+    bool notes_before_commit{false};
+    /// The notes made while the packet is prepared, recorded once it is committed (its position is known then: a
+    /// packet that does not fit at the end of the ring starts at the next lap, past Head() at the time of the note).
+    std::vector<std::pair<VAddr, u64>> notes_held;
+    /// Records notes_held at the position after the packet just committed.
+    void CommitHeldNotes();
+    /// bbport: U3's auto-exposure value, a 16-byte buffer its compute shaders write and its CPU
+    /// code reads. The dispatch notes it and the next end-of-pipe event copies it to guest memory
+    /// without waiting (see SmallReadBackMode; BB_READBACK_SMALL_BUFFERS=0: off).
+    void NoteSmallWrittenBuffers(const Shader::Info& stage);
     void ReadBackSmallWrittenBuffers();
-    /// Whether the small results of compute shader `writer` are gated in the default mode
-    /// (BB_READBACK_SMALL_GATE unset); `why` says which list it is on.
-    bool SmallWriterGated(u64 writer, const char** why = nullptr) const;
     /// Before a guest-visible write: fences deferred earlier are written first.
+    /// bbport: fences deferred to the Vulkan recording thread not written yet.
+    [[nodiscard]] bool DeferredSignalsPending() const {
+        return scheduler.DeferredSignalsPending();
+    }
     void WaitDeferredSignals() {
         scheduler.WaitDeferredSignals();
     }
     /// Runs `signal` after the guest memory copies issued so far, without waiting here.
-    void SignalAfterHostCopies(std::function<void()> signal, u64 landing_seq = 0,
-                               bool off_recorder = false) {
-        scheduler.SignalAfterHostCopies(std::move(signal), landing_seq, off_recorder);
+    void SignalRawAfterHostCopies(Scheduler::RawSignalFn fn, const void* bytes, u32 size,
+                                  u64 landing_seq) {
+        scheduler.SignalRawAfterHostCopies(fn, bytes, size, landing_seq);
+    }
+    void SignalAfterHostCopies(std::function<void()> signal, u64 landing_seq = 0) {
+        scheduler.SignalAfterHostCopies(std::move(signal), landing_seq);
+    }
+    /// bbport diagnosis (BB_GPU_FENCES=1): runs `signal` once the GPU has finished the work
+    /// recorded so far.
+    void SignalAfterGpu(std::function<void()> signal) {
+        scheduler.DeferPriorityOperation([signal = std::move(signal)] { signal(); });
     }
     /// The GPU command thread or the draw recording thread (fault handling runs inline there).
     /// The draw recording thread (stage B).
@@ -179,6 +229,8 @@ public:
     u64 Flush();
     void Finish();
     void OnSubmit();
+    /// bbport (BB_VRAM_STATS=1, diagnostics): the "VRAM stats:" and "VRAM load:" lines (OnSubmit).
+    void VramStats();
 
     PipelineCache& GetPipelineCache() {
         return pipeline_cache;
@@ -228,6 +280,7 @@ private:
         RenderState state;
         u32 scene_size = 0;
         std::array<float, 2> target_scale{};
+        u64 meta_clears = 0; ///< TextureCache::MetaClears when stored
     } begin_memo;
     u64 begin_memo_hits = 0, begin_memo_misses = 0;
     void Resolve();
@@ -249,6 +302,9 @@ private:
     static bool DrawPipeWanted();
     bool UseDrawPipe() const;
     bool OnStageA() const;
+    /// bbport: tables an SRT walker read in guest memory that hold GPU-written data are read
+    /// back (true: walk again). BB_SRT_SYNC=0: only counted.
+    bool SyncSrtReads(const Shader::SrtReadLog& log);
     /// Arguments of an indirect draw: `args` holds `max_count` commands `stride` apart.
     struct IndirectDraw {
         VAddr args;
@@ -261,6 +317,8 @@ private:
                             const IndirectDraw& indirect);
     /// Everything of an indirect dispatch after the pipeline selection.
     void DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr args, u32 size);
+    void WaitAsyncWindows(const Pipeline* pipeline, bool is_indexed, u32 index_offset,
+                          bool compute, const IndirectDraw* indirect);
     /// Hands a draw (or, with `cs`, a dispatch) to the recording thread.
     void PostDraw(const Pipeline* pipeline, const PreparedDraw* used_prepared, bool is_indexed,
                   u32 index_offset, const AmdGpu::ComputeProgram* cs = nullptr,
@@ -271,6 +329,50 @@ private:
     const AmdGpu::ComputeProgram& CsRegs() const;
     static void RunDrawPacket(void* rasterizer, const u8* packet, u32 size);
     struct RingBinding;
+    /// BB_RING_COLLECTOR: stage A's part of CollectRingBindings; the collector thread does
+    /// the rest (RingCollectOne).
+    void QueueRingCandidates(const Shader::Info& stage, const PreparedDraw* prepared,
+                             u32 stage_index);
+    static bool RingCollectOne(void* context, VAddr address, u64& size, const u8* source,
+                               u64& ring_offset, u64& ring_end);
+    /// bbport (draw batching, BB_DRAW_BATCH=1): consecutive draws with the same pipeline, the
+    /// same buffer, image and sampler objects and the same state are drawn by the pipeline's
+    /// batched variant with one indexed indirect multi-draw (AppendDrawBatch, FlushDrawBatch).
+    struct DrawBatch {
+        const GraphicsPipeline* base = nullptr;
+        const GraphicsPipeline* variant = nullptr;
+        u64 key = 0;
+        Shader::PushData push{};
+        vk::Buffer index_buffer{};
+        vk::IndexType index_type{};
+        u32 index_size = 0;
+        u32 num_buffers = 0;                    ///< all stages
+        std::array<u32, 2> stage_buffers{};     ///< fragment, vertex
+        std::array<u32, 2> stage_first{};       ///< first buffer of the stage (all-stage index)
+        std::array<u32, 2> stage_words{};       ///< user data + flat data words per draw
+        std::array<u32, 2> stage_ud{};
+        u32 fs_bindings = 0;                    ///< the normal variant's fragment bindings
+        std::vector<u8> flat_buffer;            ///< per buffer: a flat buffer (the table)
+        std::vector<vk::DescriptorBufferInfo> buffers; ///< draws x num_buffers, exact offsets
+        std::vector<vk::WriteDescriptorSet> image_writes; ///< the first draw's
+        std::vector<vk::DescriptorImageInfo> image_infos;
+        /// The first draw's own writes (normal variant): a run of one draw is drawn as usual.
+        std::vector<vk::WriteDescriptorSet> first_writes;
+        std::vector<vk::DescriptorBufferInfo> first_buffers;
+        /// Flush scratch (kept: a flush per run, tens of thousands a second).
+        std::vector<u64> lo, hi;
+        std::vector<u32> table;
+        std::vector<vk::DescriptorBufferInfo> infos;
+        std::vector<vk::WriteDescriptorSet> writes;
+        std::array<std::vector<u32>, 2> data;   ///< per stage: draws x stage_words
+        std::vector<vk::DrawIndexedIndirectCommand> commands;
+        std::vector<u64> index_offsets;
+        u64 candidates = 0, batched = 0, runs = 0, run_draws = 0; ///< statistics
+        std::array<u64, 8> breaks{};
+    } draw_batch;
+    bool AppendDrawBatch(const GraphicsPipeline* pipeline, const GraphicsPipeline* variant);
+    void FlushDrawBatch();
+    static void FlushDrawBatchHook(void* self);
     void CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
                              boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out);
     void PrintPipeStats();
@@ -287,6 +389,8 @@ private:
                       Shader::Backend::Bindings& binding, u32& write_index, bool& barrier,
                       bool on_helper = false);
     bool BindResources(const Pipeline* pipeline);
+    /// bbport diagnosis (draw log): the bound images, size and format.
+    std::string DescribeImages();
     void BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
                       Shader::Backend::Bindings& binding, u32& write_index);
     /// bbport: a stage's resolved textures remembered by its prepared T# hashes
@@ -351,6 +455,15 @@ private:
     void ResetBindings(bool is_compute);
 
     bool IsComputeMetaClear(const Pipeline* pipeline);
+    /// bbport: a dispatch's buffer V#s, read once for the metadata check and the binding
+    /// (BB_SHARE_CS_SHARPS=0: each reads them).
+    std::array<AmdGpu::Buffer, 32> cs_sharps{};
+    const Shader::Info* cs_sharps_info = nullptr;
+    AmdGpu::Buffer ComputeSharp(const Shader::Info& info, u32 index) const {
+        return &info == cs_sharps_info && index < cs_sharps.size()
+                   ? cs_sharps[index]
+                   : info.buffers[index].GetSharp(info);
+    }
     bool IsComputeImageCopy(const Pipeline* pipeline);
     bool IsComputeImageClear(const Pipeline* pipeline);
 
@@ -364,19 +477,14 @@ private:
     VideoCore::BufferCache buffer_cache;
     VideoCore::TextureCache texture_cache;
     std::mutex small_written_mutex;
-    struct SmallWritten {
-        VAddr address;
-        u32 size;
-        u64 writer; ///< pgm_hash of the compute shader that wrote it last
-    };
-    std::vector<SmallWritten> small_written_buffers;
-    std::vector<SmallWritten> copy64_readbacks; ///< NoteCopy64Readback; small_written_mutex
+    std::vector<std::pair<VAddr, u32>> small_written_buffers;
     AmdGpu::Liverpool* liverpool;
     Core::MemoryManager* memory;
     boost::icl::interval_set<VAddr> mapped_ranges;
     Common::SharedFirstMutex mapped_ranges_mutex;
     PipelineCache pipeline_cache;
     std::unique_ptr<DrawPreparation> draw_prep;
+    std::unique_ptr<ComputePreparation> compute_prep;
     std::unique_ptr<CameraMotion> camera_motion; // bbport: motion vectors (docs/upscaler.md)
     std::unique_ptr<SceneTargets> scene_targets;
     bool scene_started = false;
@@ -387,6 +495,9 @@ private:
     bool gbuffer_draw = false;
     std::unique_ptr<TemporalUpscaler> upscaler; // bbport: FSR (docs/upscaler.md)
     std::array<float, 2> draw_jitter{};         ///< viewport offset of the current draw, pixels
+    /// The upscaler's jitter for a draw with depth buffer `depth`: whole for the scene depth,
+    /// halved for a depth buffer of exactly half its size, none otherwise.
+    std::array<float, 2> SceneJitterFor(VideoCore::ImageId depth);
     std::array<float, 2> target_scale{1.0f, 1.0f}; ///< pass drawn into the upscaler's output-size images
     const bool host_markers_enabled;
     const bool guest_markers_enabled;
@@ -406,6 +517,7 @@ private:
     boost::container::static_vector<BoundBuffer, Shader::NUM_BUFFERS> bound_buffers;
 
     u32 set_write_index{};
+    size_t set1_first_write = ~size_t{0}; ///< bbport (BB_GPL): first write of a split layout's set 1
     Pipeline::DescriptorWrites set_writes;
     Shader::PushData push_data;
 
@@ -419,6 +531,9 @@ private:
         std::array<u64, 4> sharp{};
         u32 flags = ~0u;
         VideoCore::TextureCache::ImageDesc desc;
+        /// The image lies in GPU memory (ImageInPlausibleMemory); a T# read from a resource
+        /// table the game had not finished writing can describe gigabytes of unmapped memory.
+        bool plausible = true;
         // Memoized FindImage for bindings without mip overrides (TextureBindingMemo).
         u64 found_generation = ~0ULL;
         VideoCore::ImageId found_id{};
@@ -461,6 +576,7 @@ private:
                                           const Parts&... parts);
     /// The prepared draw whose pipeline the current Draw uses (its sharps are valid), or null.
     const PreparedDraw* bind_prepared = nullptr;
+    bool ImageInPlausibleMemory(const VideoCore::ImageInfo& info);
     /// `hash` is ImageDescHash(sharp, res), computed by a draw-preparation worker or here.
     ImageDescCacheEntry& CachedImageDescEntry(const AmdGpu::Image& sharp,
                                               const Shader::ImageResource& res, u64 hash);
@@ -522,6 +638,64 @@ private:
     // stops first).
     static inline thread_local const AmdGpu::Regs* stage_regs = nullptr;
     static inline thread_local const AmdGpu::ComputeProgram* stage_cs = nullptr;
+
+public:
+    /// bbport (native batch): the ordered task a batch may hold back until its flush (the
+    /// compute queue's RELEASE_MEM, set by Liverpool), and whether native batching is on
+    /// (BB_NATIVE_BATCH=1; BB_NATIVE_BATCH_SHADERS=<hex hash,...>, default U3's cs 8f067540).
+    OrderedTask native_batch_deferrable = nullptr;
+    static bool NativeBatchEnabled();
+    /// Stage A: a run of batchable dispatches may have ended (before a drain, a wait the guest
+    /// may hold, or going idle): the recording thread flushes its batch at this point.
+    void EndNativeRun();
+    bool native_run_open = false; ///< stage A: batchable dispatches handed over since the end
+    static bool NativeBatchShader(u64 pgm_hash);
+
+private:
+    /// Native batch (vk_native_batch.cpp): consecutive single-workgroup dispatches of one
+    /// batchable program, recorded as one dispatch of the batched variant (one workgroup per
+    /// object; Profile::batched_compute) with the fences between them held back until then.
+    struct NativeBatch {
+        const ComputePipeline* base = nullptr;
+        const ComputePipeline* batched = nullptr;
+        u32 count = 0;
+        u32 num_buffers = 0;
+        u32 stride = 0; ///< dwords per object: buffer offsets, user data, flat data
+        std::vector<u32> table;          ///< [stride][object entries]
+        std::vector<VAddr> addresses;    ///< per object, per buffer (0: special)
+        /// Read-only buffers are streamed per object at append: per object, per buffer, the
+        /// offset of its data in the stream buffer (one lap), and the batch's stream range.
+        std::vector<u64> stream_offsets;
+        u64 stream_lap = 0, stream_lo = 0, stream_hi = 0;
+        /// BB_NB_RING (on with the ring collector): the read-only inputs are the collector's
+        /// copies in the constant ring (stream_lo/hi are ring offsets), not stream copies.
+        bool ring_mode = false;
+        /// Written buffers are obtained per object at append; all of a batch's in one buffer
+        /// (an arena), at these offsets (stream_offsets holds each object's offset too).
+        /// The batch's ranges (hazards between its objects), read and written, with bounds:
+        /// outputs move forward and inputs lie elsewhere, so the bounds settle almost every check.
+        std::vector<std::pair<VAddr, VAddr>> read_ranges, write_ranges;
+        VAddr read_min = 0, read_max = 0, write_min = 0, write_max = 0;
+        /// Written ranges are obtained at the flush, merged into runs; all in one arena.
+        u64 arena_key = 0;
+        const VideoCore::Buffer* written_buffer = nullptr;
+        u64 written_lo = 0, written_hi = 0;
+        std::vector<VAddr> lo, hi;       ///< per buffer: union over the objects
+        std::vector<u8> written;         ///< per buffer
+        std::vector<std::pair<OrderedTask, u32>> deferred; ///< held-back tasks, data offset
+        std::vector<u8> deferred_data;
+        u64 objects = 0, batches = 0, fences = 0; ///< statistics
+        std::array<u64, 16> span_binding{}; ///< span flushes by buffer index
+        std::array<u64, 10> flush_reasons{}; ///< end of run, task, packet, dispatch, shape, full, span, hazard
+    };
+    NativeBatch native_batch;
+    /// Stage B, inside a dispatch packet: adds it to the open batch (true) or leaves it to
+    /// DispatchRecord (false; the batch is flushed first).
+    bool AppendNativeBatch(const ComputePipeline* pipeline);
+    /// Stage B: records the open batch (one dispatch) and runs the tasks it held back.
+    void FlushNativeBatch(u32 reason = 0);
+    /// Stage B: holds back an ordered task while a batch is open (true).
+    bool DeferToNativeBatch(OrderedTask task, const u8* data, u32 size);
     AmdGpu::Regs pipe_regs{};
     bool pipe_synced = false;
     std::array<AmdGpu::CbDbExtent, AmdGpu::NUM_COLOR_BUFFERS> pipe_cb_extent{};
@@ -540,20 +714,29 @@ private:
     };
     std::vector<PendingWrite> pending_writes;
     VAddr pending_min = ~VAddr{0}, pending_max = 0; ///< bounds of pending_writes
+    /// Diagnosis (BB_FRAME_STATS line): calls and entries scanned (note, overlap check).
+    u64 pending_stats[4]{};
     u32 pending_checks = 0;
     size_t pending_prune_at = 32; ///< NotePendingGpuWrite drops done entries at this size
+    /// BB_PENDING_FAST (default on): pending_writes in note order from pending_first; entries
+    /// stage B has run (position <= pending_done) leave from the front.
+    size_t pending_first = 0;
+    u64 pending_done = 0; ///< stage B's consumed position, read every 16 calls (stale is safe)
+    u32 pending_refresh = 0;
+    /// Newest note position per 64 KiB block (direct mapped: a shared slot only means a scan);
+    /// ranges over 32 blocks raise pending_big instead.
+    std::array<u64, 4096> pending_blocks{};
+    u64 pending_big = 0;
+    /// bbport: ranges over 32 blocks, kept apart (BB_PENDING_BIG_LIST=0: they disable the block
+    /// filter, as before): one big pending write used to send every check through the whole
+    /// list (U3 market: ~1M checks a second scanning 50-70 entries each).
+    std::vector<PendingWrite> pending_big_writes;
+    void PrunePendingWrites();
     u64 proxy_samples = 0; ///< texture bindings that read a scene proxy (statistics)
     float sampler_lod_bias = 0.0f; ///< bbport: extra bias of this draw's samplers
+    bool material_draw = false;    ///< bbport: writes 5+ targets (G-buffer: scene materials)
     bool scene_debug_frame = false; ///< BB_SCENE_DEBUG: this frame's passes are printed
     bool PendingWriteOverlaps(VAddr address, u64 size);
-    /// Stage A: whether a guest-memory HLE dispatch can go to the recording thread like other
-    /// dispatches (a raycaster copy of GPU data), instead of a drain and the copy here; if so,
-    /// the destination range it writes on the GPU (to note as a pending write once queued).
-    struct StageBCopy {
-        VAddr dst{};
-        u64 size{};
-    };
-    std::optional<StageBCopy> GuestCopyOnStageB(const Shader::Info& cs);
     /// Stage B: the ring bindings of the stages of the packet being recorded.
     struct RingStage {
         const Shader::Info* info;
@@ -576,6 +759,7 @@ private:
         return nullptr;
     }
     std::unique_ptr<ConstantRing> constant_ring;
+    std::unique_ptr<RingCollector> ring_collector; ///< BB_RING_COLLECTOR=1
     /// Submissions (prepared draws) kept alive until stage B reaches the position.
     std::deque<std::pair<u64, std::shared_ptr<const void>>> pipe_keepalive;
     std::unique_ptr<DrawPipe> draw_pipe;

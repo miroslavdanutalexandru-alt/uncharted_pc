@@ -72,7 +72,7 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
                          Bindings& binding_)
     : Sirit::Module(profile_.supported_spirv), info{info_}, runtime_info{runtime_info_},
       profile{profile_}, hw_stage{info.hw_stage}, sw_stage{info.sw_stage}, binding{binding_} {
-    if (info.uses_dma || VertexMotion()) {
+    if (info.uses_dma || VertexMotion() || VertexCheck()) {
         SetMemoryModel(spv::AddressingModel::PhysicalStorageBuffer64, spv::MemoryModel::GLSL450);
     } else {
         SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
@@ -233,7 +233,31 @@ Id EmitContext::GetBufferSize(const u32 sharp_idx) {
 }
 
 void EmitContext::DefineBufferProperties() {
-    if (!profile.needs_buffer_offsets) {
+    if (profile.batched_compute || profile.batched_graphics) {
+        // Native batch: workgroup x is the object; its entry in the flat buffer starts at
+        // 1 + x * stride (stride in dword 0) with one 32-bit byte offset per buffer (all of
+        // info.buffers, specials 0), then the user data registers, then the flat data.
+        // Draw batching: the draw's index (DrawIndex, handed to the fragment shader) instead.
+        Id group;
+        if (profile.batched_compute) {
+            group = OpCompositeExtract(U32[1], OpLoad(U32[3], workgroup_id), 0);
+        } else if (sw_stage == SwStage::Fragment) {
+            group = OpLoad(U32[1], batch_draw_in);
+        } else {
+            group = OpLoad(U32[1], batch_draw_index);
+            if (Sirit::ValidId(batch_draw_out)) {
+                OpStore(batch_draw_out, group);
+            }
+        }
+        const Id stride{EmitFlatbufferLoadRaw(u32_zero_value)};
+        batch_entry = OpIAdd(U32[1], ConstU32(1U), OpIMul(U32[1], group, stride));
+        Name(batch_entry, "batch_entry");
+        const u32 num_buffers = static_cast<u32>(info.buffers.size());
+        batch_ud_base = OpIAdd(U32[1], batch_entry, ConstU32(num_buffers));
+        batch_flat_base =
+            OpIAdd(U32[1], batch_ud_base, ConstU32(static_cast<u32>(info.ud_mask.NumRegs())));
+    }
+    if (!profile.needs_buffer_offsets && !Sirit::ValidId(batch_entry)) {
         return;
     }
     for (u32 i = 0; i < buffers.size(); i++) {
@@ -244,14 +268,18 @@ void EmitContext::DefineBufferProperties() {
             continue;
         }
 
-        const u32 half = PushData::BufOffsetIndex + (binding >> 4);
-        const u32 comp = (binding & 0xf) >> 2;
-        const u32 offset = (binding & 0x3) << 3;
-        const Id ptr{OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U32[1]),
-                                   push_data_block, ConstU32(half), ConstU32(comp))};
-        const Id value{OpLoad(U32[1], ptr)};
-
-        const Id buf_offset{OpBitFieldUExtract(U32[1], value, ConstU32(offset), ConstU32(8U))};
+        Id buf_offset;
+        if (Sirit::ValidId(batch_entry)) {
+            buf_offset = EmitFlatbufferLoadRaw(OpIAdd(U32[1], batch_entry, ConstU32(i)));
+        } else {
+            const u32 half = PushData::BufOffsetIndex + (binding >> 4);
+            const u32 comp = (binding & 0xf) >> 2;
+            const u32 offset = (binding & 0x3) << 3;
+            const Id ptr{OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U32[1]),
+                                       push_data_block, ConstU32(half), ConstU32(comp))};
+            const Id value{OpLoad(U32[1], ptr)};
+            buf_offset = OpBitFieldUExtract(U32[1], value, ConstU32(offset), ConstU32(8U));
+        }
         Name(buf_offset, fmt::format("buf{}_off", binding));
         buffer.Offset(PointerSize::B8) = buf_offset;
 
@@ -296,7 +324,10 @@ void EmitContext::DefineAmdPerVertexAttribs() {
 
 void EmitContext::DefineWorkgroupIndex() {
     const Id workgroup_id_val{OpLoad(U32[3], workgroup_id)};
-    const Id workgroup_x{OpCompositeExtract(U32[1], workgroup_id_val, 0)};
+    // Native batch: every object is one workgroup.
+    const Id workgroup_x{profile.batched_compute
+                             ? u32_zero_value
+                             : OpCompositeExtract(U32[1], workgroup_id_val, 0)};
     const Id workgroup_y{OpCompositeExtract(U32[1], workgroup_id_val, 1)};
     const Id workgroup_z{OpCompositeExtract(U32[1], workgroup_id_val, 2)};
     const Id num_workgroups{OpLoad(U32[3], num_workgroups_id)};
@@ -323,6 +354,11 @@ void EmitContext::DefineInputs() {
     case SwStage::Vertex: {
         vertex_index = DefineVariable(U32[1], spv::BuiltIn::VertexIndex, spv::StorageClass::Input);
         instance_id = DefineVariable(U32[1], spv::BuiltIn::InstanceIndex, spv::StorageClass::Input);
+        if (profile.batched_graphics) {
+            batch_draw_index =
+                DefineVariable(U32[1], spv::BuiltIn::DrawIndex, spv::StorageClass::Input);
+            Name(batch_draw_index, "batch_draw_index");
+        }
         if (info.loads.Get(IR::Attribute::BaseVertex)) {
             base_vertex =
                 DefineVariable(U32[1], spv::BuiltIn::BaseVertex, spv::StorageClass::Input);
@@ -351,6 +387,11 @@ void EmitContext::DefineInputs() {
         break;
     }
     case SwStage::Fragment: {
+        if (profile.batched_graphics) {
+            batch_draw_in = DefineInput(U32[1], Profile::BatchDrawLocation);
+            Decorate(batch_draw_in, spv::Decoration::Flat);
+            Name(batch_draw_in, "batch_draw_in");
+        }
         if (FragmentMotion() || info.loads.GetAny(IR::Attribute::FragCoord) ||
             (info.loads.GetAny(IR::Attribute::BaryCoordPullModel) &&
              !profile.supports_amd_shader_explicit_vertex_parameter)) {
@@ -647,6 +688,10 @@ void EmitContext::DefineOutputs() {
                 ++num_attrs;
             }
 
+            if (profile.batched_graphics) {
+                batch_draw_out = DefineOutput(U32[1], Profile::BatchDrawLocation);
+                Name(batch_draw_out, "batch_draw_out");
+            }
             if (VertexMotion()) {
                 motion_out_cur = DefineOutput(F32[4], MotionVectors::CurrentLocation);
                 motion_out_prev = DefineOutput(F32[4], MotionVectors::PreviousLocation);
@@ -832,7 +877,7 @@ EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_written, bool is_cohere
     const Id pointer_type = TypePointer(storage_class, data_type);
     const Id id{AddGlobalVariable(struct_pointer_type, storage_class)};
     Decorate(id, spv::Decoration::Binding, binding.unified);
-    Decorate(id, spv::Decoration::DescriptorSet, 0U);
+    Decorate(id, spv::Decoration::DescriptorSet, binding.descriptor_set);
     if (!is_written) {
         Decorate(id, spv::Decoration::NonWritable);
     } else if (is_coherent) {
@@ -1032,7 +1077,7 @@ void EmitContext::DefineImagesAndSamplers() {
         const Id id{AddGlobalVariable(pointer_type, spv::StorageClass::UniformConstant)};
         Decorate(id, spv::Decoration::Binding, binding.unified);
         binding.unified += num_bindings;
-        Decorate(id, spv::Decoration::DescriptorSet, 0U);
+        Decorate(id, spv::Decoration::DescriptorSet, binding.descriptor_set);
         Name(id, fmt::format("{}_{}{}", hw_stage, "img", images.size()));
         images.push_back({
             .data_types = &data_types,
@@ -1059,7 +1104,7 @@ void EmitContext::DefineImagesAndSamplers() {
     for (const auto& samp_desc : info.samplers) {
         const Id id{AddGlobalVariable(sampler_pointer_type, spv::StorageClass::UniformConstant)};
         Decorate(id, spv::Decoration::Binding, binding.unified++);
-        Decorate(id, spv::Decoration::DescriptorSet, 0U);
+        Decorate(id, spv::Decoration::DescriptorSet, binding.descriptor_set);
         Name(id, fmt::format("{}_{}{}", hw_stage, "samp", samplers.size()));
         samplers.push_back(id);
         interfaces.push_back(id);
@@ -1232,8 +1277,12 @@ Id EmitContext::DefineGetBdaPointer() {
     const auto bda_ptr{OpAccessChain(bda_pointer_type, bda_buffer_id, u32_zero_value, page32)};
     const auto bda{OpLoad(U64, bda_ptr)};
 
-    // Check if page is GPU cached
-    const auto is_fault{OpIEqual(U1[1], bda, u64_zero_value)};
+    // Check if page is GPU cached. bbport: bit 0 set = cached but watched (VRAM give-back
+    // probation, BufferCache::ReclaimArenaMemory): the read goes on and is reported like a fault.
+    const auto is_missing{OpIEqual(U1[1], bda, u64_zero_value)};
+    const auto is_watched{
+        OpINotEqual(U1[1], OpBitwiseAnd(U64, bda, Constant(U64, u64{1})), u64_zero_value)};
+    const auto is_fault{OpLogicalOr(U1[1], is_missing, is_watched)};
     OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
     OpBranchConditional(is_fault, fault_label, available_label);
 
@@ -1249,20 +1298,17 @@ Id EmitContext::DefineGetBdaPointer() {
     const auto fault_value{OpLoad(U32[1], fault_ptr)};
     const auto fault_value_masked{OpBitwiseOr(U32[1], fault_value, page_mask)};
     OpStore(fault_ptr, fault_value_masked);
-
-    // Return null pointer
-    const auto fallback_result{u64_zero_value};
     OpBranch(merge_label);
 
-    // Value is available, compute address
     AddLabel(available_label);
-    const auto offset_in_bda{OpBitwiseAnd(U64, address, caching_pagemask)};
-    const auto addr{OpIAdd(U64, bda, offset_in_bda)};
     OpBranch(merge_label);
 
-    // Merge
+    // Merge: a null pointer for a missing page, else the address (watch bit cleared)
     AddLabel(merge_label);
-    const auto result{OpPhi(U64, addr, available_label, fallback_result, fault_label)};
+    const auto offset_in_bda{OpBitwiseAnd(U64, address, caching_pagemask)};
+    const auto addr{
+        OpIAdd(U64, OpBitwiseAnd(U64, bda, Constant(U64, ~u64{1})), offset_in_bda)};
+    const auto result{OpSelect(U64, is_missing, u64_zero_value, addr)};
     OpReturnValue(result);
     OpFunctionEnd();
     return func;

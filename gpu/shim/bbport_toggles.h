@@ -1,6 +1,7 @@
 // bbport: optimizations that can be switched off while the game runs (BB_TOGGLE_FILE,
 // see runtime_memory.c), to find which one changes rendering without restarting.
 #pragma once
+#include <array>
 #include <atomic>
 #include <csetjmp>
 #include <chrono>
@@ -75,6 +76,7 @@ enum : std::uint64_t {
     SceneMipBias = 1ull << 57, ///< negative LOD bias of G-buffer samplers at reduced scene sizes
     /// One upscaler frame start per frame (Uncharted draws twice into its display buffer).
     OneFrameStart = 1ull << 59,
+    DeferredFenceWaits = 1ull << 60, ///< WaitRegMem: fences run but not yet written count as pending
     SleepingWaits = 1ull << 62, ///< waits on atomics sleep (WaitOnAddress, bbport_wait.h)
     // Bits 20-29 are used as raw debug toggles by the camera/object motion and the upscaler.
 };
@@ -85,12 +87,13 @@ inline bool Disabled(std::uint64_t bit) {
 /// Toggles in the second number of BB_TOGGLE_FILE ("mask mask2"; the first 64 bits are used).
 enum : std::uint64_t {
     TextureSetExact = 1, ///< memoized texture sets of exact images survive (un)registrations
-    PipelinedRaycasterCopies = 2, ///< 64-dword copies of GPU data run on the recording thread
-    ChainedEosLabels = 4, ///< end-of-shader labels written behind the deferred fences
-    VoLabelNoDrain = 8, ///< a met display buffer label wait does not drain the draw pipe
-    FaultReadbackHere = 16, ///< guest write faults on submitted GPU data read back on their thread
-    RecycledImages = 32, ///< images remade by format reuse the Vulkan images freed that way
-    TrackedStreamReads = 64, ///< (bit set) stream buffer reads go to the barrier tracker again
+    CpuWritePageCheck = 2, ///< CPU writes to big GPU-written images: only the written pages hashed
+    PipelinedRaycasterCopies = 4, ///< 64-dword copies of GPU data run on the recording thread
+    ChainedEosLabels = 8, ///< end-of-shader labels written behind the deferred fences
+    VoLabelNoDrain = 16, ///< a met display buffer label wait does not drain the draw pipe
+    FaultReadbackHere = 32, ///< guest write faults on submitted GPU data read back on their thread
+    RecycledImages = 64, ///< images remade by format reuse the Vulkan images freed that way
+    TrackedStreamReads = 128, ///< (bit set) stream buffer reads go to the barrier tracker again
 };
 inline bool Disabled2(std::uint64_t bit) {
     return (__atomic_load_n(&runtime_disabled_optimizations2, __ATOMIC_RELAXED) & bit) != 0;
@@ -98,14 +101,19 @@ inline bool Disabled2(std::uint64_t bit) {
 } // namespace BbToggle
 
 namespace BbStats {
+/// bbport diagnosis (frame stats): Image::FindView lookups that missed the last view, the view
+/// entries they searched, views created, and the longest view list of one image (its address):
+/// a list that keeps growing makes every draw that binds the image slower.
+inline std::atomic<std::uint64_t> view_searches{0}, view_entries_searched{0}, views_created{0};
+inline std::atomic<std::uint32_t> view_list_max{0};
+inline std::atomic<std::uint64_t> view_list_max_address{0};
 /// Guest writes caught by page protection, and pages currently left unprotected as hot.
 inline std::atomic<std::uint64_t> tracker_faults{0};
 /// Guest writes to pages holding GPU data: the data dropped as dead (BB_DEAD_GPU_FRAMES) or read
 /// back first (waits for the GPU).
 inline std::atomic<std::uint64_t> dead_gpu_drops{0}, gpu_read_backs{0};
-/// ... or recent GPU data kept and merged at the next upload (BufferCache::ShadowGpuData).
-inline std::atomic<std::uint64_t> gpu_merges{0};
-/// ... or read back on the second queue (GPU work done; BufferCache::DownloadOnSideQueue).
+/// ... or read back on the second queue (waits for the writing GPU work only;
+/// BufferCache::DownloadOnSideQueue).
 inline std::atomic<std::uint64_t> gpu_side_downloads{0}, gpu_side_download_ns{0};
 /// ... of which on the faulting thread (BufferCache::ReadBackOnFaultThread).
 inline std::atomic<std::uint64_t> fault_thread_read_backs{0};
@@ -145,6 +153,16 @@ struct Timer {
 };
 /// Wall time the GPU command thread waited for guest submissions (ns).
 inline std::atomic<std::uint64_t> gpu_idle_ns{0};
+/// Guest write faults resolved in order with the draws (Liverpool::SendOrderedCommand): count,
+/// and the guest thread's wait split into queued until the command thread took it, then behind
+/// the draws until the draw recording thread ran it, then running.
+/// sceGnmSubmitDone: calls, the guest's wait for GPU idle in them, and done markers run while the
+/// next frame was being decoded (BB_SUBMIT_MARKERS) or at the dry point.
+inline std::array<std::atomic<std::uint64_t>, 4> gpu_idle_waits{}, gpu_idle_wait_ns{};
+inline std::atomic<std::uint64_t> submit_dones{0}, submit_done_wait_ns{0}, markers_mid{0},
+    markers_dry{0};
+inline std::atomic<std::uint64_t> ordered_faults{0}, ordered_pickup_ns{0}, ordered_behind_ns{0},
+    ordered_run_ns{0};
 /// Draws recorded into the reduced scene targets, and draws after the scene started.
 inline std::atomic<std::uint64_t> reduced_draws{0}, scene_draws{0};
 /// Wall time spent blocked in the scheduler (ns): waiting for the recording thread to drain,

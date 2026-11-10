@@ -4,6 +4,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -14,6 +15,8 @@
 #include <sys/resource.h>
 #endif
 #include "common/assert.h"
+#include "bbport_overlay.h"
+#include "bbport_threads.h"
 #include "bbport_toggles.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/debug.h"
@@ -28,16 +31,68 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "shader_recompiler/specialization.h"
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
 extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
+void BbHitchFlip(); // gpu/shim/bbport_sampler.cpp
 
 namespace Vulkan {
 extern std::atomic<u64> g_bb_compile_ns;
 extern std::atomic<u32> g_bb_compiles;
+extern std::atomic<u64> g_bb_translate_ns, g_bb_emit_ns, g_bb_module_ns, g_bb_cs_pipeline_ns,
+    g_bb_gfx_pipeline_ns;
+extern std::atomic<u32> g_bb_translations, g_bb_cs_pipelines, g_bb_gfx_pipelines;
 } // namespace Vulkan
 
+extern "C" double runtime_time_scale_now(void);
+extern "C" volatile int runtime_freeze_flag; // runtime_thread.c: the game's threads are held (preparation page/hold)
+
+namespace Vulkan {
+extern std::atomic<u64> g_flips;
+}
+extern "C" void (*bbgpu_thread_stack_dump)(const char* reason); // bbgpu.cpp
+
 namespace Libraries::VideoOut {
+
+// bbport diagnosis: BB_FLIP_TIMING=1 — presented flips that come less than one vblank or less
+// than 8 ms after the previous one (a guest timing its frames by vblank or flip timestamps then
+// sees a zero step), with the VS check's flip number, and every 600 flips a histogram and how
+// often the guest read the flip and vblank status.
+std::atomic<u64> flip_status_reads{0}, vblank_status_reads{0};
+static void NoteFlipTiming(u64 process_time, u64 vblank_count) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_FLIP_TIMING");
+        return env && env[0] == '1';
+    }();
+    if (!enabled) {
+        return;
+    }
+    static u64 prev_time = 0, prev_vblank = 0, flips = 0, reports = 0;
+    static std::array<u64, 4> hist{};
+    const u64 dv = vblank_count - prev_vblank;
+    const u64 dt = process_time - prev_time;
+    ++flips;
+    if (flips > 1) {
+        ++hist[std::min<u64>(dv, 3)];
+        if ((dv == 0 || dt < 8000) && reports++ < 2000) {
+            std::printf("Flip timing: VS flip %llu presented %llu vblanks / %llu us after the last\n",
+                        static_cast<unsigned long long>(Vulkan::g_flips.load()),
+                        static_cast<unsigned long long>(dv), static_cast<unsigned long long>(dt));
+        }
+    }
+    prev_time = process_time;
+    prev_vblank = vblank_count;
+    if (flips % 600 == 0) {
+        std::printf("Flip timing: %llu flips; vblanks between flips 0:%llu 1:%llu 2:%llu 3+:%llu; "
+                    "guest read flip status %llu, vblank status %llu times\n",
+                    static_cast<unsigned long long>(flips), static_cast<unsigned long long>(hist[0]),
+                    static_cast<unsigned long long>(hist[1]), static_cast<unsigned long long>(hist[2]),
+                    static_cast<unsigned long long>(hist[3]),
+                    static_cast<unsigned long long>(flip_status_reads.load()),
+                    static_cast<unsigned long long>(vblank_status_reads.load()));
+    }
+}
 
 constexpr static bool Is32BppPixelFormat(PixelFormat format) {
     switch (format) {
@@ -205,6 +260,42 @@ VideoOutDriver::VideoOutDriver(u32 width, u32 height) {
         swap_thread = std::jthread([&](std::stop_token token) { SwapThread(token); });
     }
     present_thread = std::jthread([&](std::stop_token token) { PresentThread(token); });
+    // bbport: a freeze where no GPU wait is stuck (a player's "not responding" in U2 chapter 10)
+    // left nothing in the log. When the game has shown no new frame for BB_FREEZE_DUMP_SECONDS
+    // (20; 0: off) after its first, every thread's stack goes into the log, once a session.
+    static const unsigned freeze_seconds = [] {
+        const char* env = std::getenv("BB_FREEZE_DUMP_SECONDS");
+        return env ? static_cast<unsigned>(std::strtoul(env, nullptr, 10)) : 20u;
+    }();
+    if (freeze_seconds) {
+        watchdog_thread = std::jthread([](std::stop_token token) {
+            Common::SetCurrentThreadName("bb:FreezeWatch");
+            u64 last = 0;
+            auto since = std::chrono::steady_clock::now();
+            while (!token.stop_requested()) {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                const u64 flips = Vulkan::g_flips.load(std::memory_order_relaxed);
+                const auto now = std::chrono::steady_clock::now();
+                // The preparation page or hold stops the game's flips on purpose (20-35 s with a cold driver
+                // cache): not a freeze, and it must not spend the one dump. The count restarts when it ends.
+                const bool held = runtime_freeze_flag != 0 || BbOverlay::PreparationScreenActive();
+                if (held || flips != last || flips == 0) {
+                    last = flips;
+                    since = now;
+                    continue;
+                }
+                if (now - since >= std::chrono::seconds(freeze_seconds)) {
+                    std::printf("Freeze: no new frame for %u s (game flip %llu)\n", freeze_seconds,
+                                static_cast<unsigned long long>(flips));
+                    std::fflush(stdout);
+                    if (bbgpu_thread_stack_dump) {
+                        bbgpu_thread_stack_dump("no new frame");
+                    }
+                    return;
+                }
+            }
+        });
+    }
 }
 
 void VideoOutDriver::RunPresenter(std::function<void()> work, bool if_idle) {
@@ -224,7 +315,9 @@ void VideoOutDriver::RunPresenter(std::function<void()> work, bool if_idle) {
 
 void VideoOutDriver::SwapThread(std::stop_token token) {
     Common::SetCurrentThreadName("bb:Present");
+    BbThreads::PreferPerformanceCores(); // bbport: hybrid CPUs
     while (true) {
+        BbThreads::SampleCore(BbThreads::CorePresent);
         std::function<void()> work;
         {
             std::unique_lock lock{swap_mutex};
@@ -299,6 +392,11 @@ VideoOutPort* VideoOutDriver::GetPort(int handle) {
 
 int VideoOutDriver::RegisterBuffers(VideoOutPort* port, s32 startIndex, void* const* addresses,
                                     s32 bufferNum, const BufferAttribute* attribute) {
+    // bbport: the display buffers the game registers (their size follows the game's own render
+    // resolution, not necessarily the one VideoOut reports).
+    std::printf("VideoOut: the game registered %d display buffers of %ux%u (pitch %u, format %#x)\n",
+                bufferNum, attribute->width, attribute->height, attribute->pitch_in_pixel,
+                static_cast<u32>(attribute->pixel_format));
     const s32 group_index = port->FindFreeGroup();
     if (group_index >= MaxDisplayBufferGroups) {
         return ORBIS_VIDEO_OUT_ERROR_NO_EMPTY_SLOT;
@@ -450,6 +548,7 @@ void VideoOutDriver::Flip(const Request& req) {
     });
     Vulkan::FrameCapture::OnFlip(req.index >= 0 ? req.port->buffer_slots[req.index].address_left
                                                 : 0);
+    BbHitchFlip(); // gpu/shim/bbport_sampler.cpp (BB_HITCH_MS): a long frame gets a report
 
     // bbport: BB_FRAME_STATS=1 prints flip rate and frame time spread every 5 seconds.
     static const bool frame_stats = EmulatorSettingsImpl::Flag("BB_FRAME_STATS", false);
@@ -576,6 +675,11 @@ void VideoOutDriver::Flip(const Request& req) {
         if (window >= 5.0) {
             const u32 compiles = Vulkan::g_bb_compiles.exchange(0);
             const u64 compile_ns = Vulkan::g_bb_compile_ns.exchange(0);
+            if (const u32 mismatches = Shader::g_spec_count_mismatches.exchange(0)) {
+                std::printf("Specializations: %u comparisons of permutations with another number of resources "
+                            "(kept apart)\n",
+                            mismatches);
+            }
             const u64 direct = Vulkan::Scheduler::direct_recordings.exchange(0);
             const u64 faults = BbStats::tracker_faults.exchange(0);
             // GPU command thread CPU time per draw: comparable between builds even when the scene
@@ -592,7 +696,7 @@ void VideoOutDriver::Flip(const Request& req) {
             const u64 side_downloads = BbStats::gpu_side_downloads.exchange(0);
             std::printf("Frame stats: %.1f FPS, worst frame %.1f ms (vblank %u Hz); "
                         "%u shader/pipeline compiles, %.1f ms; %llu recorder syncs; "
-                        "%.0f write faults/s (%.0f/s over dead GPU data, %.0f/s merged, "
+                        "%.0f write faults/s (%.0f/s over dead GPU data, "
                         "%.0f/s read back, %.0f/s on the side queue (%.0f/s on the faulting "
                         "thread), %.0f us each), "
                         "%lld hot pages; GPU thread %.2f us/draw, "
@@ -602,7 +706,6 @@ void VideoOutDriver::Flip(const Request& req) {
                         frames / window, worst_ms, EmulatorSettings.GetVblankFrequency(), compiles,
                         compile_ns / 1e6, static_cast<unsigned long long>(direct),
                         faults / window, BbStats::dead_gpu_drops.exchange(0) / window,
-                        BbStats::gpu_merges.exchange(0) / window,
                         BbStats::gpu_read_backs.exchange(0) / window,
                         side_downloads / window,
                         BbStats::fault_thread_read_backs.exchange(0) / window,
@@ -619,23 +722,100 @@ void VideoOutDriver::Flip(const Request& req) {
                         BbStats::tick_wait_ns.exchange(0) / (window * 1e7),
                         frames ? double(BbStats::reduced_draws.exchange(0)) / frames : 0.0,
                         frames ? double(BbStats::scene_draws.exchange(0)) / frames : 0.0);
+            // bbport diagnosis: the guest's wait in sceGnmSubmitDone for GPU idle per frame, and
+            // the done markers run mid-queue (BB_SUBMIT_MARKERS) or at the dry point.
+            if (const u64 n = BbStats::submit_dones.exchange(0)) {
+                std::printf("Submit done: %.0f/s, guest waits %.2f ms each; markers %llu mid, "
+                            "%llu dry\n",
+                            n / window, BbStats::submit_done_wait_ns.exchange(0) / 1e6 / n,
+                            static_cast<unsigned long long>(BbStats::markers_mid.exchange(0)),
+                            static_cast<unsigned long long>(BbStats::markers_dry.exchange(0)));
+                const char* names[4] = {"doorbell", "submit", "submit+flip", "submit done"};
+                std::string line;
+                for (u32 site = 0; site < 4; ++site) {
+                    const u64 waits = BbStats::gpu_idle_waits[site].exchange(0);
+                    const u64 ns = BbStats::gpu_idle_wait_ns[site].exchange(0);
+                    if (waits) {
+                        line += fmt::format(" {} {:.0f}/s {:.2f} ms/frame;", names[site],
+                                            waits / window, ns / 1e6 / std::max<u64>(n, 1));
+                    }
+                }
+                std::printf("GPU idle waits:%s\n", line.c_str());
+            }
+            // bbport diagnosis: guest write faults resolved in order with the draws, and where the
+            // faulting game thread's wait went.
+            if (const u64 n = BbStats::ordered_faults.exchange(0)) {
+                std::printf("Fault waits: %.0f/s; per fault %.0f us until the command thread took "
+                            "it, %.0f us behind queued draws, %.0f us running\n",
+                            n / window, BbStats::ordered_pickup_ns.exchange(0) / 1e3 / n,
+                            BbStats::ordered_behind_ns.exchange(0) / 1e3 / n,
+                            BbStats::ordered_run_ns.exchange(0) / 1e3 / n);
+            }
+            // bbport diagnosis: image view lookups (a view list that keeps growing slows every
+            // draw that binds the image), and on hybrid CPUs the core kind of each render thread.
+            {
+                const u64 searches = BbStats::view_searches.exchange(0);
+                const u64 searched = BbStats::view_entries_searched.exchange(0);
+                std::printf("Image views: %.0f searches/s over %.0f entries/s (%.1f each), %llu "
+                            "created; longest list %u views (image 0x%llx)\n",
+                            searches / window, searched / window,
+                            searches ? double(searched) / searches : 0.0,
+                            static_cast<unsigned long long>(BbStats::views_created.exchange(0)),
+                            BbStats::view_list_max.load(),
+                            static_cast<unsigned long long>(BbStats::view_list_max_address.load()));
+#ifdef _WIN32
+                if (!BbThreads::PerformanceProcessors().empty()) {
+                    static constexpr const char* names[BbThreads::CoreRoles] = {
+                        "GPU command", "draw recording", "Vulkan recording", "present"};
+                    std::string line;
+                    for (int r = 0; r < BbThreads::CoreRoles; ++r) {
+                        const unsigned e = BbThreads::core_samples[r][0].exchange(0);
+                        const unsigned p = BbThreads::core_samples[r][1].exchange(0);
+                        char part[96];
+                        std::snprintf(part, sizeof(part), "%s%s %.0f%%", r ? ", " : "", names[r],
+                                      e + p ? 100.0 * p / (e + p) : 0.0);
+                        line += part;
+                    }
+                    std::printf("Render threads on performance cores: %s\n", line.c_str());
+                }
+#endif
+            }
+            // Where the compile time went (shader translation, SPIR-V, modules, pipelines).
+            if (compiles) {
+                std::printf("Compile time: %u shaders translated %.1f ms, SPIR-V %.1f ms, modules "
+                            "%.1f ms; %u compute pipelines %.1f ms; %u graphics pipelines on the "
+                            "GPU thread %.1f ms\n",
+                            Vulkan::g_bb_translations.exchange(0),
+                            Vulkan::g_bb_translate_ns.exchange(0) / 1e6,
+                            Vulkan::g_bb_emit_ns.exchange(0) / 1e6,
+                            Vulkan::g_bb_module_ns.exchange(0) / 1e6,
+                            Vulkan::g_bb_cs_pipelines.exchange(0),
+                            Vulkan::g_bb_cs_pipeline_ns.exchange(0) / 1e6,
+                            Vulkan::g_bb_gfx_pipelines.exchange(0),
+                            Vulkan::g_bb_gfx_pipeline_ns.exchange(0) / 1e6);
+            }
             // Frame pacing: spread of the guest flip intervals (judder that the mean hides).
             if (intervals.size() > 2) {
                 std::vector<double> sorted = intervals;
                 std::sort(sorted.begin(), sorted.end());
                 const double median = sorted[sorted.size() / 2];
                 double sum = 0, sq = 0;
-                u32 spikes = 0;
+                u32 spikes = 0, over25 = 0, over33 = 0, over50 = 0;
                 for (const double ms : intervals) {
                     sum += ms;
                     sq += ms * ms;
                     spikes += ms > 1.5 * median;
+                    // Hitches by absolute length (comparable between runs at any frame rate).
+                    over25 += ms > 25.0;
+                    over33 += ms > 33.3;
+                    over50 += ms > 50.0;
                 }
                 const double mean = sum / intervals.size();
                 std::printf("Frame pacing: median %.2f ms, stddev %.2f ms, p99 %.2f ms, "
-                            "%u frames over 1.5x median\n",
+                            "%u frames over 1.5x median; frames over 25/33/50 ms: %u/%u/%u\n",
                             median, std::sqrt(std::max(0.0, sq / intervals.size() - mean * mean)),
-                            sorted[std::min(sorted.size() - 1, sorted.size() * 99 / 100)], spikes);
+                            sorted[std::min(sorted.size() - 1, sorted.size() * 99 / 100)], spikes,
+                            over25, over33, over50);
             }
             // The guest's frame-ahead wait (sceGnmSubmitAndFlipCommandBuffers) in the window.
             std::printf("Frame-ahead wait: %.1f ms total over %llu flips, %llu waits over 2 ms, "
@@ -665,6 +845,7 @@ void VideoOutDriver::Flip(const Request& req) {
             --flip_status.gc_queue_num;
         }
         --flip_status.flip_pending_num;
+        NoteFlipTiming(flip_status.process_time, main_port.vblank_status.count);
     }
 
     // Trigger flip events for the port.
@@ -736,6 +917,13 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
             static s64 window = now;
             const s64 ms = gap / 1'000'000;
             ++buckets[ms < 4 ? 0 : ms < 10 ? 1 : ms < 15 ? 2 : ms < 20 ? 3 : ms < 40 ? 4 : 5];
+            // Frames well off the 60 Hz cadence, with the VS check's flip number.
+            static u32 odd_reports = 0;
+            if ((gap < 10'000'000 || gap > 25'000'000) && odd_reports++ < 3000) {
+                std::printf("Flip gap: VS flip %llu after %.1f ms\n",
+                            static_cast<unsigned long long>(Vulkan::g_flips.load()),
+                            static_cast<double>(gap) / 1e6);
+            }
             if (now - window >= 5'000'000'000) {
                 std::printf("Flip gaps: <4 ms %u, 4-10 %u, 10-15 %u, 15-20 %u, 20-40 %u, 40+ %u\n",
                             buckets[0], buckets[1], buckets[2], buckets[3], buckets[4],
@@ -882,11 +1070,50 @@ s64 LastFlipIntervalNs() {
     return last_flip_interval_ns.load(std::memory_order_relaxed);
 }
 
+void PaceGuestFlip() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_FRAME_PACE");
+        return env && env[0] == '1';
+    }();
+    if (!enabled) {
+        return;
+    }
+    // the frame limit's period, else the vblank's (a game at the display rate)
+    static const auto period = std::chrono::nanoseconds(
+        1000000000 / (EmulatorSettings.GetFrameLimit() ? EmulatorSettings.GetFrameLimit()
+                                                       : EmulatorSettings.GetVblankFrequency()));
+    static const bool logged = [] {
+        std::printf("VideoOut: guest flips paced (BB_FRAME_PACE)\n");
+        return true;
+    }();
+    (void)logged;
+    static std::mutex pace_mutex;
+    static std::chrono::steady_clock::time_point next{};
+    std::chrono::steady_clock::time_point slot;
+    {
+        std::scoped_lock lock{pace_mutex};
+        const auto now = std::chrono::steady_clock::now();
+        // one period after the last slot; a frame later than that starts the cadence again from now
+        next = next.time_since_epoch().count() == 0 || next + period < now ? now : next;
+        slot = next;
+        next += period;
+    }
+    // sleep to within 1 ms of the slot (Windows sleeps are ~1 ms coarse), then spin
+    const auto coarse = slot - std::chrono::milliseconds(1);
+    if (std::chrono::steady_clock::now() < coarse) {
+        std::this_thread::sleep_until(coarse);
+    }
+    while (std::chrono::steady_clock::now() < slot) {
+        std::this_thread::yield();
+    }
+}
+
 void VideoOutDriver::PresentThread(std::stop_token token) {
     const std::chrono::nanoseconds vblank_period(1000000000 /
                                                  EmulatorSettings.GetVblankFrequency());
 
     Common::SetCurrentThreadName("shadPS4:PresentThread");
+    BbThreads::PreferPerformanceCores(); // bbport: hybrid CPUs
     Common::SetCurrentThreadRealtime(vblank_period);
 
     Common::AccurateTimer timer{vblank_period};
@@ -931,6 +1158,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
     while (!token.stop_requested()) {
         timer.LimitDebt(max_debt);
+        BbThreads::SampleCore(BbThreads::CorePresent);
         timer.Start();
         const auto tick_deadline = std::chrono::steady_clock::now() + vblank_period;
 
@@ -938,6 +1166,20 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             DrawLastFrame();
             timer.End();
             continue;
+        }
+        // bbport diagnosis (BB_TIME_SCALE, runtime_kernel.c): at a scale below 1 only that share
+        // of the vblank ticks reach the guest, matching its slowed clocks.
+        {
+            static double share = 0.0;
+            const double scale = runtime_time_scale_now();
+            if (scale < 1.0) {
+                share += scale;
+                if (share < 1.0) {
+                    timer.End();
+                    continue;
+                }
+                share -= 1.0;
+            }
         }
 
         // Check if it's time to take a request.
@@ -952,14 +1194,29 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             next_movie_vblank = std::max(next_movie_vblank + movie_period, now - movie_period);
         }
         const bool flip_slot = movie || !frame_limit || now >= next_flip;
-        if (flip_slot && vblank_status.count % (main_port.flip_rate + 1) == 0) {
+        // bbport: while the game's threads are frozen (preparation page/hold) its clocks stand still
+        // (runtime_kernel.c) and so do its vblanks: no count step and no events, so it resumes without a jump. A
+        // host tick count paces the frames here meanwhile (the frozen vblank count would stall them).
+        static u64 frozen_ticks = 0;
+        const bool guest_frozen = runtime_freeze_flag != 0;
+        const u64 tick = guest_frozen ? frozen_ticks++ : vblank_status.count;
+        // bbport: the full-screen preparation page is drawn opaque over whatever is presented; before the game opens
+        // its video port, blank frames carry it at half the vblank rate (holding the game's flips instead upset its
+        // frame rotation: the title flickered afterwards).
+        if (BbOverlay::PreparationScreenActive() && !main_port.is_open) {
+            if (tick % 2 == 0) {
+                DrawBlankFrame();
+            }
+        } else if (flip_slot && tick % (main_port.flip_rate + 1) == 0) {
             const auto request = receive_request();
             if (request && frame_limit) {
                 next_flip = std::max(next_flip + frame_period, now - frame_period);
             }
             if (!request) {
                 if (timer.GetTotalWait().count() < 0) { // Dont draw too fast
-                    if (!main_port.is_open) {
+                    // bbport: the page over a later launch's wait (the game held after it opened its video port,
+                    // vk_pipeline_serialization.cpp): no flips come, so blank frames carry the page (opaque).
+                    if (!main_port.is_open || BbOverlay::PreparationScreenActive()) {
                         DrawBlankFrame();
                     } else if (ImGui::Core::MustKeepDrawing()) {
                         DrawLastFrame();
@@ -971,7 +1228,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             }
         }
 
-        {
+        if (!guest_frozen) {
             // Needs lock here as can be concurrently read by `sceVideoOutGetVblankStatus`
             std::scoped_lock lock{main_port.vo_mutex};
 

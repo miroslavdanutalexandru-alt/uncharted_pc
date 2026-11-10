@@ -17,6 +17,8 @@
 #include <boost/asio/io_context.hpp>
 #include "common/polyfill_thread.h"
 #include "video_core/renderdoc.h"
+#include "video_core/amdgpu/liverpool.h"
+#include "video_core/renderer_vulkan/vk_presenter.h"
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -35,11 +37,14 @@
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/texture_cache/button_prompts.h"
+#include "video_core/renderer_vulkan/vk_low_latency.h"
 
 extern "C" {
 // runtime_memory.c
 int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
 int runtime_memory_write_backing(uintptr_t address, const void* data, uint64_t size);
+int runtime_memory_merge_backing(uintptr_t address, const void* expected, const void* data,
+                                 uint64_t size);
 uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size);
 int runtime_memory_region(uintptr_t address, uintptr_t* start, uintptr_t* end, int* mapped);
 void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int write);
@@ -48,6 +53,7 @@ typedef void (*RuntimeGpuRange)(uintptr_t address, uint64_t size);
 uint64_t runtime_process_time_us(void);
 uint64_t runtime_process_time_counter(void);
 uint64_t runtime_tsc_frequency(void);
+uint64_t runtime_guest_tsc(void);
 int32_t* runtime_errno(void);
 void runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuRange unmap, RuntimeGpuRange invalidate);
 }
@@ -110,7 +116,14 @@ void MemoryManager::InvalidateMemory(VAddr address, u64 size) {
 u64 MemoryManager::ClampRangeSize(VAddr virtual_addr, u64 size) {
     return runtime_memory_clamp(virtual_addr, size);
 }
+extern "C" bool BbEopTraceOn();
+extern "C" void BbEopTraceRead(u64 address, u64 size, const char* path);
+extern "C" void BbHleReadCheck(u64 address, u64 size, const char* what); // diagnosis, vk_rasterizer.cpp
 static void CopySparseSerial(VAddr source, u8* dest, u64 size) {
+    BbHleReadCheck(source, size, "a guest memory copy");
+    if (BbEopTraceOn()) {
+        BbEopTraceRead(source, size, "guest copy");
+    }
     while (size) {
         uintptr_t start = 0, end = 0;
         int mapped = 0;
@@ -138,6 +151,10 @@ bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
     BbWriteLog::Note(reinterpret_cast<uintptr_t>(address), data, size, BbWriteLog::Backing);
     return runtime_memory_write_backing(reinterpret_cast<uintptr_t>(address), data, size) != 0;
 }
+bool MemoryManager::TryMergeBacking(void* address, const void* expected, const void* data, u64 size) {
+    BbWriteLog::Note(reinterpret_cast<uintptr_t>(address), data, size, BbWriteLog::Backing);
+    return runtime_memory_merge_backing(reinterpret_cast<uintptr_t>(address), expected, data, size) != 0;
+}
 void AddressSpace::Protect(VAddr virtual_addr, u64 size, MemoryPermission perms) {
     BbStats::Timer timer{BbStats::t_protect};
     const u64 pages = (size + 4095) / 4096;
@@ -160,7 +177,8 @@ boost::icl::interval_set<VAddr> AddressSpace::GetUsableRegions() {
 // Kernel services the vendored libraries call directly.
 namespace Libraries::Kernel {
 u64 PS4_SYSV_ABI sceKernelGetTscFrequency() { return runtime_tsc_frequency(); }
-u64 PS4_SYSV_ABI sceKernelReadTsc() { return Common::FencedRDTSC(); }
+// The flip and vblank timestamps: the guest's TSC, scaled under BB_TIME_SCALE.
+u64 PS4_SYSV_ABI sceKernelReadTsc() { return runtime_guest_tsc(); }
 u64 PS4_SYSV_ABI sceKernelGetProcessTime() { return runtime_process_time_us(); }
 u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounter() { return runtime_process_time_counter(); }
 u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounterFrequency() { return 1'000'000'000; }
@@ -194,7 +212,22 @@ u32 BbDisplayRefreshHz() {
     return hz;
 }
 
-#ifdef BB_PGO_GENERATE
+#if defined(BB_PGO_GENERATE) && defined(BB_PGO_CLANG)
+extern "C" int __llvm_profile_write_file(void);
+// Instrumented clang build (perf7, BB_PGO=generate): the counters only grow, so each write replaces the file
+// (LLVM_PROFILE_FILE, a fixed name) with the totals so far; the game often ends without the exit-time write.
+static void StartProfileWriter() {
+    std::thread([] {
+        Common::SetCurrentThreadName("bb:pgo");
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(30));
+            const int result = __llvm_profile_write_file();
+            std::printf("PGO: profile written (%d)\n", result);
+            std::fflush(stdout);
+        }
+    }).detach();
+}
+#elif defined(BB_PGO_GENERATE)
 extern "C" void __gcov_dump(void);
 extern "C" void __gcov_reset(void);
 // Instrumented build (BB_PGO=generate): the game often ends through _exit (watchdog, guest
@@ -213,8 +246,11 @@ static void StartProfileWriter() {
 }
 #endif
 
+void BbSamplerStart(); // bbport_sampler.cpp (BB_SAMPLE_THREADS)
+
 extern "C" int bbgpu_init(const BbGpuConfig* config) {
     BbSettings::Load();
+    BbSamplerStart();
 #ifdef BB_PGO_GENERATE
     StartProfileWriter();
 #endif
@@ -225,6 +261,17 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     if (config->user_dir) setenv("BB_GPU_USER_DIR", config->user_dir, 0);
 #endif
     Core::Emulator::FillElfInfo(*config);
+    // bbport: BB_PREPARE_ONLY=1 (the launcher's Prepare shaders button): the shaders are prepared with no window and
+    // the game never starts; the process ends as the window's quit path ends it.
+    if (const char* only = std::getenv("BB_PREPARE_ONLY"); only && only[0] == '1') {
+        Vulkan::PrepareShadersWithoutWindow(new AmdGpu::Liverpool());
+        std::printf("Preparation only: done\n");
+        std::fflush(stdout);
+#ifdef _WIN32
+        TerminateProcess(GetCurrentProcess(), 0);
+#endif
+        std::_Exit(0);
+    }
     const std::string title = config->title ? config->title : "Uncharted";
     s32 width = config->width, height = config->height;
     // bbport: BB_WINDOW_SIZE=WxH: the window's size (the game's frame is scaled to it, with
@@ -245,11 +292,30 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
             g_window_ready = true;
         }
         g_window_cv.notify_all();
-        while (window->PollEvents()) {
+        // A window thread that stops pumping holds up presenting (the controller off/on hitch, 0.3.6.44: 190-260 ms):
+        // slow passes are logged, with the time, to find what blocks.
+        for (;;) {
+            const auto poll_start = std::chrono::steady_clock::now();
+            const bool open = window->PollEvents();
+            const double poll_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - poll_start).count();
+            if (poll_ms > 20.0) {
+                static int noted = 0;
+                if (noted++ < 30) {
+                    std::printf("Window: event pump took %.0f ms\n", poll_ms);
+                }
+            }
+            if (!open) {
+                break;
+            }
             SDL_WaitEventTimeout(nullptr, 2); // (wakes at once on an event: mouse motion arrives without a delay)
         }
         std::printf("Window closed (close button, Alt+F4 or system quit request)\n");
         std::fflush(stdout);
+        // bbport: gone from the screen at once; the shader cache's last writes (FlushPipelineCacheForExit, up to 10 s)
+        // happen behind it, so a slow disk never shows a window that does not respond.
+        SDL_HideWindow(window->GetSDLWindow());
+        SDL_PumpEvents();
         Vulkan::FlushPipelineCacheForExit();
 #ifdef _WIN32
         // bbport: _Exit is ExitProcess on Windows, which still runs every DLL's detach code with
@@ -334,6 +400,8 @@ extern "C" int bbgpu_handle_fault(void* ucontext, void* address) {
     return handled ? 1 : 0;
 }
 
+extern "C" void (*bbgpu_thread_stack_dump)(const char* reason) = nullptr;
+
 extern "C" unsigned bbgpu_symbol_count(void) {
     return unsigned(g_symbols.size());
 }
@@ -413,6 +481,14 @@ extern "C" void bbgpu_overlay_key_configure(int slot, int kind, int code) {
 
 extern "C" int bbgpu_overlay_captures_input(void) {
     return BbOverlay::CapturesInput() ? 1 : 0;
+}
+
+extern "C" int bbgpu_preparation_screen(void) {
+    return BbOverlay::PreparationScreenActive() ? 1 : 0;
+}
+
+extern "C" void bbgpu_input_sample(void) {
+    Vulkan::LowLatency::InputSample();
 }
 
 extern "C" void bbgpu_prepare_exit(void) {

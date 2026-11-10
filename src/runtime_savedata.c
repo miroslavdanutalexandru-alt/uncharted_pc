@@ -154,6 +154,185 @@ static int remove_entry(const char *path, const struct stat *st, int flag, struc
 static void remove_tree(const char *path) { nftw(path,remove_entry,16,FTW_DEPTH|FTW_PHYS); }
 #endif
 
+/* Save auto-repair (the idea from BilalReloaded's port 0.8.0, his #311: a power cut while saving).
+ * Each time the game closes a save, every file in it that holds data (not empty, not all zero bytes)
+ * is copied to <title>.backups/auto/<dir name>/; a file that is empty or all zeros is never copied,
+ * so a good backup is never replaced by a broken file. The close also writes <dir name>/.closed: per
+ * file whether that close left it with data ("D <path>") or empty or all zeros ("E <path>").
+ * When the game opens a save, a file in it that is empty or all zeros while its backup holds data is
+ * put back from the backup (logged) only if the last close left it with data: it was broken outside a
+ * close (a power cut or a crash while saving), not emptied by the game itself (backups from builds
+ * without .closed: repaired as before). Files are only repaired, never added or removed, and a file
+ * with data is never overwritten. A save the game deletes moves its backup to <dir name>.deleted, and
+ * a save whose folder is gone when the game opens or creates it (a new save, or one deleted outside the
+ * game) moves it to <dir name>.stale: a new save of that name is not "repaired" from the old one.
+ * The practice copy of checkpoint jumps is left alone. BB_SAVE_BACKUP=0: off. */
+#define BACKUP_MAX_FILE (256u<<20)
+static pthread_mutex_t backup_lock=PTHREAD_MUTEX_INITIALIZER;
+static int backup_enabled(void) {
+    static int on=-1;
+    if (on<0) { const char *e=getenv("BB_SAVE_BACKUP"); on=!(e && e[0]=='0'); }
+    return on;
+}
+/* A whole file (NULL: missing, unreadable or too big); *size its length. */
+static unsigned char *read_whole(const char *path, size_t *size) {
+    *size=0;
+    FILE *f=fopen(path,"rb");
+    if (!f) return NULL;
+    unsigned char *data=NULL;
+    long n=fseek(f,0,SEEK_END) ? -1 : ftell(f);
+    if (n>=0 && (unsigned long)n<=BACKUP_MAX_FILE && !fseek(f,0,SEEK_SET)) {
+        data=malloc(n ? (size_t)n : 1);
+        if (data && fread(data,1,(size_t)n,f)!=(size_t)n) { free(data); data=NULL; }
+        if (data) *size=(size_t)n;
+    }
+    fclose(f);
+    return data;
+}
+static int holds_data(const unsigned char *data, size_t size) {
+    for (size_t i=0;data && i<size;++i) if (data[i]) return 1;
+    return 0;
+}
+static int is_temp_name(const char *name) {
+    const size_t n=strlen(name);
+    return name[0]=='.' || (n>6 && !strcmp(name+n-6,".bbtmp"));
+}
+/* The last close's state of a save's files (.closed in its backup): a text of "D <path>\n" / "E <path>\n" lines. */
+typedef struct { char *text; size_t size, capacity; } Closed;
+static void closed_add(Closed *c, char kind, const char *rel) {
+    const size_t n=strlen(rel)+3;
+    if (c->size+n+1>c->capacity) {
+        size_t capacity=c->capacity ? c->capacity*2 : 1024;
+        while (capacity<c->size+n+1) capacity*=2;
+        char *text=realloc(c->text,capacity);
+        if (!text) return;
+        c->text=text; c->capacity=capacity;
+    }
+    c->size+=(size_t)snprintf(c->text+c->size,c->capacity-c->size,"%c %s\n",kind,rel);
+}
+/* Whether the last close left `rel` with data (`closed`: the .closed text, "\n" first). */
+static int closed_had_data(const char *closed, const char *rel) {
+    char needle[800];
+    snprintf(needle,sizeof(needle),"\nD %s\n",rel);
+    return strstr(closed,needle)!=NULL;
+}
+/* backup=1: the files of `from` (the save) that hold data into `to` (its backup), each file's state into `out`.
+ * backup=0: the files of `to` (the save) that are empty or all zeros put back from `from` (the backup), if `closed`
+ * (the last close's states; NULL: not known) says that close left them with data. `rel`: the path in the save. */
+static void backup_walk(const char *from, const char *to, int backup, int depth, const char *save, const char *rel,
+                        Closed *out, const char *closed) {
+    if (depth>4) return;
+    DIR *dir=opendir(from);
+    if (!dir) return;
+    for (struct dirent *e; (e=readdir(dir));) {
+        if (is_temp_name(e->d_name)) continue;
+        char src[760], dst[760], path[700];
+        snprintf(src,sizeof(src),"%s/%s",from,e->d_name);
+        snprintf(dst,sizeof(dst),"%s/%s",to,e->d_name);
+        snprintf(path,sizeof(path),"%s%s%s",rel,*rel ? "/" : "",e->d_name);
+        struct stat st;
+        if (stat(src,&st)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            struct stat target;
+            if (backup || (!stat(dst,&target) && S_ISDIR(target.st_mode)))
+                backup_walk(src,dst,backup,depth+1,save,path,out,closed);
+            continue;
+        }
+        if (!S_ISREG(st.st_mode)) continue;
+        size_t src_size, dst_size;
+        unsigned char *src_data=read_whole(src,&src_size);
+        if (!src_data) continue;
+        struct stat target;
+        const int dst_exists=!stat(dst,&target) && S_ISREG(target.st_mode);
+        unsigned char *dst_data=dst_exists ? read_whole(dst,&dst_size) : NULL;
+        if (backup) {
+            if (out) closed_add(out,holds_data(src_data,src_size) ? 'D' : 'E',path);
+            /* only a file with data, and only when it changed */
+            if (holds_data(src_data,src_size) &&
+                !(dst_data && dst_size==src_size && !memcmp(dst_data,src_data,src_size))) {
+                if (make_dirs(to) || write_atomic(dst,src_data,src_size))
+                    printf("Runtime: save backup of '%s/%s' could not be written\n",save,e->d_name);
+            } else if (!holds_data(src_data,src_size)) {
+                printf("Runtime: save '%s/%s' is %s: its backup is kept as it was\n",save,e->d_name,
+                       src_size ? "all zeros" : "empty");
+            }
+        } else if (dst_exists && holds_data(src_data,src_size) && !holds_data(dst_data,dst_data ? dst_size : 0) &&
+                   (dst_data || !target.st_size)) {
+            /* (dst_data NULL with a size: unreadable, left alone) */
+            if (closed && !closed_had_data(closed,path))
+                printf("Runtime: save '%s/%s' is %s as the game left it at its last close: not restored\n",save,
+                       e->d_name,target.st_size ? "all zeros" : "empty");
+            else if (write_atomic(dst,src_data,src_size))
+                printf("Runtime: save '%s/%s' is %s and could not be restored from its backup\n",save,e->d_name,
+                       target.st_size ? "all zeros" : "empty");
+            else
+                printf("Runtime: save '%s/%s' was %s: restored from its backup (%zu bytes, backups/auto)\n",save,
+                       e->d_name,target.st_size ? "all zeros" : "empty",src_size);
+        }
+        free(src_data);
+        free(dst_data);
+    }
+    closedir(dir);
+}
+static void backup_path(const char *base, const char *name, char *out, size_t size) {
+    snprintf(out,size,"%s.backups/auto/%s",base,name);
+}
+/* host: the save's folder; only the player's own saves (base/name) are backed up. */
+static int backup_target(const char *host, char *base_out, size_t base_size, char *name_out, size_t name_size) {
+    const char *slash=strrchr(host,'/');
+    if (!slash || !backup_enabled()) return 0;
+    snprintf(base_out,base_size,"%.*s",(int)(slash-host),host);
+    snprintf(name_out,name_size,"%s",slash+1);
+    return !strstr(base_out,".backups");
+}
+static void save_backup(const char *host) {
+    char base[700], name[64], backup[800], closed_path[820];
+    if (!backup_target(host,base,sizeof(base),name,sizeof(name))) return;
+    backup_path(base,name,backup,sizeof(backup));
+    snprintf(closed_path,sizeof(closed_path),"%s/.closed",backup);
+    Closed closed={0};
+    pthread_mutex_lock(&backup_lock);
+    backup_walk(host,backup,1,0,name,"",&closed,NULL);
+    if (make_dirs(backup) || write_atomic(closed_path,closed.text ? closed.text : "",closed.size))
+        printf("Runtime: save backup state of '%s' could not be written\n",name);
+    pthread_mutex_unlock(&backup_lock);
+    free(closed.text);
+}
+static void save_repair(const char *host) {
+    char base[700], name[64], backup[800], closed_path[820];
+    if (!backup_target(host,base,sizeof(base),name,sizeof(name))) return;
+    backup_path(base,name,backup,sizeof(backup));
+    snprintf(closed_path,sizeof(closed_path),"%s/.closed",backup);
+    pthread_mutex_lock(&backup_lock);
+    size_t size=0;
+    unsigned char *text=read_whole(closed_path,&size);
+    char *closed=NULL;
+    if (text) {
+        closed=malloc(size+2);
+        if (closed) { closed[0]='\n'; memcpy(closed+1,text,size); closed[size+1]=0; }
+        free(text);
+    }
+    backup_walk(backup,host,0,0,name,"",NULL,closed);
+    pthread_mutex_unlock(&backup_lock);
+    free(closed);
+}
+/* The save's backup moved aside to <dir name><suffix> (replacing an older one there). */
+static void save_backup_aside(const char *host, const char *suffix, const char *why) {
+    char base[700], name[64], backup[800], old[820];
+    if (!backup_target(host,base,sizeof(base),name,sizeof(name))) return;
+    backup_path(base,name,backup,sizeof(backup));
+    snprintf(old,sizeof(old),"%s%s",backup,suffix);
+    pthread_mutex_lock(&backup_lock);
+    struct stat st;
+    if (!stat(backup,&st)) {
+        remove_tree(old);
+        if (rename(backup,old)) remove_tree(backup);
+        if (why) printf("Runtime: save '%s' %s: its old backup moved to backups/auto/%s%s\n",name,why,name,suffix);
+    }
+    pthread_mutex_unlock(&backup_lock);
+}
+
+
 /* BB_SAVE_TRACE=1 also logs the save data calls (mount, umount, search, delete). */
 static int trace_calls(void) { static int v=-1; if (v<0) { const char *e=getenv("BB_SAVE_TRACE"); v=e && e[0]=='1'; } return v; }
 static ABI int32_t save_initialize(const void *param) { (void)param; initialized=1; if (trace_calls()) puts("Save trace: sceSaveDataInitialize"); return 0; }
@@ -161,18 +340,53 @@ static ABI int32_t save_terminate(void) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     initialized=0; if (trace_calls()) puts("Save trace: sceSaveDataTerminate"); return 0;
 }
+/* The overlay's save slots (gpu/shim/bbport_saves.cpp): the folder of this title's saves, whether the game has
+ * any save open right now, and a slot chosen in the overlay ("Load", which restarts the game) put back before
+ * the game opens its first save. */
+static int32_t last_user=1;
+void bbport_saves_apply_pending(void);
+void bbport_saves_closed(const char *host_dir);
+int runtime_savedata_dir(char *out, size_t size) { root(last_user,NULL,out,size); return 0; }
+int runtime_savedata_mounted(void) {
+    pthread_mutex_lock(&lock);
+    int n=0;
+    for (int i=0;i<SLOTS;++i) n+=slots[i].used;
+    pthread_mutex_unlock(&lock);
+    return n;
+}
+/* Practice mode (checkpoint jumps, runtime_checkpoint.c): the campaign save of the running game (SAVEDATA0<game>0)
+ * is the practice copy the overlay made before the first jump, for mounting and for deleting alike (a game deleting
+ * its campaign save, on New Game say, must not delete the player's own). */
+static void practice_redirect(const char *base, const char *name, char *host, size_t host_size, char *meta,
+                              size_t meta_size) {
+    if (!runtime_checkpoint_practice()) return;
+    const char *exe=getenv("BB_EXE");
+    const int game=!exe ? 0 : strstr(exe,"big3") ? 3 : strstr(exe,"big2") ? 2 : !strcmp(exe,"eboot.bin") ? 1 : 0;
+    char campaign[16];
+    snprintf(campaign,sizeof(campaign),"SAVEDATA0%d0",game);
+    if (game && !strcmp(name,campaign)) {
+        snprintf(host,host_size,"%s.backups/u%d/practice/%s",base,game,name);
+        snprintf(meta,meta_size,"%s.backups/u%d/practice/%s.sce_sys",base,game,name);
+    }
+}
 static int32_t mount_impl(int32_t user, const char *title, const DirName *dir, uint32_t mode, MountResult *result) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     if (user<0) return ERR_INVALID_USER;
+    static pthread_once_t pending_once=PTHREAD_ONCE_INIT;
+    last_user=user;
+    pthread_once(&pending_once,bbport_saves_apply_pending);
     if (!dir || !result || !valid_name(dir->data,sizeof(dir->data))) return ERR_PARAMETER;
     char base[600], host[640], meta[680];
     root(user,title,base,sizeof(base));
     snprintf(host,sizeof(host),"%s/%s",base,dir->data);
     snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,dir->data);
+    practice_redirect(base,dir->data,host,sizeof(host),meta,sizeof(meta));
     struct stat st;
     int exists=!stat(host,&st) && S_ISDIR(st.st_mode);
     if ((mode & MODE_CREATE) && exists) return ERR_EXISTS;
     if (!(mode & (MODE_CREATE|MODE_CREATE2)) && !exists) return ERR_NOT_FOUND;
+    if (exists) save_repair(host); /* an empty or zeroed file (a power cut while saving) from its backup */
+    else save_backup_aside(host,".stale","has no folder"); /* new, or deleted outside the game */
     pthread_mutex_lock(&lock);
     int slot=-1;
     for (int i=0;i<SLOTS;++i) {
@@ -223,11 +437,17 @@ static ABI int32_t save_umount(const MountPoint *point) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     pthread_mutex_lock(&lock);
     int slot=slot_of(point);
+    char host[700]="";
     if (slot>=0) {
         if (trace_calls()) printf("Save trace: umount %s (%s)\n",point->data,slots[slot].host);
         runtime_file_unmount(point->data); slots[slot].used=slots[slot].writable=0;
+        snprintf(host,sizeof(host),"%s",slots[slot].host);
     }
     pthread_mutex_unlock(&lock);
+    /* A save closed: its files with data are backed up (save auto-repair), and the overlay's story save
+     * follows the game's campaign saves (bbport_saves.cpp). */
+    if (slot>=0) save_backup(host);
+    if (slot>=0) bbport_saves_closed(host);
     return slot>=0 ? 0 : ERR_NOT_FOUND;
 }
 static ABI int32_t save_set_param(const MountPoint *point, uint32_t type, const void *buffer, uint64_t size) {
@@ -272,10 +492,12 @@ static ABI int32_t save_delete(const Delete *d) {
     root(d->user,d->title ? d->title->data : NULL,base,sizeof(base));
     snprintf(host,sizeof(host),"%s/%s",base,d->dir->data);
     snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,d->dir->data);
+    practice_redirect(base,d->dir->data,host,sizeof(host),meta,sizeof(meta));
     struct stat st;
     if (stat(host,&st)) { printf("Runtime: save data '%s' not deleted (not found)\n",d->dir->data); return ERR_NOT_FOUND; }
     remove_tree(host);
     remove_tree(meta);
+    save_backup_aside(host,".deleted",NULL);
     printf("Runtime: save data '%s' deleted\n",d->dir->data);
     return 0;
 }

@@ -5,6 +5,8 @@
 #include "video_core/renderer_vulkan/vk_scene_resolution.h"
 #include "video_core/renderer_vulkan/ui_composition.h"
 
+#include <map>
+#include <set>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -21,6 +23,7 @@
 #include "bbport_threads.h"
 #include "common/thread.h"
 #include "bbport_toggles.h"
+#include <atomic>
 #include <chrono>
 #include "ffx_vk_portable.h"
 #include "video_core/host_shaders/upscale_merge_comp.h"
@@ -38,6 +41,10 @@
 #include "video_core/texture_cache/texture_cache.h"
 
 namespace Vulkan {
+extern std::atomic<long long> g_fade_cut_ns; // below (FadeReset)
+static int g_frames_since_cut = 100000; // bbport: frames since the last camera cut (dumps)
+void BbDrawLogNote(const char* text); // vk_rasterizer.cpp
+extern std::atomic<u64> g_flips;       // vk_rasterizer.cpp: flips so far
 
 namespace {
 
@@ -283,8 +290,8 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
     if (const char* res = std::getenv("BB_RENDER_RES")) {
         u32 w = 0, h = 0;
         if (std::sscanf(res, "%ux%u", &w, &h) == 2 && w && h) {
-            render_width = w;
-            render_height = h;
+            render_width = w & ~15u; // as runtime_patch_resolution rounds it
+            render_height = h & ~7u;
         }
     }
     // Scene depth copied into the output-size UI depth by a blit (depth aspect).
@@ -408,20 +415,28 @@ bool TemporalUpscaler::OnFrameStart() {
     // The guest's startup resolution patch remains in effect until restart. Keep the FSR
     // model at the applied preset while the menu saves the requested one for run.sh.
     // Velocity mode (Uncharted) runs at the game's own size: anti-aliasing (Native AA) only.
-    // BB_VELOCITY_SCALE=1 (experimental): reduced scene targets and the preset in Uncharted too.
-    static const bool velocity_scale = [] {
-        const char* v = std::getenv("BB_VELOCITY_SCALE");
-        return v && v[0] == '1';
+    // bbport (experiment): BB_UNCHARTED_SCALED=1 lets velocity mode (Uncharted) use the scaled
+    // presets and outputs too; BB_OUTPUT_RES then keeps its size (also non-16:9 ones).
+    // BB_VELOCITY_SCALE=1 is the same switch (this build's launcher sets it for the DLSS/FSR
+    // presets); without BB_OUTPUT_RES the output is the game's own size (BB_GAME_RES).
+    static const bool velocity_scaled = [] {
+        const char* env = std::getenv("BB_UNCHARTED_SCALED");
+        const char* alias = std::getenv("BB_VELOCITY_SCALE");
+        return (env && env[0] == '1') || (alias && alias[0] == '1');
     }();
-    const int preset = camera_motion.VelocityMode() && !velocity_scale
-                           ? 0 : BbSettings::RenderPreset();
+    static const bool custom_output = [] {
+        const char* env = std::getenv("BB_OUTPUT_RES");
+        return env && env[0];
+    }();
+    const bool native_only = camera_motion.VelocityMode() && !velocity_scaled;
+    BbSettings::Get().game_size_only.store(native_only, std::memory_order_relaxed);
+    const int preset = native_only ? 0 : BbSettings::RenderPreset();
     if (applied_preset != preset || settings.upscaler == BbSettings::UpscalerOff) failed = false;
     const bool active = Active();
     const bool jitter_on = active && settings.jitter && !BbToggle::Disabled(1u << 25);
     const int upscaler = settings.upscaler.load();
-    const int output =
-        camera_motion.VelocityMode() ? BbSettings::OutputDefault : settings.output_res.load();
-    const bool output_changed = !scaled_session && applied_output != output;
+    const int output = native_only ? BbSettings::OutputDefault : settings.output_res.load();
+    const bool output_changed = !scaled_session && !custom_output && applied_output != output;
     if (output_changed) {
         // Velocity mode outputs at the game's own size (BB_GAME_RES), the guest scene size.
         const auto native = SceneResolution::Native();
@@ -456,7 +471,6 @@ bool TemporalUpscaler::OnFrameStart() {
                                   upscaler == BbSettings::UpscalerFsr3);
         }
     }
-    BbSettings::Get().game_size_render = camera_motion.VelocityMode();
     if (camera_motion.VelocityMode()) {
         // The scene renders at the game's own size whatever the preset: report the size the
         // upscaler last took it at, or the game's size before that / with the upscaler off.
@@ -468,18 +482,37 @@ bool TemporalUpscaler::OnFrameStart() {
         BbSettings::Get().active_render_height =
             Scaled() ? render_height : scene_targets.Size().height;
     }
-    if (changed || !dispatched_last_frame) reset = true;
+    // bbport: once per shown frame. Velocity mode passes here for every draw into the display
+    // buffer (U3: ~6 a frame); after the upscale had set dispatched_last_frame, the next UI
+    // draw cleared it and the one after found it clear: every DLSS evaluation in U3 had its
+    // history reset, so each output was that frame alone, the jitter showing as a constant
+    // shake (the title screen's rifle and dunes, at native too).
+    const u64 start_now = g_flips.load(std::memory_order_relaxed);
+    const bool new_frame = start_now != start_flip;
+    start_flip = start_now;
+    if (changed || (new_frame && !dispatched_last_frame)) reset = true;
     if (changed) jitter_index = 0;
     applied_preset = preset;
     applied_output = output;
     applied_upscaler = upscaler;
     last_active = active;
     last_jitter = jitter_on;
-    dispatched_last_frame = false;
+    if (new_frame) {
+        dispatched_last_frame = false;
+    }
 
     // The display pass of an upscaled frame reads the upscaled UI image.
-    display_redirect = ui_phase;
-    ui_phase = false;
+    display_redirect = ui_phase && !velocity_ui;
+    // Velocity mode: every draw into the display buffer passes here, the UI drawn after the
+    // upscale too (Uncharted 3's tutorial text, then its button icons). Their UI phase lasts
+    // until the frame is shown; restarting it at the second UI draw sent the rest of the UI to
+    // the guest buffer and showed that one (no text, not upscaled).
+    const bool velocity_ui_on = velocity_ui && ui_phase &&
+                                g_flips.load(std::memory_order_relaxed) == velocity_ui_flip;
+    if (!velocity_ui_on) {
+        ui_phase = false;
+        velocity_ui = false;
+    }
     ui_read_barrier = false;
     done_this_frame = false;
     frame_gen_captured = false;
@@ -497,8 +530,43 @@ bool TemporalUpscaler::OnFrameStart() {
     // size, which survives the frame boundary (Performance 960 -> 1920 needs 32 phases).
     const u32 phases = Scaled() ? Motion::JitterPhases(render_width, target_width)
         : Motion::JitterPhases(scene_targets.Size().width, SceneResolution::Native().width);
+    // bbport: once per shown frame. In velocity mode every draw into the display buffer comes
+    // here, the UI drawn after the upscale too: U3's title screen stepped the sequence 6 times a
+    // frame, so with Performance's 33 phases the scene saw 11 badly spread positions (every
+    // sixth Halton point) and DLSS left its thin edges shimmering.
+    const u64 flip = g_flips.load(std::memory_order_relaxed);
+    if (flip == jitter_flip && !changed) {
+        return changed;
+    }
+    jitter_flip = flip;
     jitter_index = jitter_index % phases + 1;
     jitter = {Halton(jitter_index, 2) - 0.5f, Halton(jitter_index, 3) - 0.5f};
+    // bbport diagnosis (BB_JITTER_DIAG=1): jitter steps per shown frame, and the distinct jitter
+    // positions the upscaler was given over 5 s.
+    if (static const bool diag = std::getenv("BB_JITTER_DIAG") != nullptr; diag) {
+        static u32 last_flip = 0, steps = 0;
+        static std::map<u32, u32> steps_per_flip;
+        static std::set<u32> evaluated;
+        static auto window = std::chrono::steady_clock::now();
+        const u32 flip = g_flips.load(std::memory_order_relaxed);
+        if (flip != last_flip) {
+            ++steps_per_flip[steps];
+            steps = 0;
+            last_flip = flip;
+        }
+        ++steps;
+        evaluated.insert(jitter_index);
+        if (const auto now = std::chrono::steady_clock::now(); now - window >= std::chrono::seconds(5)) {
+            std::printf("Jitter diag (5 s): %u phases; steps per shown frame:", phases);
+            for (const auto& [n, count] : steps_per_flip) {
+                std::printf(" %u x%u", n, count);
+            }
+            std::printf("; %zu distinct jitter indices\n", evaluated.size());
+            steps_per_flip.clear();
+            evaluated.clear();
+            window = now;
+        }
+    }
     return changed;
 }
 
@@ -907,7 +975,12 @@ void TemporalUpscaler::RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color,
 void TemporalUpscaler::ExtraSharpen(vk::CommandBuffer cmdbuf, vk::Image target, bool ldr, u32 w,
                                     u32 h) {
     const auto& settings = BbSettings::Get();
-    const float extra = std::clamp(settings.sharpness.load(), 0.0f, 2.0f) - 1.0f;
+    // FSR 3/4 sharpen up to 1 themselves (their RCAS): this pass adds the rest. DLSS no longer
+    // sharpens (its sharpness parameter is ignored since 2.5.1, preset K included): the whole
+    // strength comes from here, so the launcher's Anti-aliasing sharpness works with DLSS too.
+    // XeSS has no sharpening of its own either (and its DP4a path on non-Intel GPUs is soft).
+    const float sharpness = std::clamp(settings.sharpness.load(), 0.0f, 2.0f);
+    const float extra = (UseDlss() || UseXess()) ? sharpness : sharpness - 1.0f;
     if (!settings.sharpen || extra <= 0.0f) {
         return;
     }
@@ -1186,11 +1259,34 @@ void TemporalUpscaler::Run() {
     if (color.info.pixel_format != vk::Format::eR16G16B16A16Sfloat ||
         depth.info.size.width != ow || depth.info.size.height != oh ||
         !(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
+        // bbport: say so once: this path silently did nothing in U1/U2 at native before the
+        // launcher passed BB_OUTPUT_RES there (no anti-aliasing, only the jitter).
+        static bool noted = false;
+        if (!noted) {
+            noted = true;
+            std::printf("Upscaler: scene %ux%u (format %d, depth %ux%u) not taken: no anti-aliasing "
+                        "on this path\n", ow, oh, int(color.info.pixel_format),
+                        depth.info.size.width, depth.info.size.height);
+        }
         return;
     }
     if (!EnsureResources(w, h, ow, oh, true)) {
         failed = true;
         return;
+    }
+    {
+        // bbport: the mode this path runs, once per change (tests can confirm FSR 4 / TAA / DLSS).
+        static int last_mode = -1;
+        const int mode = BbSettings::Get().upscaler;
+        if (mode != last_mode) {
+            last_mode = mode;
+            std::printf("Upscaler: %s on the scene, %ux%u -> %ux%u\n",
+                        mode == BbSettings::UpscalerTaa    ? "TAA"
+                        : mode == BbSettings::UpscalerDlss ? "DLSS"
+                        : BbSettings::IsFsr4(mode)         ? "FSR 4"
+                                                           : "FSR 3.1",
+                        w, h, ow, oh);
+        }
     }
     if (w != run_width || h != run_height || ow != run_out_width || oh != run_out_height) {
         run_width = w;
@@ -1438,9 +1534,17 @@ void TemporalUpscaler::CaptureFrameGen() {
     const auto cmdbuf = scheduler.CommandBuffer();
     const u32 w = depth.info.size.width, h = depth.info.size.height;
     // The same motion vectors the upscaler computes: camera motion, previous minus current.
-    if (const vk::ImageView motion = frame_generator->BeginCapture(cmdbuf, depth_view, w, h)) {
-        camera_motion.RecordVelocity(cmdbuf, depth_view, motion, w, h);
-        frame_generator->EndCapture(cmdbuf, Active() ? jitter : std::array<float, 2>{},
+    vk::Extent2D capture{};
+    if (const vk::ImageView motion =
+            frame_generator->BeginCapture(cmdbuf, depth_view, w, h, capture)) {
+        // A larger render taken at the frame's size: motion vectors in its pixels.
+        const bool scaled = capture.width != w || capture.height != h;
+        const float s = scaled ? float(capture.width) / float(w) : 1.0f;
+        camera_motion.RecordVelocity(cmdbuf, scaled ? frame_generator->CaptureDepth() : depth_view,
+                                     motion, capture.width, capture.height, s);
+        frame_generator->EndCapture(cmdbuf,
+                                    Active() ? std::array<float, 2>{jitter[0] * s, jitter[1] * s}
+                                             : std::array<float, 2>{},
                                     camera_motion.Ready());
     }
 }
@@ -1450,6 +1554,10 @@ void TemporalUpscaler::OnDrawRecorded(u64 ps_hash, VideoCore::ImageId color) {
     // the frame generator knows whether this frame's inputs were taken.
     if (!hudless_hash || u32(ps_hash) != hudless_hash || !color || !frame_generator ||
         !frame_generator->Wanted()) {
+        return;
+    }
+    // Upscaled at a patched size: the frame without UI is the upscaled one (RunScaledVelocity).
+    if (velocity_pending) {
         return;
     }
     auto& image = texture_cache.GetImage(color);
@@ -1537,6 +1645,29 @@ void TemporalUpscaler::OnColorTarget(VideoCore::ImageId color) {
 
 void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color,
                               VideoCore::ImageId depth, bool native_viewport) {
+    // Velocity mode at a patched size: the first draw into the display buffer that is not a
+    // full-screen pass (vertex shader f585649d: the final composite and its copies) is the UI.
+    // The next frame's scene (a draw with the scene depth) ends the UI phase of the last one.
+    // UI drawn into the display buffer with the scene depth (prompts in the world) keeps it.
+    draw_vs = u32(vs_hash);
+    if (velocity_ui && ui_phase && depth && depth == velocity_depth && color != ui_color) {
+        ui_phase = false;
+    }
+    if (velocity_pending && color &&
+        texture_cache.GetImage(color).info.guest_address == velocity_address) {
+        if (!velocity_display) {
+            velocity_display = color; // the final composite (the display pass)
+        }
+        if (u32(vs_hash) != 0xf585649du) {
+            static int noted = 0;
+            if (noted++ < 2) {
+                std::printf("Upscaler: upscale at the first UI draw (vs %08x)\n", u32(vs_hash));
+            }
+            BbDrawLogNote(" [UPSCALE-AT-UI]");
+            RunScaledVelocity(velocity_display, color);
+            return;
+        }
+    }
     if (!Scaled() && vs_hash == ui_trigger_vs) done_this_frame = true;
     if (!Scaled() || !color) {
         return;
@@ -1849,6 +1980,44 @@ void TemporalUpscaler::RunScaled() {
             vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
             vk::ImageLayout::eGeneral, all, vk::AccessFlagBits2::eShaderRead);
 
+    const bool ok = DispatchToUi(cmdbuf, color, depth, color_image, color_view,
+                                 color.info.pixel_format, depth_image, depth_view, source_width,
+                                 source_height, w, h, ow, oh);
+    done_this_frame = true; // the UI is not jittered
+    if (ok) {
+        ui_phase = true;
+        ui_color = ldr_target;
+        ui_depth = camera_motion.Depth();
+    }
+}
+
+bool TemporalUpscaler::DispatchToUi(vk::CommandBuffer cmdbuf, const VideoCore::Image& color,
+                                    const VideoCore::Image& depth, vk::Image color_image,
+                                    vk::ImageView color_view, vk::Format color_format,
+                                    vk::Image depth_image, vk::ImageView depth_view,
+                                    u32 source_width, u32 source_height, u32 w, u32 h, u32 ow,
+                                    u32 oh) {
+    const auto depth_format = depth.info.pixel_format;
+    const auto barrier = [&](vk::Image image, vk::ImageAspectFlags aspect,
+                             vk::ImageLayout old_layout, vk::PipelineStageFlags2 src_stage,
+                             vk::AccessFlags2 src_access, vk::ImageLayout new_layout,
+                             vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access) {
+        const vk::ImageMemoryBarrier2 b{
+            .srcStageMask = src_stage,
+            .srcAccessMask = src_access,
+            .dstStageMask = dst_stage,
+            .dstAccessMask = dst_access,
+            .oldLayout = old_layout,
+            .newLayout = new_layout,
+            .image = image,
+            .subresourceRange = {aspect, 0, 1, 0, 1},
+        };
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+    };
+    const auto all = vk::PipelineStageFlagBits2::eAllCommands;
+    const auto color_access = vk::AccessFlagBits2::eColorAttachmentRead |
+                              vk::AccessFlagBits2::eColorAttachmentWrite;
+    const auto rw = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
     const auto now = std::chrono::steady_clock::now();
     float frame_ms = std::chrono::duration<float, std::milli>(now - last_frame).count();
     if (frame_ms <= 0.0f || frame_ms > 200.0f) {
@@ -1867,7 +2036,7 @@ void TemporalUpscaler::RunScaled() {
             RecordTaa(cmdbuf, color_view, depth_view);
         } else if (UseDlss()) {
             ok4 = RecordDlss(cmdbuf,
-                             {color_image, color_view, color.info.pixel_format,
+                             {color_image, color_view, color_format,
                               vk::ImageAspectFlagBits::eColor, source_width, source_height},
                              {depth_image, depth_view, depth_format, vk::ImageAspectFlagBits::eDepth,
                               source_width, source_height},
@@ -1911,7 +2080,21 @@ void TemporalUpscaler::RunScaled() {
                     vk::PipelineStageFlagBits2::eColorAttachmentOutput, color_access);
             reset = false;
             dispatched_last_frame = true;
-            if (const int dump = DumpFrame(); dump >= 0) {
+            // bbport diagnosis (BB_DUMP_AFTER_CUT=1 with BB_DUMP_DIR): the upscaler's images 30, 90,
+            // 180 and 600 frames after each camera cut, named by that frame count (+1000 per cut).
+            int dump = DumpFrame();
+            {
+                static const bool after_cut = std::getenv("BB_DUMP_AFTER_CUT") != nullptr;
+                static int cuts = 0;
+                if (g_frames_since_cut == 0) {
+                    ++cuts;
+                }
+                const int f = g_frames_since_cut++;
+                if (after_cut && dump < 0 && (f == 30 || f == 90 || f == 180 || f == 300 || f == 450 || f == 600 || f == 900 || f == 1500)) {
+                    dump = cuts * 1000 + f;
+                }
+            }
+            if (dump >= 0) {
                 DumpImages(instance, scheduler, cmdbuf, dump,
                            {{color_image, source_width, source_height, 4, "input", "rgba"},
                             {vk::Image(motion_image), w, h, 4, "motion", "rg16f"},
@@ -1934,20 +2117,14 @@ void TemporalUpscaler::RunScaled() {
                 }
             }
         }
-        done_this_frame = true;
-        if (ok4) {
-            ui_phase = true;
-            ui_color = ldr_target;
-            ui_depth = camera_motion.Depth();
-        }
-        return;
+        return ok4;
     }
 
     const auto& settings = BbSettings::Get();
     FfxVkPortableUpscaleDispatchInfo info{};
     info.structSize = sizeof(info);
     info.commandBuffer = cmdbuf;
-    info.color = Describe(color_image, color.info.pixel_format, source_width, source_height,
+    info.color = Describe(color_image, color_format, source_width, source_height,
                           color.usage_flags, vk::ImageAspectFlagBits::eColor,
                           FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
     info.depth = Describe(depth_image, depth_format, source_width, source_height, depth.usage_flags,
@@ -2008,12 +2185,169 @@ void TemporalUpscaler::RunScaled() {
             rw, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
             color_access);
 
-    done_this_frame = true; // the UI is not jittered
-    if (ok) {
-        ui_phase = true;
-        ui_color = ldr_target;
-        ui_depth = camera_motion.Depth();
+    return ok;
+}
+
+
+void TemporalUpscaler::BeforeDisplayPass(VAddr display) {
+    // Every draw into a display buffer passes here; the frame's first one still has the depth
+    // and camera (OnDisplayPass clears them). Later ones (Uncharted's full-screen copies before
+    // the UI) keep the pending upscale.
+    if (!camera_motion.Depth()) {
+        return;
     }
+    velocity_pending = false;
+    if (!scaled_session || !camera_motion.VelocityMode() || failed || !Active() ||
+        !camera_motion.Ready()) {
+        return;
+    }
+    auto& depth = texture_cache.GetImage(camera_motion.Depth());
+    const auto [w, h] = SceneSize(depth.info.size.width, depth.info.size.height);
+    const u32 ow = target_width, oh = target_height;
+    if (w > ow || h > oh) {
+        return;
+    }
+    if (!EnsureResources(w, h, ow, oh, false)) {
+        failed = true;
+        return;
+    }
+    const auto depth_view = CachedView(depth, depth.info.pixel_format,
+                                       vk::ImageAspectFlagBits::eDepth);
+    scheduler.EndRendering();
+    runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+                    vk::AccessFlagBits2::eShaderRead);
+    runtime.FlushBarriers();
+    const auto cmdbuf = scheduler.CommandBuffer();
+    vk::ImageMemoryBarrier2 b{
+        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .srcAccessMask = vk::AccessFlagBits2::eNone,
+        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderWrite,
+        .oldLayout = vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eGeneral,
+        .image = vk::Image(motion_image),
+        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+    };
+    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+    camera_motion.RecordVelocity(cmdbuf, depth_view, *motion_view, w, h);
+    b.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader;
+    b.srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
+    b.dstStageMask = vk::PipelineStageFlagBits2::eAllCommands;
+    b.dstAccessMask = vk::AccessFlagBits2::eShaderRead;
+    b.oldLayout = vk::ImageLayout::eGeneral;
+    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+    velocity_pending = true;
+    velocity_depth = camera_motion.Depth();
+    velocity_address = display;
+    velocity_display = {};
+    velocity_jitter = jitter;
+    velocity_width = w;
+    velocity_height = h;
+    static bool noted = false;
+    if (!noted) {
+        noted = true;
+        std::printf("Upscaler: render %ux%u -> output %ux%u before the UI (velocity mode)\n", w,
+                    h, ow, oh);
+    }
+}
+
+void TemporalUpscaler::RunScaledVelocity(VideoCore::ImageId source, VideoCore::ImageId target) {
+    velocity_pending = false;
+    auto& color = texture_cache.GetImage(source);
+    auto& depth = texture_cache.GetImage(velocity_depth);
+    const u32 w = velocity_width, h = velocity_height, ow = target_width, oh = target_height;
+    const u32 iw = color.info.size.width, ih = color.info.size.height;
+    if (iw != depth.info.size.width || ih != depth.info.size.height || iw < w || ih < h) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            std::printf("Upscaler: display %ux%u and depth %ux%u differ, not upscaled\n", iw, ih,
+                        depth.info.size.width, depth.info.size.height);
+        }
+        return;
+    }
+    // ui_image in UNORM: the upscaler reads the sRGB-encoded display through a UNORM view and
+    // writes encoded values; the UI and the presenter use sRGB views of it.
+    EnsureUiResources(ow, oh, vk::Format::eR8G8B8A8Unorm, depth.info.pixel_format);
+    PrepareUiDepth(velocity_depth);
+    const auto color_view = CachedView(color, vk::Format::eR8G8B8A8Unorm,
+                                       vk::ImageAspectFlagBits::eColor);
+    const auto depth_view = CachedView(depth, depth.info.pixel_format,
+                                       vk::ImageAspectFlagBits::eDepth);
+    scheduler.EndRendering();
+    runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+                    vk::AccessFlagBits2::eShaderRead);
+    runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+                    vk::AccessFlagBits2::eShaderRead);
+    runtime.FlushBarriers();
+    const auto cmdbuf = scheduler.CommandBuffer();
+    const vk::ImageMemoryBarrier2 b{
+        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .srcAccessMask = vk::AccessFlagBits2::eNone,
+        .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+        .oldLayout = vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eGeneral,
+        .image = vk::Image(ui_image),
+        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+    };
+    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+    static int noted = 0;
+    if (noted++ < 2) {
+        std::printf("Upscaler: %s %ux%u -> %ux%u into the UI image\n",
+                    UseDlss() ? "DLSS" : UseFsr4() ? "FSR 4" : "FSR 3", w, h, ow, oh);
+    }
+    if (camera_motion.ConsumeCut()) {
+        reset = true; // a camera cut: the history is of the other shot
+        g_frames_since_cut = 0;
+        g_fade_cut_ns.store(1, std::memory_order_relaxed); // a new fade-in window (FadeReset)
+    }
+    const auto frame_jitter = jitter;
+    jitter = velocity_jitter; // the frame's own jitter (OnFrameStart already chose the next)
+    const bool ok = DispatchToUi(cmdbuf, color, depth, color.GetImage(), color_view,
+                                 vk::Format::eR8G8B8A8Unorm, depth.GetImage(), depth_view, iw, ih,
+                                 w, h, ow, oh);
+    jitter = frame_jitter;
+    if (!ok) {
+        return;
+    }
+    ui_phase = true;
+    velocity_ui = true;
+    velocity_ui_flip = g_flips.load(std::memory_order_relaxed);
+    ui_color = target;
+    ui_depth = velocity_depth;
+    // Frame generation: the upscaled frame before the UI is the frame without UI (its size and
+    // sharpness match the frame shown).
+    if (frame_generator && frame_generator->Wanted()) {
+        vk::ImageMemoryBarrier2 t{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+            .image = vk::Image(ui_image),
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        };
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &t});
+        frame_generator->CaptureHudless(cmdbuf, vk::Image(ui_image), vk::Format::eR8G8B8A8Unorm,
+                                        ow, oh);
+        t.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+        t.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
+        t.dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+        t.dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
+                          vk::AccessFlagBits2::eColorAttachmentWrite;
+        t.oldLayout = vk::ImageLayout::eTransferSrcOptimal;
+        t.newLayout = vk::ImageLayout::eGeneral;
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &t});
+    }
+    std::scoped_lock lock{display_mutex};
+    auto& shown = displays[color.info.guest_address];
+    shown.alias = vk::Image(ui_image);
+    shown.format = color.info.pixel_format;
+    shown.width = ow;
+    shown.height = oh;
+    shown.valid = true;
 }
 
 vk::ImageView TemporalUpscaler::Mirror(vk::Image image, std::vector<MirrorView>& views,
@@ -2042,6 +2376,14 @@ vk::ImageView TemporalUpscaler::Mirror(vk::Image image, std::vector<MirrorView>&
 bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
                                      const VideoCore::ImageViewInfo& view_info, Target& target) {
     if (ui_phase && color == ui_color) {
+        if (velocity_ui && draw_vs == 0xf585649du) {
+            // Uncharted 3's full-screen copies of the display buffer after the UI (to another
+            // buffer and back) stay in the guest buffer: into the UI image they would cover the
+            // upscaled frame and the UI with the render-size one. The shown image is unchanged.
+            BbDrawLogNote(" [COPY-KEPT-IN-GUEST]");
+            return false;
+        }
+        BbDrawLogNote(" [TO-UI-IMAGE]");
         target = {Mirror(vk::Image(ui_image), ui_views, view_info.format, {}),
                   vk::ImageLayout::eGeneral, ui_width, ui_height, true};
         return true;
@@ -2064,6 +2406,7 @@ bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
         scheduler.Finish();
         display.views.clear();
         std::printf("Display: host buffer %ux%u (live)\n", ui_width, ui_height);
+        display.alias = vk::Image{};
         display.format = image.info.pixel_format;
         display.width = ui_width;
         display.height = ui_height;
@@ -2103,9 +2446,18 @@ bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
     return true;
 }
 
-bool TemporalUpscaler::RedirectDepth(VideoCore::ImageId depth, Target& target) {
-    if (!ui_phase || depth != ui_depth) {
+bool TemporalUpscaler::RedirectDepth(VideoCore::ImageId depth, Target& target,
+                                     bool color_to_ui) {
+    // Uncharted's UI phase lasts into the next frame's scene, whose draws use the scene depth:
+    // that depth is never redirected (a depth-only pass would otherwise go to ui_depth_image).
+    // In velocity mode only a pass whose color goes to the UI image too (UI tested against the
+    // scene depth: prompts and markers in the world) takes the UI depth: the next frame's depth
+    // prepass can come before the flip.
+    if (!ui_phase || depth != ui_depth || (velocity_ui && !color_to_ui)) {
         return false;
+    }
+    if (velocity_ui) {
+        BbDrawLogNote(" [DEPTH-TO-UI]");
     }
     target = {*ui_depth_view, vk::ImageLayout::eGeneral, ui_width, ui_height, true};
     return true;
@@ -2140,12 +2492,22 @@ bool TemporalUpscaler::RedirectSampled(VideoCore::ImageId image,
 }
 
 bool TemporalUpscaler::DisplayOverride(VAddr address, Display& display) {
+    // A frame without UI draws (cutscenes, a hidden HUD): upscaled when it is shown.
+    if (velocity_pending && velocity_display && address == velocity_address) {
+        static int noted = 0;
+        if (noted++ < 2) {
+            std::printf("Upscaler: upscale when shown (no UI draw)\n");
+        }
+        BbDrawLogNote(" [UPSCALE-AT-FLIP]");
+        RunScaledVelocity(velocity_display, velocity_display);
+    }
     std::scoped_lock lock{display_mutex};
     const auto it = displays.find(address);
     if (it == displays.end() || !it->second.valid) {
         return false;
     }
-    display = {vk::Image(it->second.image), it->second.format, it->second.width, it->second.height};
+    display = {it->second.alias ? it->second.alias : vk::Image(it->second.image),
+               it->second.format, it->second.width, it->second.height};
     // Diagnostic capture of the actual completed display buffer, including native UI.
     // BB_PRESENT_DUMP_COUNT=N: the trigger dumps N consecutive frames (temporal stability).
     static const char* dump = std::getenv("BB_PRESENT_DUMP_TRIGGER");
@@ -2230,10 +2592,180 @@ bool TemporalUpscaler::RecordFsr4(vk::CommandBuffer cmdbuf, Fsr4Upscaler::Image 
     return ok;
 }
 
+
 bool TemporalUpscaler::UseDlss() const {
     const Dlss* dlss = Dlss::Get();
     return BbSettings::Get().upscaler == BbSettings::UpscalerDlss && dlss && dlss->Available() &&
            !dlss_failed;
+}
+
+// bbport: fade-in detection for DLSS (see RecordDlss). File-level state: one upscaler at a time.
+namespace {
+struct FadeSlot {
+    VkBuffer buffer{};
+    VmaAllocation allocation{};
+    void* mapped{};
+    u64 tick{};
+    u32 bytes_per_pixel{};
+    bool pending{};
+};
+std::array<FadeSlot, 4> fade_slots{};
+u32 fade_next = 0;
+std::chrono::steady_clock::time_point fade_window_until{}, fade_last_call{};
+float fade_previous = -1.0f;
+int fade_steady = 0;
+std::array<float, 32> fade_history{}; // brightness readings of the window, a ring
+size_t fade_history_count = 0;
+constexpr u32 FadeSamples = 64;
+} // namespace
+std::atomic<long long> g_fade_cut_ns{0}; // set at a camera cut (ConsumeCut)
+
+bool TemporalUpscaler::FadeReset(vk::CommandBuffer cmdbuf, const Dlss::Resource& color, bool reset) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_DLSS_FADE_RESET");
+        return !(env && env[0] == '0');
+    }();
+    if (!enabled) {
+        return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    // A new window: the first frame, a return after 0.3 s without the scene, or a camera cut.
+    const bool first = fade_last_call.time_since_epoch().count() == 0;
+    const long long cut_ns = g_fade_cut_ns.exchange(0, std::memory_order_relaxed);
+    if (first || now - fade_last_call > std::chrono::milliseconds(300) || cut_ns != 0) {
+        fade_window_until = now + std::chrono::seconds(5);
+        fade_steady = 0;
+        fade_previous = -1.0f;
+        fade_history_count = 0;
+    }
+    fade_last_call = now;
+    u32 bpp = 0;
+    switch (color.format) {
+    case vk::Format::eR8G8B8A8Unorm:
+    case vk::Format::eR8G8B8A8Srgb:
+    case vk::Format::eB8G8R8A8Unorm:
+    case vk::Format::eB8G8R8A8Srgb:
+        bpp = 4;
+        break;
+    case vk::Format::eR16G16B16A16Sfloat:
+        bpp = 8;
+        break;
+    default:
+        return false;
+    }
+    // The brightness of a frame copied a few frames ago (finished on the GPU by now).
+    FadeSlot& slot = fade_slots[fade_next];
+    float brightness = -1.0f;
+    if (slot.pending && scheduler.IsFree(slot.tick)) {
+        vmaInvalidateAllocation(instance.GetAllocator(), slot.allocation, 0, VK_WHOLE_SIZE);
+        float sum = 0.0f;
+        for (u32 i = 0; i < FadeSamples; ++i) {
+            if (slot.bytes_per_pixel == 4) {
+                const u8* p = static_cast<const u8*>(slot.mapped) + i * 4;
+                sum += (p[0] + p[1] + p[2]) / (3.0f * 255.0f);
+            } else {
+                const u16* p = reinterpret_cast<const u16*>(static_cast<const u8*>(slot.mapped) + i * 8);
+                for (int c = 0; c < 3; ++c) {
+                    const u16 h = p[c];
+                    const u32 e = (h >> 10) & 0x1f, m = h & 0x3ff;
+                    const float v = e == 0 ? m / 1024.0f / 16384.0f
+                                           : (1.0f + m / 1024.0f) * std::ldexp(1.0f, int(e) - 15);
+                    sum += std::min(v, 4.0f) / 3.0f;
+                }
+            }
+        }
+        brightness = sum / FadeSamples;
+        slot.pending = false;
+    }
+    if (!slot.buffer || slot.bytes_per_pixel != bpp) {
+        if (slot.buffer) {
+            vmaDestroyBuffer(instance.GetAllocator(), slot.buffer, slot.allocation);
+            slot = {};
+        }
+        const VkBufferCreateInfo buffer_ci{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = VkDeviceSize(FadeSamples) * 8,
+            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        };
+        const VmaAllocationCreateInfo alloc_ci{
+            .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,
+            .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+        };
+        VmaAllocationInfo info{};
+        if (vmaCreateBuffer(instance.GetAllocator(), &buffer_ci, &alloc_ci, &slot.buffer,
+                            &slot.allocation, &info) != VK_SUCCESS) {
+            slot = {};
+            return false;
+        }
+        slot.mapped = info.pMappedData;
+        slot.bytes_per_pixel = bpp;
+    }
+    // 64 pixels on an 8x8 grid over the middle 80% of the picture.
+    std::array<vk::BufferImageCopy, FadeSamples> regions{};
+    for (u32 i = 0; i < FadeSamples; ++i) {
+        const u32 gx = i % 8, gy = i / 8;
+        regions[i] = vk::BufferImageCopy{
+            .bufferOffset = VkDeviceSize(i) * bpp,
+            .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .imageOffset = {s32(color.width * (0.1f + 0.8f * (gx + 0.5f) / 8.0f)),
+                            s32(color.height * (0.1f + 0.8f * (gy + 0.5f) / 8.0f)), 0},
+            .imageExtent = {1, 1, 1},
+        };
+    }
+    const vk::MemoryBarrier2 before{
+        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+        .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+    };
+    cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
+    cmdbuf.copyImageToBuffer(color.image, vk::ImageLayout::eGeneral, slot.buffer, regions);
+    const vk::MemoryBarrier2 after{
+        .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+    };
+    cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
+    slot.tick = scheduler.CurrentTick();
+    slot.pending = true;
+    fade_next = (fade_next + 1) % fade_slots.size();
+
+    // The games fade in slowly (U2 ice cave: 0.03 -> 0.22 over ~1.8 s, +0.1% a frame at 140 fps), so
+    // the rise is measured against the reading ~32 frames earlier (3% and a small floor). Readings
+    // are kept on every frame; a (near) black picture also opens the window: a checkpoint restart
+    // fades out and in without any camera cut (Drake restarts where he stood).
+    bool brightening = false;
+    const bool have_reading = brightness >= 0.0f;
+    if (have_reading) {
+        const bool have_earlier = fade_history_count >= fade_history.size();
+        const float oldest = have_earlier ? fade_history[fade_history_count % fade_history.size()]
+                                          : fade_history[0];
+        brightening = fade_history_count > 0 && brightness > oldest * 1.03f + 0.002f;
+        fade_history[fade_history_count % fade_history.size()] = brightness;
+        ++fade_history_count;
+        if (brightness < 0.03f) {
+            fade_window_until = now + std::chrono::seconds(5);
+            fade_steady = 0;
+        }
+        fade_previous = brightness;
+    }
+    if (now >= fade_window_until || reset) {
+        return false;
+    }
+    // In the window: reset while the picture gets brighter (darkness alone does not: a dark scene
+    // keeps its history), then until 8 steady frames. No reading yet: the start of the window.
+    const bool fading = !have_reading ? fade_steady == 0 : brightening;
+    fade_steady = fading ? 0 : fade_steady + 1;
+    const bool resetting = fade_steady < 8;
+    static int noted = 0;
+    if (noted < 4000 && std::getenv("BB_DLSS_FADE_LOG")) {
+        ++noted;
+        std::printf("DLSS fade: t=%.3f brightness %.4f %s (steady %d)\n",
+                    std::chrono::duration<double>(now.time_since_epoch()).count(), brightness,
+                    resetting ? "reset" : "kept", fade_steady);
+    }
+    return resetting;
 }
 
 bool TemporalUpscaler::RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource& color,
@@ -2253,6 +2785,27 @@ bool TemporalUpscaler::RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource
         // The jitter and motion vectors FSR 3 gets: render pixels, current to previous.
         const float sign = BbToggle::Disabled(1u << 26) ? -1.0f : 1.0f;
         const auto& settings = BbSettings::Get();
+        // bbport diagnosis (BB_JITTER_DIAG=1): evaluations and history resets, every 5 s.
+        if (static const bool diag = std::getenv("BB_JITTER_DIAG") != nullptr; diag) {
+            static u64 evaluations = 0, resets = 0;
+            static auto window = std::chrono::steady_clock::now();
+            ++evaluations;
+            resets += reset;
+            if (const auto now = std::chrono::steady_clock::now(); now - window >= std::chrono::seconds(5)) {
+                std::printf("Jitter diag (5 s): DLSS %llu evaluations, %llu with the history reset\n",
+                            (unsigned long long)evaluations, (unsigned long long)resets);
+                evaluations = resets = 0;
+                window = now;
+            }
+        }
+        // bbport: DLSS (preset K most) built fine vertical stripes into its history from the frames of
+        // a fade in from black (U2 ice cave after a load or a checkpoint restart, 2026-11-06: the input
+        // was clean, the output striped for 3-4 s; a history reset on those frames removed them). For
+        // 5 s after a camera cut or a return to the scene, the history is reset on every frame whose
+        // picture is still dark or getting brighter, and until it has held steady for 8 frames.
+        // Brightness: 64 pixels of the input copied to a ring of host buffers, read 4 frames later (no
+        // wait). BB_DLSS_FADE_RESET=0: off.
+        const bool settling = FadeReset(cmdbuf, color, reset);
         ok = dlss->Evaluate(cmdbuf, {
             .color = color,
             .depth = depth,
@@ -2262,7 +2815,7 @@ bool TemporalUpscaler::RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource
                        vk::ImageAspectFlagBits::eColor, ow, oh},
             .jitter_x = sign * jitter[0],
             .jitter_y = sign * jitter[1],
-            .reset = reset,
+            .reset = reset || settling,
             .frame_ms = frame_ms,
             .sharpness = settings.sharpen ? std::min(settings.sharpness.load(), 1.0f) : 0.0f,
         });

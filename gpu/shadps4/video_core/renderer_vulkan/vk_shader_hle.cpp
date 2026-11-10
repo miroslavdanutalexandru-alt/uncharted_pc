@@ -5,9 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
-#include <map>
-#include <mutex>
-#include <tuple>
+#include <immintrin.h>
 #include "core/memory.h"
 #include "shader_recompiler/info.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -163,6 +161,22 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
     static_assert(sizeof(CopyShaderControl) == 12);
     ASSERT(ctl_buf_sharp.GetStride() == sizeof(CopyShaderControl));
     const auto ctl_buf = reinterpret_cast<const CopyShaderControl*>(ctl_buf_sharp.base_address);
+    // bbport diagnosis: the copy list is read in guest memory, stale where the GPU wrote it.
+    {
+        static std::atomic<u32> total{0}, gpu_written{0};
+        const u64 ctl_size = u64(cs_program.dim_x) * sizeof(CopyShaderControl);
+        const bool written = buffer_cache.IsRangeGpuWritten(ctl_buf_sharp.base_address, ctl_size);
+        const u32 n = total.fetch_add(1, std::memory_order_relaxed) + 1;
+        const u32 w = gpu_written.fetch_add(written, std::memory_order_relaxed) + written;
+        if (n <= 4 || (n & 1023) == 0 || (written && w <= 8)) {
+            std::printf("Copy shader: list %#llx (%u entries)%s, src %#llx dst %#llx (%u so far, "
+                        "%u lists GPU-written)\n",
+                        static_cast<unsigned long long>(ctl_buf_sharp.base_address),
+                        cs_program.dim_x, written ? " GPU-written" : "",
+                        static_cast<unsigned long long>(src_buf_sharp.base_address),
+                        static_cast<unsigned long long>(dst_buf_sharp.base_address), n, w);
+        }
+    }
 
     static std::vector<vk::BufferCopy> copies;
     copies.clear();
@@ -250,118 +264,29 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
 static constexpr u64 SCALAR_COPY_SHADER_HASH = 0x2d215c3b;    // one dword per workgroup
 static constexpr u64 SCALAR_COPY64_SHADER_HASH = 0x6a6422a9;  // 64 dwords per workgroup (U2)
 
-// DIAG (BB_SC_LOG=1): per (src, dst, size) counts of the scalar copies next to GPU data and the
-// time the read back of a GPU-written source waited, printed every 10 s.
-static void sc_note(u64 group_size, u64 src, u64 dst, u64 size, bool src_written, bool synced,
-                    double ms, bool dst_cpu = false, bool dst_gpuw = false) {
-    static const bool on = std::getenv("BB_SC_LOG") != nullptr;
-    if (!on) {
-        return;
-    }
-    struct Stat { u64 n{}, written{}, synced{}, cpu{}, gpuw{}; double ms{}; };
-    static std::mutex m;
-    static std::map<std::tuple<u64, u64, u64, u64>, Stat> table;
-    static auto window = std::chrono::steady_clock::now();
-    static u64 tot_n = 0, tot_sync = 0; static double tot_ms = 0, max_ms = 0;
-    std::scoped_lock lk{m};
-    auto& st = table[{group_size, src, dst, size}];
-    ++st.n; st.cpu += dst_cpu; st.gpuw += dst_gpuw; st.written += src_written; st.synced += synced; st.ms += ms;
-    tot_n++; tot_sync += synced; tot_ms += ms; max_ms = std::max(max_ms, ms);
-    const auto now = std::chrono::steady_clock::now();
-    if (now - window >= std::chrono::seconds(10)) {
-        std::printf("SCSTALL 10s: copies %llu, synced %llu, wait %.1f ms total, max %.1f ms\n",
-                    (unsigned long long)tot_n, (unsigned long long)tot_sync, tot_ms, max_ms);
-        for (const auto& [k, v] : table) {
-            std::printf("SCCOPY g%llu 0x%llx -> 0x%llx %llu B: n %llu written %llu synced %llu dstcpu %llu dstgpuw %llu wait %.1f ms\n",
-                        (unsigned long long)std::get<0>(k), (unsigned long long)std::get<1>(k),
-                        (unsigned long long)std::get<2>(k), (unsigned long long)std::get<3>(k),
-                        (unsigned long long)v.n, (unsigned long long)v.written,
-                        (unsigned long long)v.synced, (unsigned long long)v.cpu,
-                        (unsigned long long)v.gpuw, v.ms);
-        }
-        table.clear(); tot_n = tot_sync = 0; tot_ms = max_ms = 0; window = now;
-    }
-}
+extern "C" void BbHleWriteCheck(unsigned long long address, unsigned long long size, unsigned hash);
+extern "C" void BbHleSrcCheck(unsigned long long src, unsigned long long dst);
 
-/// The buffers and byte count of a scalar copy; nullopt when the HLE does not take it.
-struct ScalarCopy {
-    AmdGpu::Buffer src;
-    AmdGpu::Buffer dst;
-    u64 size;
-};
-static std::optional<ScalarCopy> ScalarCopyOf(const Shader::Info& info,
-                                              const AmdGpu::ComputeProgram& cs_program,
-                                              u64 group_size) {
+static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::ComputeProgram& cs_program,
+                                 Rasterizer& rasterizer, u64 group_size) {
     if (info.buffers.size() != 2 || BbToggle::Disabled(BbToggle::MultiCopyShader)) {
-        return std::nullopt;
+        return false;
     }
     const auto ud = info.UserData();
     if (ud.size() <= 6) {
-        return std::nullopt;
+        return false;
     }
     const auto src = info.buffers[0].GetSharp(info);
     const auto dst = info.buffers[1].GetSharp(info);
     if (src.GetStride() != 4 || dst.GetStride() != 4 || !src.base_address || !dst.base_address) {
-        return std::nullopt;
+        return false;
     }
     const u64 count =
         std::min<u64>({u64(cs_program.dim_x) * group_size, ud[6], src.num_records, dst.num_records});
-    return ScalarCopy{src, dst, count * 4};
-}
-
-std::optional<ScalarCopyRange> RaycasterCopyRange(const Shader::Info& info,
-                                                  const AmdGpu::ComputeProgram& cs_program) {
-    if (info.pgm_hash != SCALAR_COPY64_SHADER_HASH) {
-        return std::nullopt;
-    }
-    const auto copy = ScalarCopyOf(info, cs_program, 64);
-    if (!copy) {
-        return std::nullopt;
-    }
-    return ScalarCopyRange{copy->src.base_address, copy->dst.base_address, copy->size};
-}
-
-bool RaycasterCopyLeavesGuestMemory(unsigned long long size) {
-    // The same switches ExecuteScalarCopyHLE reads, for a 64-dword copy whose source holds
-    // GPU-written bytes: it writes guest memory unless it is copied on the GPU only or its guest
-    // part is deferred to the landing thread (BB_SCALAR_COPY64_SYNC=2 with
-    // BB_SCALAR_COPY64_DEFER=1, the U2 profile).
-    const auto env_is = [](const char* name, char value) {
-        const char* env = std::getenv(name);
-        return env && env[0] == value;
-    };
-    static const bool both = !env_is("BB_SCALAR_COPY_BOTH", '0');
-    static const bool sync_all = env_is("BB_SCALAR_COPY_SYNC", '1');
-    static const bool small_sync = env_is("BB_SCALAR_COPY_SMALL_SYNC", '1');
-    static const int sync_64 = [] {
-        const char* env = std::getenv("BB_SCALAR_COPY64_SYNC");
-        return !env ? 0 : env[0] == '0' ? 0 : env[0] == '1' ? 1 : 2;
-    }();
-    static const bool defer = env_is("BB_SCALAR_COPY64_DEFER", '1');
-    if (size >= 1_MB) {
-        return true; // copied on the GPU only
-    }
-    if (small_sync) {
-        return false;
-    }
-    if (!both) {
+    if (count == 0) {
         return true;
     }
-    return !sync_all && (sync_64 == 0 || (sync_64 == 2 && defer));
-}
-
-static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::ComputeProgram& cs_program,
-                                 Rasterizer& rasterizer, u64 group_size) {
-    const auto copy = ScalarCopyOf(info, cs_program, group_size);
-    if (!copy) {
-        return false;
-    }
-    if (copy->size == 0) {
-        return true;
-    }
-    const auto& src = copy->src;
-    const auto& dst = copy->dst;
-    const u64 size = copy->size;
+    const u64 size = count * 4;
     // BB_COPY_SHADER_LOG=1: the large copies (depth surfaces among them).
     static const bool copy_log = std::getenv("BB_COPY_SHADER_LOG") != nullptr;
     if (copy_log && size >= 65536) {
@@ -369,7 +294,7 @@ static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::Compute
                     static_cast<unsigned long long>(info.pgm_hash),
                     static_cast<unsigned long long>(src.base_address),
                     static_cast<unsigned long long>(dst.base_address),
-                    static_cast<unsigned long long>(size), cs_program.dim_x, info.UserData()[6],
+                    static_cast<unsigned long long>(size), cs_program.dim_x, ud[6],
                     src.num_records, dst.num_records);
     }
     auto& buffer_cache = rasterizer.GetBufferCache();
@@ -385,6 +310,20 @@ static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::Compute
         buffer_cache.SyncImageToBuffer(src.base_address, static_cast<u32>(size));
     }
     auto* memory = Core::Memory::Instance();
+    // Diagnosis (U2 train flicker, 2026-11-03): BB_HLE_READ_WATCH=1 also checks that this destination was noted as a
+    // pending write when the command thread queued the copy (BbHleWriteCheck in vk_rasterizer.cpp).
+    BbHleWriteCheck(dst.base_address, size, u32(info.pgm_hash));
+    BbHleSrcCheck(src.base_address, dst.base_address);
+    // Diagnosis (U2 train flicker, 2026-11-02): BB_HLE_WAIT_COPIES=1: the guest-memory copies queued for the
+    // recording and copy threads (uploads of earlier draws, which read guest memory there) finish before this
+    // copy writes guest memory.
+    static const bool wait_copies = [] {
+        const char* env = std::getenv("BB_HLE_WAIT_COPIES");
+        return env && env[0] == '1';
+    }();
+    if (wait_copies) {
+        rasterizer.GetRuntime().GetScheduler().WaitHostCopies();
+    }
     const bool src_gpu = buffer_cache.IsRegionGpuModified(src.base_address, size);
     const bool dst_gpu = buffer_cache.IsRegionGpuModified(dst.base_address, size);
     if (src_gpu || dst_gpu) {
@@ -410,13 +349,12 @@ static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::Compute
         // the records the game read were not the ones this copy made (U2: assertion in
         // GetSubMeshInstance after a checkpoint). The second step, whose destination the guest
         // CPU writes, also copies in guest memory, with the GPU-written bytes of its source;
-        // the first step's destination is GPU-only and needs nothing. BB_SCALAR_COPY64_SYNC=0:
-        // off, 1: both steps, unset: second step only.
+        // the first step's destination is GPU-only and needs nothing (after drakolordx7's
+        // upstream PR #397). All three games: the copy no longer waits for the GPU (below).
+        // BB_SCALAR_COPY64_SYNC=0: off, 1: both steps, unset: second step only.
         static const int sync_64 = [] {
-            // Unset: off. run.py sets 2 for Uncharted 2, which needs it; in U3's Cartagena
-            // square it cost 94 -> 54 FPS.
             const char* env = std::getenv("BB_SCALAR_COPY64_SYNC");
-            return !env ? 0 : env[0] == '0' ? 0 : env[0] == '1' ? 1 : 2;
+            return !env ? 2 : env[0] == '0' ? 0 : env[0] == '1' ? 1 : 2;
         }();
         const bool src_written = src_gpu && buffer_cache.IsRangeGpuWritten(src.base_address, size);
         static const bool small_sync = [] {
@@ -433,28 +371,20 @@ static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::Compute
                 buffer_cache.ReadMemory(dst.base_address, size, false, true);
             }
         } else if (both && size < 1_MB) {
-            const bool d_cpu = buffer_cache.IsRegionCpuModified(dst.base_address, size);
-            const bool d_gpuw = buffer_cache.IsRangeGpuWritten(dst.base_address, size);
-            const bool sync = sync_all || (group_size == 64 && (sync_64 == 1 || (sync_64 == 2 && d_cpu)));
+            const bool sync =
+                sync_all || (group_size == 64 && (sync_64 == 1 ||
+                                                  (sync_64 == 2 && buffer_cache.IsRegionCpuModified(
+                                                                       dst.base_address, size))));
+            // The raycaster's copy waits for nobody here: the guest part is copied now, the
+            // GPU-written bytes land in guest memory when the GPU has made them, and the labels
+            // the game learns of it from wait for that (BufferCache::DeferGuestCopy,
+            // landing_gate.h). BB_SCALAR_COPY64_DEFER=0 waits for the GPU here instead.
             bool deferred = false;
             if (src_written && sync && group_size == 64 && !sync_all && sync_64 == 2) {
-                // The wait for the GPU moves to whoever reads the result (BufferCache::DeferGuestCopy).
                 deferred = buffer_cache.DeferGuestCopy(src.base_address, dst.base_address, size);
-                if (deferred) {
-                    sc_note(group_size, src.base_address, dst.base_address, size, src_written, false,
-                            0.0, d_cpu, d_gpuw);
-                }
             }
-            if (deferred) {
-                // nothing to wait for
-            } else if (src_written && sync) {
-                const auto t0 = std::chrono::steady_clock::now();
+            if (src_written && sync && !deferred) {
                 buffer_cache.ReadMemory(src.base_address, size, false, true);
-                sc_note(group_size, src.base_address, dst.base_address, size, src_written, true,
-                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
-                        d_cpu, d_gpuw);
-            } else {
-                sc_note(group_size, src.base_address, dst.base_address, size, src_written, false, 0.0, d_cpu, d_gpuw);
             }
             if (!deferred && (!src_written || sync) && memory->IsValidGpuMapping(src.base_address, size) &&
                 memory->IsValidGpuMapping(dst.base_address, size)) {
@@ -500,9 +430,35 @@ bool IsGuestMemoryShaderHLE(unsigned long long pgm_hash) {
 
 bool ExecuteShaderHLE(const Shader::Info& info, const AmdGpu::Regs& regs,
                       const AmdGpu::ComputeProgram& cs_program, Rasterizer& rasterizer) {
+    // Diagnosis (U2 train flicker, 2026-11-02): BB_HLE_DELAY_NS=<n>: stage B spins n ns before each copy shader
+    // done on the host (BB_HLE_DELAY_WHICH=1 copy, 2 scalar, 4 scalar 64; default all).
+    static const u64 hle_delay = [] {
+        const char* env = std::getenv("BB_HLE_DELAY_NS");
+        return env ? std::strtoull(env, nullptr, 10) : 0ull;
+    }();
+    static const u32 hle_which = [] {
+        const char* env = std::getenv("BB_HLE_DELAY_WHICH");
+        return env ? u32(std::strtoul(env, nullptr, 0)) : 7u;
+    }();
+    const u32 which = info.pgm_hash == COPY_SHADER_HASH          ? 1u
+                      : info.pgm_hash == SCALAR_COPY_SHADER_HASH ? 2u
+                      : info.pgm_hash == SCALAR_COPY64_SHADER_HASH ? 4u
+                                                                   : 0u;
+    if (hle_delay && (hle_which & which)) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(hle_delay);
+        while (std::chrono::steady_clock::now() < until) {
+            _mm_pause();
+        }
+    }
     switch (info.pgm_hash) {
-    case COPY_SHADER_HASH:
-        return ExecuteCopyShaderHLE(info, cs_program, rasterizer);
+    case COPY_SHADER_HASH: {
+        // BB_COPY_HLE=0 (diagnosis): the game's copy shader runs on the GPU instead.
+        static const bool copy_hle = [] {
+            const char* env = std::getenv("BB_COPY_HLE");
+            return !(env && env[0] == '0');
+        }();
+        return copy_hle && ExecuteCopyShaderHLE(info, cs_program, rasterizer);
+    }
     case SCALAR_COPY_SHADER_HASH:
         return ExecuteScalarCopyHLE(info, cs_program, rasterizer, 1);
     case SCALAR_COPY64_SHADER_HASH:

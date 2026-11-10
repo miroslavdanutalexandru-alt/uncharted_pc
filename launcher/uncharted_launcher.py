@@ -10,15 +10,16 @@ Frozen with PyInstaller the same Uncharted.exe also runs the game without the wi
 (`--play`), run.py (`--run`) and the preparation scripts (`--script`), so a packaged port
 needs no Python installation.
 """
+import copy
 import ctypes
-import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import queue
 import re
 import runpy
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,27 +34,30 @@ PORT_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).r
 sys.path.insert(0, str(PORT_DIR / 'scripts'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import trophies  # noqa: E402  (scripts/trophies.py: the games' trophy lists)
-import uncharted_dlss
 import uncharted_i18n
-import uncharted_saves
-import uncharted_slots
 
 DATA_DIR = Path(os.environ.get('BB_DATA_DIR', PORT_DIR))
-CONFIG_DIR = Path(os.environ.get('APPDATA', Path.home())) / 'uncharted-launcher'
+# expanduser, not Path.home(): started without USERPROFILE or HOME, the launcher still opens.
+CONFIG_DIR = Path(os.environ.get('APPDATA') or os.path.expanduser('~')) / 'uncharted-launcher'
 CONFIG_FILE = CONFIG_DIR / 'settings.json'
 NAME = 'Uncharted'
-AUTHOR = 'SuperMedo'
-COMMUNITY_AUTHOR = 'drakolord'
+AUTHOR = 'SuperMedo · fork by Mevlock'  # shown after 'by '
 # This build; GitHub release tags are v<VERSION> (their digits are compared).
-VERSION = '0.3.9'
-RELEASES_API = 'https://api.github.com/repos/drakolordx7/uncharted_pc/releases/latest'
-RELEASES_PAGE = 'https://github.com/drakolordx7/uncharted_pc/releases/latest'
+VERSION = '0.3.6.50'  # fork: upstream 0.3.6 + this fork's changes
+# Fork: updates come from this fork's own releases (the latest one; -pre tags are published as normal releases).
+RELEASES_API = 'https://api.github.com/repos/Mevlock/uncharted_pc-dev/releases/latest'
+RELEASES_PAGE = 'https://github.com/Mevlock/uncharted_pc-dev/releases/latest'
+UPDATES = True
 UPDATE_DIR = Path(tempfile.gettempdir()) / 'uncharted-update'
 # Never copied over an installation by an update (the package does not hold them either).
 USER_FILES = ('user', 'out', 'art', 'bbport.ini', 'input.ini', 'last_run.log')
 MAX_LOG_LINES = 6000
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
+# Naughty Dog's debug-menu switches the runtime keeps set (scripts/cheats.py KEEP; after BilalReloaded): the games
+# that have them.
+SWITCH_CHEATS = {'u2': ('noreload',), 'u3': ('noreload', 'onehit')}
+SWITCH_CHEAT_TITLES = {'noreload': 'No Reload', 'onehit': 'One-Hit Kills'}
 GAMES = [
     ('u1', "Drake's Fortune", 'Uncharted 1 · 2007', 'eboot.bin'),
     ('u2', 'Among Thieves', 'Uncharted 2 · 2009', 'big2-ps4_Shipping.elf'),
@@ -70,51 +74,97 @@ PRESENT_MODES = [('Mailbox', 'Mailbox (low latency, no tearing)'), ('Fifo', 'FIF
                  ('FifoRelaxed', 'FIFO Relaxed'), ('Immediate', 'Immediate (tearing)')]
 # The display rate the games run at (BB_VBLANK_HZ): they time gameplay with the real clock, and
 # the prerecorded cutscenes keep 60 frames per second at every setting.
-FRAME_RATES = [('30', '30 FPS'), ('60', '60 FPS (as on PS4)'), ('120', '120 FPS'), ('144', '144 FPS (experimental)'),
+FRAME_RATES = [('60', '60 FPS (as on PS4)'), ('120', '120 FPS'), ('144', '144 FPS (experimental)'),
                ('165', '165 FPS (experimental)'), ('240', '240 FPS (experimental)')]
-FPS_LIMITS = [('0', 'No limit'), ('30', '30 FPS'), ('45', '45 FPS'), ('60', '60 FPS'),
-              ('90', '90 FPS'), ('120', '120 FPS'), ('240', '240 FPS')]
-# The window (or the screen in fullscreen) shows the game's picture at its size: FSR 1 (EASU) or
-# bilinear when the picture is smaller, then RCAS sharpening (BB_RCAS_ATTENUATION, lower is sharper).
+# A cap on the frames shown per second (BB_FPS_LIMIT), apart from the rate the games run at:
+# 30 or 45 for a slower PC or a laptop on battery, 90 for a 90 Hz screen.
+# The game's idle job threads (BB_JOB_SLEEP): spinning keeps the camera smooth; sleeping saves CPU.
+JOB_THREADS = [('auto', 'Automatic (spin on CPUs with more than 8 threads)'), ('spin', 'Spin (smoothest camera)'),
+               ('sleep', 'Sleep (saves CPU, slight camera judder)')]
+FPS_LIMITS = [('0', 'Off (the frame rate above)'), ('30', '30 FPS'), ('45', '45 FPS'),
+              ('60', '60 FPS'), ('90', '90 FPS'), ('120', '120 FPS'), ('144', '144 FPS')]
+# The games render 1920x1080; the window (or the screen in fullscreen) gets that image scaled
+# to its size: FSR 1 (EASU) or bilinear, then RCAS sharpening (BB_RCAS_ATTENUATION, lower
+# is sharper).
 WINDOW_SIZES = [('1280x720', '1280 × 720'), ('1600x900', '1600 × 900'),
-                ('1920x1080', '1920 × 1080'), ('2560x1440', '2560 × 1440'),
+                ('1920x1080', "1920 × 1080 (the games' own)"), ('2560x1440', '2560 × 1440'),
                 ('3840x2160', '3840 × 2160 (4K)'), ('2560x1080', '2560 × 1080 (21:9)'),
                 ('3440x1440', '3440 × 1440 (21:9)'), ('3840x1600', '3840 × 1600 (21:9)'),
                 ('5120x1440', '5120 × 1440 (32:9)')]
-# The size the games themselves render and show (BB_GAME_RES: run.py, src/runtime_display.c): a real
-# higher resolution, not an enlarged 1080p picture. The height here and the shape below make the
-# width; the games keep their memory for it, so the sizes stop where it runs out.
-RENDER_HEIGHTS = [('1080', '1080p (original)'), ('1440', '1440p'), ('1620', '1620p'),
-                  ('2160', '2160p (4K)')]
-ASPECTS = [('16:9', '16:9 (original)'), ('21:9', '21:9 ultrawide'), ('32:9', '32:9 super ultrawide'),
-           ('window', 'Match the window or screen')]
-ASPECT_RATIOS = {'16:9': 16 / 9, '21:9': 64 / 27, '32:9': 32 / 9}
-# Widths the screens of these shapes really have at each height (21:9 is 64:27 at 1080p and 43:18 at 1440p).
-SCREEN_WIDTHS = {('21:9', 1080): 2560, ('21:9', 1440): 3440, ('21:9', 1600): 3840, ('21:9', 1620): 3840,
-                 ('21:9', 2160): 5120, ('32:9', 1080): 3840, ('32:9', 1440): 5120, ('32:9', 2160): 7680}
-MAX_RENDER_PIXELS = 8_300_000   # what the games' GPU memory holds: 3840x2160 with a smaller texture heap (docs/resolution.md)
-SPEAKERS = [('auto', 'Automatic (Windows setting)'), ('2', 'Stereo'), ('6', '5.1 surround'), ('8', '7.1 surround')]
-SCALERS = [('fsr1', 'FSR 1 (sharp)'), ('bilinear', 'Smooth (bilinear)')]
+# The size the games render at (BB_RENDER_RES): the game's display
+# mode, memory budget, camera and movies are patched in memory. Its GPU memory stays under 4 GiB,
+# which allows about 3440 x 1440 (RENDER_PIXELS_MAX); above that the largest render target heap
+# moves to the CPU area (Uncharted 1: its tail) and the games go up to 3840 x 2160
+# (RENDER_PIXELS_MAX_BIG; runtime_ultrawide.c). A larger size is scaled down to the limit.
+# Native renders at the output size (the window, or the screen in fullscreen); the scaled modes
+# render below it and the anti-aliasing (DLSS, FSR) upscales the frame to it before the HUD
+# (BB_OUTPUT_RES), like DLSS's own modes.
+RENDER_RESOLUTIONS = [('1080', "1920 × 1080 (the game's own)"),
+                      ('auto', 'Automatic (native; 1920 × 1080 on cards with 6 GB or less)'),
+                      ('native', 'Native (the window, or the screen in fullscreen)'),
+                      ('quality', 'Quality: upscaled from 67%'),
+                      ('balanced', 'Balanced: upscaled from 58%'),
+                      ('performance', 'Performance: upscaled from 50%'),
+                      ('3840x2160', '3840 × 2160 (4K, experimental)'),
+                      ('3840x1600', '3840 × 1600 (21:9 4K, experimental)'),
+                      ('4k-quality', '4K output, Quality: from 67% (experimental)'),
+                      ('4k-balanced', '4K output, Balanced: from 58% (experimental)'),
+                      ('4k-performance', '4K output, Performance: from 50% (experimental)'),
+                      ('ss-quality', 'Supersampled 2.25x: from native (experimental)'),
+                      ('ss-performance', 'Supersampled 2.25x, faster: from 75% (experimental)')]
+# The 4K choices draw at that size whatever the window (scaled to it when presented); only they
+# go above RENDER_PIXELS_MAX, which Native and the scaled modes keep.
+RENDER_4K = {'3840x2160', '3840x1600'}
+# The 4K output choices: the scaled modes with a 4K output instead of the window's size (3840 x 1600 on
+# screens wider than 2:1, else 3840 x 2160), which the presenter then scales to the window: the upscaler's
+# 4K picture supersampled to the screen, like NVIDIA's DLDSR. The render size stays that fraction of 4K.
+RENDER_4K_UPSCALED = {'4k-quality': 1.5, '4k-balanced': 1.7, '4k-performance': 2.0}
+# The supersampled choices (like NVIDIA's DLDSR 2.25x): rendered at the output size (or 75% of it), upscaled by the
+# anti-aliasing to 1.5 times it per axis and filtered back down by the presenter (post_process.frag, Lanczos).
+# The upscaled size stays within SUPERSAMPLED_PIXELS_MAX (a 3440 x 1440 screen's 1.5x); larger screens get less.
+SUPERSAMPLED = {'ss-quality': 1.0, 'ss-performance': 0.75}
+SUPERSAMPLED_PIXELS_MAX = 5160 * 2160
+RENDER_SCALES = {'native': 1.0, 'quality': 1.5, 'balanced': 1.7, 'performance': 2.0}
+RENDER_PIXELS_MAX = 3440 * 1440
+RENDER_PIXELS_MAX_BIG = 3840 * 2160  # the 4K choices
+# Wider than 16:9 (BB_ULTRAWIDE): the games' view is widened to the window, or the screen in
+# fullscreen, and the picture fills it; in memory, the game files are not changed.
+ULTRAWIDE = [('auto', 'Fill wide screens (wider view)'),
+             ('always', 'Always fill (menus stretched)'),
+             ('0', "16:9 with black bars (the games' own)")]
+# The games' field of view in percent (BB_FOV), on every screen.
+FIELDS_OF_VIEW = [('100', "100% (the games' own)"), ('110', '110%'), ('120', '120%'), ('130', '130%')]
+SCALERS = [('fsr1', 'FSR 1 (AMD FidelityFX, sharp)'), ('bilinear', 'Smooth (bilinear)')]
+# The games' depth of field (BB_DOF): Uncharted 2 and 3 blur the background while aiming and in some scenes.
+DEPTH_OF_FIELD = [('1', "On (the games' own)"), ('aim', 'Off only while aiming'), ('0', 'Off everywhere')]
+# Anisotropic filtering of scene textures (BB_ANISO; 0 = the game's own).
+ANISOTROPY = [('0', "Off (the game's own)"), ('4', '4x'), ('8', '8x'), ('16', '16x')]
 SHARPENING = [('off', 'Off'), ('1000', 'Low'), ('500', 'Medium'), ('250', 'High'), ('0', 'Maximum')]
-# Temporal anti-aliasing at the games' 1920x1080 (BB_UPSCALER): it takes the scene before the
-# games' post-processing with their own motion vectors, so it replaces their edge smoothing.
-ANTI_ALIASING = [('off', 'Off (original)'), ('taa', 'TAA'), ('fsr3', 'AMD FSR 3.1 (Native AA)'),
-                 ('fsr4', 'AMD FSR 4 (Native AA)'), ('dlss', 'NVIDIA DLSS (DLAA, GeForce RTX)')]
+# Temporal anti-aliasing at the render resolution (BB_UPSCALER): it takes the scene before the
+# games' post-processing with their own motion vectors, so it replaces their edge smoothing. At a
+# reduced render resolution (Uncharted 3: Quality, Balanced, Performance) it also upscales.
+ANTI_ALIASING = [('off', "Off (the game's own)"), ('taa', 'TAA'), ('fsr3', 'AMD FSR 3.1 (Native AA)'),
+                 ('fsr4', 'AMD FSR 4 (Native AA)'), ('dlss', 'NVIDIA DLSS / DLAA (GeForce RTX)')]
 FSR411 = ('fsr411', 'AMD FSR 4.1.1 (Native AA)')
 XESS = ('xess', 'Intel XeSS (Native AA, any GPU)')
-AA_SHARPNESS = [('0', 'Off'), ('0.2', 'Low'), ('0.4', 'Medium'), ('0.7', 'High')]
-# The scene's size below the render resolution for DLSS, FSR and XeSS (BB_UPSCALE_PRESET with
-# BB_VELOCITY_SCALE): at 2160p Performance renders 1920x1080. Native keeps them anti-aliasing only.
-UPSCALE_QUALITY = [('0', 'Native (anti-aliasing only)'), ('1', 'Quality (1.5x)'), ('2', 'Balanced (1.7x)'),
-                   ('3', 'Performance (2x)'), ('4', 'Ultra Performance (3x)')]
+# The DLSS model (BB_DLSS_PRESET): the driver's default for DLAA is preset K (DLSS 4);
+# L and M are the DLSS 4.5 models.
+DLSS_MODELS = [('default', "Driver default (K, DLSS 4)"), ('K', 'K (DLSS 4)'),
+               ('L', 'L (DLSS 4.5)'), ('M', 'M (DLSS 4.5)')]
+AA_SHARPNESS = [('0', 'Off'), ('0.2', 'Low'), ('0.4', 'Medium'), ('0.7', 'High'), ('1.0', 'Very high'),
+                ('1.5', 'Maximum')]
 # Frames generated between two of the game's (BB_FRAME_GEN, BB_FRAME_GEN_MULTIPLIER).
 FRAME_GENERATION = [('off', 'Off'), ('fsr3', 'AMD FSR 3 Frame Generation (any GPU)'),
                     ('dlss', 'NVIDIA DLSS Frame Generation (GeForce RTX 40/50)')]
-BUTTON_PROMPTS = [('auto', 'Automatic (last device used)'),
-                  ('keyboard', 'Keyboard and mouse'), ('xbox', 'Xbox'),
-                  ('0', 'PlayStation (original)')]
-FRAME_GEN_MULTIPLIERS = [('2', '2×'), ('3', '3× (DLSS, GeForce RTX 50)'),
-                         ('4', '4× (DLSS, GeForce RTX 50)')]
+LOW_LATENCY = [('0', 'Off'), ('1', 'On'), ('2', 'On + boost (NVIDIA: GPU clocks stay up)')]
+# The speaker layout the games are told (BB_SPEAKERS; from drakolordx7's upstream change, PR #392).
+SPEAKERS = [('auto', 'Automatic (the Windows speaker setup)'), ('2', 'Stereo'), ('6', '5.1 surround'),
+            ('8', '7.1 surround')]
+BUTTON_PROMPTS = [('auto', 'Automatic (follows the device you used last)'),
+                  ('keyboard', 'Keyboard and mouse keys'), ('xbox', 'Xbox buttons'), ('nintendo', 'Nintendo buttons (B A Y X)'),
+                  ('0', "PlayStation buttons (the game's own)")]
+FRAME_GEN_MULTIPLIERS = [('2', '2× (one generated frame)'), ('3', '3× (DLSS on GeForce RTX 50)'),
+                         ('4', '4× (DLSS on GeForce RTX 50)')]
 # Controls (input.ini, read by the game: src/runtime_pad.c). Actions with their PS4 names, the
 # default keys ("A|B": two bindings) and the default controller buttons (SDL names).
 BUTTON_ACTIONS = [
@@ -132,25 +182,18 @@ STICK_ACTIONS = [
     ('ls_left', 'Move left', 'A'), ('ls_right', 'Move right', 'D'),
     ('rs_up', 'Look up', 'I'), ('rs_down', 'Look down', 'K'),
     ('rs_left', 'Look left', 'J'), ('rs_right', 'Look right', 'L'),
-    ('rotate_ccw', 'Turn valve / wheel (hold; A and D work too)', 'R'),
-    ('rotate_cw', 'Turn valve / wheel, second key (hold)', 'T'),
+    ('rotate_ccw', 'Turn valve / wheel counter-clockwise (hold)', 'R'),
+    ('rotate_cw', 'Turn valve / wheel clockwise (hold)', 'T'),
     ('walk', 'Walk (hold with the movement keys)', 'Left Ctrl'),
 ]
-# Hold one of the last two and the left stick circles: the games' valves, wheels and cranks ask for
-# the stick turned in circles, which the eight movement-key directions cannot do (#609).
-ROTATE_ACTIONS = ('rotate_ccw', 'rotate_cw')
+# Hold a rotate key and the left stick circles: the games' valves, wheels and cranks ask for the stick
+# turned in circles, which the eight movement-key directions cannot do. Walk: the movement keys push the
+# stick part way (walk_speed). Both by drakolordx7, from his fork (46aec0d3, 6455d6bb).
 # Keys added after players already had their own bindings: the default is left out where the player
 # already uses that key for something else.
-LATE_ACTIONS = ROTATE_ACTIONS + ('walk', 'share')
-# Not game actions: opens and closes the in-game menu (key.overlay) and saves a screenshot, the PS4 Share
-# button (key.share); the runtime reads both from input.ini.
-MENU_ACTIONS = [('overlay', 'Open in-game menu', 'Insert'),
-                ('share', 'Screenshot (PS4 Share button)', 'F12')]
-# The mouse buttons and the wheel the in-game menu cannot be opened with (the left and right buttons
-# are how the menu is used).
-OVERLAY_BAD_BUTTONS = ('Mouse Left', 'Mouse Right', 'Wheel Up', 'Wheel Down')
-DEFAULT_KEYS = ({a: k for a, _t, k, _p in BUTTON_ACTIONS} | {a: k for a, _t, k in STICK_ACTIONS}
-                | {a: k for a, _t, k in MENU_ACTIONS})
+LATE_ACTIONS = ('rotate_ccw', 'rotate_cw', 'walk')
+WALK_SPEED_MIN, WALK_SPEED_MAX = 50, 100
+DEFAULT_KEYS = {a: k for a, _t, k, _p in BUTTON_ACTIONS} | {a: k for a, _t, k in STICK_ACTIONS}
 DEFAULT_PAD = {a: p for a, _t, _k, p in BUTTON_ACTIONS}
 PAD_BUTTONS = [('a', 'A / Cross'), ('b', 'B / Circle'), ('x', 'X / Square'), ('y', 'Y / Triangle'),
                ('leftshoulder', 'LB / L1'), ('rightshoulder', 'RB / R1'),
@@ -168,10 +211,10 @@ MOUSE_SENSITIVITY = [('0.25', '0.25'), ('0.5', '0.5'), ('0.75', '0.75'), ('1.0',
 TK_KEYS = {'space': 'Space', 'Return': 'Return', 'Escape': 'Escape', 'Tab': 'Tab', 'BackSpace': 'Backspace',
            'Shift_L': 'Left Shift', 'Shift_R': 'Right Shift', 'Control_L': 'Left Ctrl',
            'Control_R': 'Right Ctrl', 'Alt_R': 'Right Alt', 'Caps_Lock': 'CapsLock', 'Up': 'Up',
-           'Down': 'Down', 'Left': 'Left', 'Right': 'Right', 'Delete': 'Delete', 'Insert': 'Insert', 'Home': 'Home',
+           'Down': 'Down', 'Left': 'Left', 'Right': 'Right', 'Delete': 'Delete', 'Home': 'Home',
            'End': 'End', 'Prior': 'PageUp', 'Next': 'PageDown', 'minus': '-', 'equal': '=',
-           'bracketleft': '[', 'bracketright': ']', 'semicolon': ';', 'apostrophe': "'", 'comma': ',',
-           'period': '.', 'slash': '/', 'backslash': '\\', 'grave': '`', 'KP_Enter': 'Keypad Enter',
+           'Menu': 'Application', '[': '[', ']': ']', 'bracketleft': '[', 'bracketright': ']',
+           'semicolon': ';', 'apostrophe': "'", 'comma': ',', 'period': '.', 'slash': '/', 'backslash': '\\', 'grave': '`', 'KP_Enter': 'Keypad Enter',
            'KP_Add': 'Keypad +', 'KP_Subtract': 'Keypad -', 'KP_Multiply': 'Keypad *',
            'KP_Divide': 'Keypad /', 'KP_Decimal': 'Keypad .', 'KP_Delete': 'Keypad .',
            'KP_Insert': 'Keypad 0', 'KP_End': 'Keypad 1', 'KP_Down': 'Keypad 2', 'KP_Next': 'Keypad 3',
@@ -181,72 +224,43 @@ TK_KEYS = {'space': 'Space', 'Return': 'Return', 'Escape': 'Escape', 'Tab': 'Tab
 WIN_NUMPAD = {**{0x60 + n: f'Keypad {n}' for n in range(10)},
               0x6A: 'Keypad *', 0x6B: 'Keypad +', 0x6D: 'Keypad -', 0x6E: 'Keypad .', 0x6F: 'Keypad /'}
 MOUSE_SENS_MIN, MOUSE_SENS_MAX = 0.1, 10.0  # the Controls page slider (the game's default pace is 1)
-# Fixes page: fixes that cost speed, so they run only where they help unless the player picks.
-# key -> (title, hint, {choice: {variable: value}}); 'auto' sets nothing (the game's own default).
-FIXES = {
-    'fix_u2_gpu_results': (
-        'Exact GPU results (Uncharted 2)',
-        'Helps with explosions, vehicle damage and the chapter 21 convoy. Costs FPS in busy scenes. '
-        'Automatic: on in Uncharted 2 only.',
-        {'on': {'BB_GPU_MERGE': '0'}, 'off': {'BB_GPU_MERGE': '1'}}),
-    'fix_u2_mesh': (
-        'Checkpoint crash fix',
-        'Fixes "iSubMesh < m_numSubMeshInstances" crashes in Uncharted 1 and 2 after checkpoints and cutscenes. '
-        'Costs a lot of FPS in Uncharted 3. Automatic: on in Uncharted 1 and 2, off in Uncharted 3.',
-        {'on': {'BB_SCALAR_COPY64_SYNC': '2', 'BB_SCALAR_COPY64_DEFER': '1'},
-         'off': {'BB_SCALAR_COPY64_SYNC': '0', 'BB_SCALAR_COPY64_DEFER': '0'}}),
-    'fix_tiny_readback': (
-        'Aim and turret focus',
-        'Keeps enemies sharp while you aim in Uncharted 2 and 3. No measurable FPS cost. '
-        'Automatic: on in Uncharted 2 and 3.',
-        {'on': {'BB_TINY_READBACK': '1'}, 'off': {'BB_TINY_READBACK': '0'}}),
-    'fix_small_buffers': (
-        'Brightness flicker fix',
-        'Fixes black weapons and brightness that flickers or gets stuck. Automatic: on in Uncharted 2 and 3.',
-        {'on': {'BB_READBACK_SMALL_BUFFERS': '1'}, 'off': {'BB_READBACK_SMALL_BUFFERS': '0'}}),
-    'fix_small_gate': (
-        'Sinking characters fix',
-        'Stops characters sinking into the ground or bouncing in Uncharted 2 and 3 by waiting for the GPU results the game reads. '
-        'On costs FPS in heavy scenes. Automatic: on in Uncharted 3; in Uncharted 2 it waits only for the results the game rewrites.',
-        {'on': {'BB_READBACK_SMALL_GATE': '1', 'BB_COPY64_EOP_READBACK': '1'},
-         'off': {'BB_READBACK_SMALL_GATE': '0', 'BB_COPY64_EOP_READBACK': '0'}}),
-    'fix_vram': (
-        'Small video memory mode',
-        'Aims to keep the game within the video memory of 4 to 8 GB cards. Automatic: on for cards up to 8 GB.',
-        {'on': {'BB_VRAM_LEGACY': '0'}, 'off': {'BB_VRAM_LEGACY': '1'}}),
-    'fix_job_sleep': (
-        'Idle game workers sleep',
-        'Frees CPU time on processors with up to 12 threads. Slower on bigger ones. Automatic: on for up to 12 threads.',
-        {'on': {'BB_JOB_SLEEP': '1'}, 'off': {'BB_JOB_SLEEP': '0'}}),
-    'fix_thread_prio': (
-        'PS4 thread priorities',
-        'Gives the game threads their PS4 priorities. Can stall Uncharted 1. Automatic: off.',
-        {'on': {'BB_THREAD_PRIO': '1'}, 'off': {'BB_THREAD_PRIO': '0'}}),
-    'fix_cs_split': (
-        'GeForce GTX 10 driver reset fix',
-        'Can stop the screen freezing and the display driver resetting on these cards. '
-        'Automatic: on for these cards, off for all others.',
-        {'on': {'BB_CS_SPLIT_1024': '1'}, 'off': {'BB_CS_SPLIT_1024': '0'}}),
-}
-FIX_CHOICES = [('auto', 'Automatic'), ('on', 'On'), ('off', 'Off')]
-# Controls page: the games' aim assist (the aim slows down on and follows the enemy under the reticle).
-AIM_ASSIST_CHOICES = [('on', 'On (game default)'), ('off', 'Off')]
-
-# Left Alt frees the mouse cursor (the in-game menu key is rebindable: MENU_ACTIONS).
-RESERVED_KEYS = {'Alt_L': 'Left Alt is reserved for freeing the mouse cursor.'}
+# Times the sensitivity while aiming, and for up and down (1 = the same as looking / sideways).
+MOUSE_RATIO_MIN, MOUSE_RATIO_MAX = 0.25, 4.0
+# Controls page: the games' aim assist (the aim slows down on and follows the enemy under the reticle;
+# drakolordx7's community build, runtime_pad.c BB_AIM_ASSIST).
+AIM_ASSIST_CHOICES = [('on', "On (the game's own)"), ('off', 'Off')]
+# Insert opens the in-game settings menu; Left Alt frees the mouse cursor.
+RESERVED_KEYS = {'Insert': 'Insert opens the in-game settings menu.',
+                 'Alt_L': 'Left Alt frees the mouse cursor while held.'}
 
 APP_DEFAULTS = {'game_dir': '', 'game_dir_u1': '', 'game_dir_u2': '', 'game_dir_u3': '', 'user_dir': '', 'start': 'u1', 'language': '1', 'ui_language': '', 'player_name': '',
-                'fullscreen': False, 'present_mode': 'Mailbox', 'frame_rate': '60', 'fps_limit': '0', 'show_fps': False, 'skip_intro': False, 'skip_friends_notice': True,
-                'window_size': '1920x1080', 'render_height': '1080', 'aspect': '16:9', 'speakers': 'auto', 'scaler': 'fsr1', 'sharpening': '500',
-                'anti_aliasing': 'off', 'aa_sharpness': '0.2', 'upscale_quality': '0', 'frame_generation': 'off',
-                'frame_gen_multiplier': '2', 'extra_env': '', 'close_on_play': False,
-                'mouse_look': True, 'mouse_sensitivity': '1.0', 'mouse_aim_sensitivity': '1.0', 'mouse_invert_y': False,
-                'free_view_smoothing': False, 'aim_raw': True, 'key_icons': True,
-                'pad_invert_y': False, 'art_banner': '', 'art_u1': '', 'art_u2': '', 'art_u3': '', 'steam_art': '', 'art_crops': {},
-                'shortcut_name': 'Uncharted: The Nathan Drake Collection', 'shortcut_icon': '', 'trophy_game': 'u1',
-                'auto_backup': True, 'backup_keep': '10', 'save_slots': {}, 'pad_vibration': True, 'pad_vibration_strength': '100', 'walk_speed': '45', 'button_prompts': 'auto', 'aim_assist': 'on', 'key_bindings': {}, 'pad_bindings': {}, 'check_updates': True,
-                **{key: 'auto' for key in FIXES},
-                **{f'{game}_infinite_{cheat}': False for game, _t, _s, _e in GAMES for cheat in ('health', 'ammo')}}
+                'fullscreen': False, 'present_mode': 'Mailbox', 'frame_rate': '60', 'fps_limit': '0', 'show_fps': False, 'bloom': True, 'depth_of_field': '1', 'skip_intro': False, 'job_threads': 'auto', 'unlock_chapters': False, 'unlock_rewards': False, 'prep_unknown_versions': False, 'skip_friends_notice': True, 'anisotropy': '0',
+                'window_size': '1920x1080', 'render_resolution': '1080', 'ultrawide': 'auto', 'fov': '100', 'scaler': 'fsr1', 'sharpening': '500',
+                'anti_aliasing': 'off', 'dlss_model': 'default', 'aa_sharpness': '0.2', 'frame_generation': 'off', 'low_latency': '0',
+                'frame_gen_multiplier': '2', 'speakers': 'auto', 'extra_env': '', 'close_on_play': False,
+                'shader_preparation': 'before', 'preparation_speed': 'all',
+                'mouse_look': True, 'mouse_sensitivity': '1.0', 'mouse_invert_y': False,
+                'mouse_aim_sensitivity': '1.0', 'mouse_vertical': '1.0',
+                'free_view_smoothing': False, 'key_icons': False, 'aim_assist': 'on',
+                'pad_invert_y': False, 'pad_background': False, 'pad_vibration': True, 'pad_vibration_strength': '100', 'walk_speed': '65', 'button_prompts': 'auto', 'key_bindings': {}, 'pad_bindings': {}, 'check_updates': True, 'notes_hide_after_update': False,
+                'trophy_game': 'u1', 'art_banner': '', 'art_u1': '', 'art_u2': '', 'art_u3': '', 'art_crops': {},
+                **{f'{game}_infinite_{cheat}': False for game, _t, _s, _e in GAMES for cheat in ('health', 'ammo')},
+                **{f'{game}_devmode': False for game, _t, _s, _e in GAMES},
+                **{f'{game}_{cheat}': False for game, cheats in SWITCH_CHEATS.items() for cheat in cheats}}
+
+
+# Advanced > Reset all settings keeps where things are and who plays: the game and saves folders, the
+# game chosen, the console and launcher languages, the player name, the cover art and the trophy page's
+# game. Everything else in APP_DEFAULTS (display, controls, cheats, game options, advanced) goes back.
+RESET_KEEP = {'game_dir', 'game_dir_u1', 'game_dir_u2', 'game_dir_u3', 'user_dir', 'start', 'language',
+              'ui_language', 'player_name', 'trophy_game', 'art_banner', 'art_u1', 'art_u2', 'art_u3',
+              'art_crops', 'notes_hide_after_update'}
+
+
+def reset_settings(s):
+    """The settings s with every option outside RESET_KEEP back to its default (keys the launcher keeps
+    for itself, outside APP_DEFAULTS, are left alone)."""
+    return {**s, **{key: copy.deepcopy(value) for key, value in APP_DEFAULTS.items() if key not in RESET_KEEP}}
 
 
 UI_LANGUAGE = 'en'
@@ -255,24 +269,6 @@ UI_LANGUAGE = 'en'
 def _(text):
     """Translate launcher text, keeping English as the fallback."""
     return uncharted_i18n.translate(UI_LANGUAGE, text)
-
-
-def _run_problem_priority(line):
-    if line.startswith(('STOP:', 'GPU crash:')):
-        return 3
-    if line.startswith(('ERROR', 'Fault:', 'No eboot.bin', 'No big', 'Set BB_GAME_DIR',
-                        'bb-probe.exe not found')):
-        return 2
-    if 'failed' in line and not line.startswith('GPU ['):
-        return 1
-    return 0
-
-
-def select_run_problem(current, output):
-    """Keep the most useful diagnostic emitted before the game exits."""
-    line = output.strip()
-    line_priority = _run_problem_priority(line)
-    return line if line_priority and line_priority >= _run_problem_priority(current) else current
 
 
 # ---------------------------------------------------------------------------------------------
@@ -329,28 +325,27 @@ def load_json(path, default):
         return default
 
 
-def atomic_write_text(path, text):
-    """Replace a text file only after its complete contents reach a sibling temporary file."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=path.parent,
-                                         prefix=f'.{path.name}.', suffix='.tmp',
-                                         delete=False) as stream:
-            temporary = Path(stream.name)
-            stream.write(text)
-        os.replace(temporary, path)
-    finally:
-        if temporary:
-            try:
-                temporary.unlink()
-            except FileNotFoundError:
-                pass
-
-
 def ini_path():
     return Path(os.environ.get('BB_CONFIG', DATA_DIR / 'bbport.ini'))
+
+
+def write_atomic(path, text):
+    """Writes a whole file through a temporary file and a rename, so a crash or power loss mid-write leaves
+    the old file, never an empty or half-written one (poncho-ajmv's #605)."""
+    path = Path(path)
+    tmp = path.with_name(path.name + '.tmp')
+    with open(tmp, 'w', encoding='utf-8') as f:  # same newlines as the write_text it replaces
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    for attempt in range(5):  # another program reading the file can briefly block the rename on Windows
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05)
 
 
 def set_ini(key, value):
@@ -369,18 +364,7 @@ def set_ini(key, value):
             out.append(line)
     if not found:
         out.append(f'{key}={value}')
-    atomic_write_text(path, '\n'.join(out) + '\n')
-
-
-def get_ini(key):
-    """bbport.ini: a key's value, or None (the in-game menu may have changed it since the launcher saved)."""
-    try:
-        for line in ini_path().read_text(encoding='utf-8').splitlines():
-            if '=' in line and not line.lstrip().startswith('#') and line.split('=', 1)[0].strip() == key:
-                return line.split('=', 1)[1].strip()
-    except OSError:
-        pass
-    return None
+    write_atomic(path, '\n'.join(out) + '\n')
 
 
 def game_info(folder):
@@ -393,11 +377,160 @@ def game_info(folder):
     try:
         from prepare import sfo
         values = sfo((folder / 'sce_sys/param.sfo').read_bytes())
+        # The newer of APP_VER and VERSION: a package with an update built in (the Spanish EP9000-CUSA02826
+        # A0100-V0102, EU/Russian CUSA02344 1.02 dumps) keeps APP_VER 01.00 and says 01.02 in VERSION.
+        versions = [v for v in (values.get('APP_VER'), values.get('VERSION')) if v]
         info.update(title=values.get('TITLE', info['title']).replace('™', '').strip(),
-                    id=values.get('TITLE_ID', info['id']), version=values.get('APP_VER', '?'))
+                    id=values.get('TITLE_ID', info['id']),
+                    version=max(versions, key=lambda v: tuple(int(p) for p in v.split('.') if p.isdigit()))
+                    if versions else '?')
     except (OSError, ValueError, ImportError):
         pass
     return info
+
+
+def shader_list(key):
+    """The variant list shipped for one game (shaders/<game>_variants.txt) and its pipeline keys, or None."""
+    ship = PORT_DIR / 'shaders' / f'{key}_variants.txt'
+    return (ship, ship.with_name(f'{key}_keys.txt')) if ship.is_file() else None
+
+
+def shader_cache_dirs(s, key):
+    """The game's shader cache folders (<title id>-<build>, not the dotted backups)."""
+    info = game_info(game_folder(s, key))
+    root = DATA_DIR / 'user' / 'cache'
+    if not info or not root.is_dir():
+        return []
+    return [p for p in root.glob(f"{info['id']}*") if p.is_dir() and '.' not in p.name]
+
+
+def shaders_prepared(s, key):
+    """True when the game left a marker for the current list (its size in it), False when not, None with no list."""
+    lists = shader_list(key)
+    if not lists:
+        return None
+    stamp = str(lists[0].stat().st_size)
+    for folder in shader_cache_dirs(s, key):
+        try:
+            if (folder / f'prepared_{lists[0].stem}').read_text().split('\n')[0].strip() == stamp:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+
+
+# The two builds of the game code, by SHA-1 of the segments an executable loads (eboot, Uncharted 2, Uncharted 3; not
+# its signature header or the metadata a dumper adds at the end), or of the whole file for an executable that is not
+# signed. 1.00: the original build, in every region (US 1.00; EU dumps whose files were never updated, even when
+# their param.sfo says 01.02). 1.02: the updated build (US 1.02 CUSA02320, EU/Russian CUSA02344).
+GAME_CODE = {
+    'cd749c2f217a842200a9867f7c8af0973c990a74': '1.00', '1616597c9cf8b4b6d50d7cbf3aeb3677efba6587': '1.00',
+    '1d949b215bb036fe685511aca4f560d63dd50442': '1.00', 'fd024eaeb58c4b778613b54a9e69f6fbc8615a68': '1.02',
+    'de8ce6e778f39b3c2914fd71f1df7117282f62e2': '1.02', 'fed1f511d51613df108101b8a09397beebc70f0c': '1.02',
+    '855ac7a96de3e21587fd01e458baeb53c488fa71': '1.00', 'c8b4c0c0c2485246c5373e7445af12d9c4f639a7': '1.00',
+    '783e53a7ca38aaa5da74bbd32b00e1891020f86a': '1.00', 'd81e699fac808ebd4a1689c108b9a75571c3d62b': '1.02',
+    '5c6e20a2296de593635c585c941e2455b10d7c5f': '1.02', '6b66880c4ad373915f939af62194a71d3b56800d': '1.02',
+}
+# Where the shaders sit in each known game's files (shaders/<file>), by title id and game code. The data files differ
+# between versions and regions, so a pair without an index gets no shader preparation (it would read all its files
+# first: many minutes on a hard drive).
+SHADER_INDEXES = {
+    ('CUSA02343', '1.00'): 'shader_locations_CUSA02343.txt',
+    ('CUSA02343', '1.02'): 'shader_locations_CUSA02343_102.txt',
+    ('CUSA02320', '1.00'): 'shader_locations_CUSA02320_100.txt',
+    ('CUSA02320', '1.02'): 'shader_locations_CUSA02320.txt',
+    ('CUSA02344', '1.02'): 'shader_locations_CUSA02344.txt',
+    ('CUSA02826', '1.02'): 'shader_locations_CUSA02826.txt',  # Spanish (EP9000), from the 1.02 package
+}
+_executable_hashes = {}
+
+
+def executable_hash(path):
+    """SHA-1 of an executable's game code (hashed once per file size and date): its loaded segments when it is a
+    signed executable, else the whole file; '' when it cannot be read."""
+    import hashlib
+    try:
+        stat = path.stat()
+    except OSError:
+        return ''
+    key = (str(path), stat.st_size, stat.st_mtime)
+    if key not in _executable_hashes:
+        digest = hashlib.sha1()
+        try:
+            with open(path, 'rb') as f:
+                head = f.read(0x20)
+                if head[:4] == b'\x4f\x15\x3d\x1d' and len(head) == 0x20:
+                    count, = struct.unpack_from('<H', head, 0x18)
+                    entries = [struct.unpack('<QQQQ', f.read(32)) for _ in range(count)]
+                    for props, offset, size, _memsz in entries:
+                        if props & 0x800:   # a segment with data in the file
+                            f.seek(offset)
+                            digest.update(f.read(size))
+                else:
+                    f.seek(0)
+                    for block in iter(lambda: f.read(1 << 20), b''):
+                        digest.update(block)
+        except (OSError, struct.error):
+            return ''
+        _executable_hashes[key] = digest.hexdigest()
+    return _executable_hashes[key]
+
+
+def game_executable(s, key):
+    """The game's executable (eboot.bin for a game dumped on its own), or None."""
+    folder = game_folder(s, key)
+    exe = Path(folder) / next(e for k, _t, _s, e in GAMES if k == key)
+    if not exe.is_file():
+        exe = Path(folder) / 'eboot.bin'
+    return exe if exe.is_file() else None
+
+
+def game_code(s, key):
+    """'1.00' or '1.02' for a known build of the game's executable, '' for an unknown one, None without one."""
+    exe = game_executable(s, key)
+    return GAME_CODE.get(executable_hash(exe), '') if exe else None
+
+
+def unsupported_version(s, key):
+    """The game's version when the shader preparation is not used on this copy (no shader index ships for its title
+    and game code), else ''. Advanced 'prep_unknown_versions' lets a known game code under such a title (another
+    region's release with the 1.02 code that has no shipped index) be prepared: the game scans its files once and
+    keeps the index. An executable whose game code we do not know stays off."""
+    info = game_info(game_folder(s, key))
+    if not info:
+        return ''
+    code = game_code(s, key)
+    if code is None or (info['id'], code) in SHADER_INDEXES or (code and s.get('prep_unknown_versions')):
+        return ''
+    return info.get('version', '?')
+
+
+def needs_index_scan(s, key):
+    """True when this copy is prepared through the Advanced override: its game code is known but no shader index ships
+    for its title, so the first preparation reads the game files once."""
+    info = game_info(game_folder(s, key))
+    if not info or not s.get('prep_unknown_versions'):
+        return False
+    code = game_code(s, key)
+    return bool(code) and (info['id'], code) not in SHADER_INDEXES
+
+
+def known_code_without_index(s, key):
+    """True when the Advanced override would turn the shader preparation on for this copy."""
+    info = game_info(game_folder(s, key))
+    if not info:
+        return False
+    code = game_code(s, key)
+    return bool(code) and (info['id'], code) not in SHADER_INDEXES
+
+
+def shader_locations(lists, s, key):
+    """shaders/<index> for this copy's title and game code, or None."""
+    info = game_info(game_folder(s, key))
+    name = SHADER_INDEXES.get((info['id'], game_code(s, key))) if info else None
+    return lists[0].with_name(name) if name else None
 
 
 def game_folder(s, key):
@@ -419,75 +552,18 @@ def game_available(s, key):
     return bool(own and (Path(folder) / 'eboot.bin').is_file() and not collection_folder(folder))
 
 
-def saves_user_dir(s):
-    """The folder the game keeps its saves in (Game page, else user/ beside the launcher)."""
-    return Path(str(s.get('user_dir') or '').strip() or DATA_DIR / 'user')
-
-
-def backup_keep(s):
-    try:
-        return max(1, min(100, int(str(s.get('backup_keep') or '10'))))
-    except ValueError:
-        return 10
-
-
-def backup_before_launch(s):
-    """The automatic backup of every save before a game starts (Saves page), so a crash that damages
-    a save can be undone; None when it is off, there are no saves or nothing changed."""
-    if not s.get('auto_backup', True):
-        return None
-    return uncharted_saves.auto_backup(saves_user_dir(s), backup_keep(s), game=game_info(game_folder(s, s['start'])))
-
-
-def active_slots(s):
-    """{game: slot id} chosen on the Play page (Saves page: save slots)."""
-    value = s.get('save_slots')
-    return {k: str(v) for k, v in value.items() if k in uncharted_slots.GAMES} if isinstance(value, dict) else {}
-
-
-def prepare_slots(s, running=None):
-    """Before a game starts: every game's active slot in the saves folder (the save there stored into
-    its own slot first). Returns {game: slot id in place} (.swapped: the games whose save changed);
-    SlotError while a swap is refused."""
-    user = saves_user_dir(s)
-    placed = uncharted_slots.sync(user, active_slots(s), running or uncharted_saves.game_process_running)
-    if s['start'] in placed:
-        uncharted_slots.mark_played(user, s['start'], placed[s['start']])
-    return placed
-
-
-def shown_slot_name(name):
-    """The name a slot goes by on screen: the stored "Main" is shown translated."""
-    return _('Main') if name == uncharted_slots.DEFAULT_NAME else name
-
-
-_SAVE_EDITOR = []
-
-
-def load_save_editor():
-    """scripts/save_editor.py (BB_SAVE_EDITOR names another copy), or None. The launcher uses
-    describe(save_dir) -> str or dict for the Saves list and open_editor(save_dir, game=, parent=)
-    for the Edit button."""
-    if not _SAVE_EDITOR:
-        module = None
-        for path in (os.environ.get('BB_SAVE_EDITOR'), PORT_DIR / 'scripts' / 'save_editor.py'):
-            if path and Path(path).is_file():
-                try:
-                    import importlib.util
-                    spec = importlib.util.spec_from_file_location('save_editor', str(path))
-                    module = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(module)
-                    break
-                except Exception:  # a broken editor must not break the launcher
-                    module = None
-        _SAVE_EDITOR.append(module)
-    return _SAVE_EDITOR[0]
-
-
-def mouse_sensitivity(s, key='mouse_sensitivity'):
+def mouse_sensitivity(s):
     """The saved sensitivity as the game reads it: a number in the slider's range."""
     try:
-        return f"{min(MOUSE_SENS_MAX, max(MOUSE_SENS_MIN, float(s.get(key)))):.2f}"
+        return f"{min(MOUSE_SENS_MAX, max(MOUSE_SENS_MIN, float(s.get('mouse_sensitivity')))):.2f}"
+    except (TypeError, ValueError):
+        return '1.00'
+
+
+def mouse_ratio(s, key):
+    """A saved multiplier of the sensitivity (aiming, vertical) as the game reads it: in the slider's range."""
+    try:
+        return f"{min(MOUSE_RATIO_MAX, max(MOUSE_RATIO_MIN, float(s.get(key)))):.2f}"
     except (TypeError, ValueError):
         return '1.00'
 
@@ -501,11 +577,11 @@ def vibration_strength(s):
 
 
 def walk_speed(s):
-    """How far the walk key pushes the left stick, percent (the runtime clamps to 10..100 too)."""
+    """How far the walk key lets the movement keys push the stick (percent, input.ini walk_speed)."""
     try:
-        return min(100, max(10, int(float(s.get('walk_speed', 45)))))
+        return min(WALK_SPEED_MAX, max(WALK_SPEED_MIN, int(float(s.get('walk_speed', 65)))))
     except (TypeError, ValueError):
-        return 45
+        return 65
 
 
 def controller_probe_path():
@@ -547,8 +623,8 @@ def side_buttons():
         return (False, False)
 
 
-def display_refresh_rate():
-    """Refresh rate of the main display in Hz, or None."""
+def display_mode():
+    """(width, height, refresh rate in Hz) of the main display, or None."""
     try:
         class DevMode(ctypes.Structure):
             _fields_ = [('name', ctypes.c_wchar * 32), ('spec', ctypes.c_ushort), ('driver', ctypes.c_ushort),
@@ -560,11 +636,110 @@ def display_refresh_rate():
                         ('rest', ctypes.c_ulong * 8)]
         mode = DevMode()
         mode.size = ctypes.sizeof(DevMode)
-        if ctypes.windll.user32.EnumDisplaySettingsW(None, -1, ctypes.byref(mode)) and mode.frequency > 1:
-            return int(mode.frequency)
+        if ctypes.windll.user32.EnumDisplaySettingsW(None, -1, ctypes.byref(mode)):
+            return int(mode.width), int(mode.height), int(mode.frequency)
     except (AttributeError, OSError):
         pass
     return None
+
+
+def display_refresh_rate():
+    """Refresh rate of the main display in Hz, or None."""
+    mode = display_mode()
+    return mode[2] if mode and mode[2] > 1 else None
+
+
+def output_size(s):
+    """The size the frame is shown at: the screen in fullscreen, else the window."""
+    mode = display_mode() if s.get('fullscreen') else None
+    if mode:
+        return mode[0], mode[1]
+    try:
+        width, height = (int(v) for v in str(s.get('window_size') or '1920x1080').split('x'))
+        return width, height
+    except ValueError:
+        return 1920, 1080
+
+
+# The graphics card's largest video memory heap in MiB (bb-gpu-capabilities), 0 while not known.
+# Cards up to 6 GB count as small: at 2560 x 1440 a 4 GB card went past its memory budget and the
+# game fell to about half speed now and then (2026-10-26); 1920 x 1080 fit.
+GPU_VRAM_MIB = 0
+SMALL_CARD_MIB = 7168
+
+
+def detect_vram():
+    """The largest device-local heap of the card the game uses, in MiB (0: unknown or integrated)."""
+    exe = PORT_DIR / 'bin' / 'bb-gpu-capabilities.exe'
+    if not exe.is_file():
+        exe = PORT_DIR / 'out' / 'bb-gpu-capabilities.exe'
+    try:
+        result = subprocess.run([str(exe), '--live-resolution'], capture_output=True, text=True,
+                                timeout=30, creationflags=NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    for line in result.stderr.splitlines():
+        match = re.match(r'GPU: .+, (discrete|integrated or other), (\d+) MiB', line)
+        if match:
+            return int(match.group(2)) if match.group(1) == 'discrete' else 0
+    return 0
+
+
+def small_card():
+    return 0 < GPU_VRAM_MIB < SMALL_CARD_MIB
+
+
+def render_sizes(s, start=None):
+    """('WxH', 'WxH'): the render size (BB_RENDER_RES) and the output size it is
+    upscaled to (BB_OUTPUT_RES), or None for the game's own 1920 x 1080."""
+    choice = str(s.get('render_resolution') or '1080')
+    if choice == 'auto':
+        # Automatic: native, but the game's own 1920 x 1080 on a small card.
+        choice = '1080' if small_card() else 'native'
+        if choice == '1080':
+            return None
+    limit = RENDER_PIXELS_MAX_BIG if choice in RENDER_4K or choice in RENDER_4K_UPSCALED else RENDER_PIXELS_MAX
+    out_w, out_h = output_size(s)
+    if choice in RENDER_4K:
+        # Drawn at that size and output at it too: the presenter scales the frame to the window
+        # (above the window's size, supersampling). Exactly the sizes tested (2160 is not a
+        # multiple of 32, but its bloom chain was fine).
+        return choice, choice
+    if choice in RENDER_4K_UPSCALED:
+        out_w, out_h = (3840, 1600) if out_w / max(1, out_h) > 2.0 else (3840, 2160)
+        scale = RENDER_4K_UPSCALED[choice]
+        width, height = out_w / scale, out_h / scale
+    elif choice in SUPERSAMPLED:
+        screen_w, screen_h = out_w, out_h
+        factor = min(1.5, (SUPERSAMPLED_PIXELS_MAX / (screen_w * screen_h)) ** 0.5)
+        # The screen's shape kept exactly (1080p: 2880 x 1620; a rounder height letterboxed it by a few rows).
+        out_w, out_h = int(screen_w * factor) // 8 * 8, int(round(screen_h * factor / 2)) * 2
+        width, height = screen_w * SUPERSAMPLED[choice], screen_h * SUPERSAMPLED[choice]
+    elif choice in RENDER_SCALES:
+        scale = RENDER_SCALES[choice]
+        width, height = out_w / scale, out_h / scale
+    else:
+        try:
+            width, height = (int(v) for v in choice.split('x'))  # an older fixed size
+        except ValueError:
+            return None
+    if width * height > limit:
+        shrink = (limit / (width * height)) ** 0.5
+        width, height = width * shrink, height * shrink
+    # The game asserts width % 16 == 0; its bloom chain needs a height that halves cleanly
+    # (2016x848: its bloom downsample chain turned treasure glints into big white diamonds,
+    # 2016x864 was fine): nearest multiple of 32.
+    height = 1080 if abs(height - 1080) < 16 else max(32, int(round(height / 32)) * 32)  # 1080: the game's own
+    width = int(width) // 16 * 16
+    if width < 640 or height < 360 or (width, height, out_w, out_h) == (1920, 1080, 1920, 1080):
+        return None
+    return f'{width}x{height}', f'{out_w}x{out_h}'
+
+
+def render_resolution(s):
+    """BB_RENDER_RES, or None."""
+    sizes = render_sizes(s)
+    return sizes[0] if sizes else None
 
 
 def fsr411_assets():
@@ -585,19 +760,27 @@ def input_ini_path():
     return Path(os.environ.get('BB_INPUT_CONFIG', DATA_DIR / 'input.ini'))
 
 
-def write_input_ini(s):
-    """input.ini: the keyboard, mouse and controller bindings the game reads at start."""
-    keys = {**DEFAULT_KEYS, **(s.get('key_bindings') or {})}
+def key_bindings(s):
+    """Every action's keys ("A|B"): the player's own, else the defaults; a late action's default key that
+    the player already gave to something else stays theirs (the late action is left unbound)."""
     saved = s.get('key_bindings') or {}
+    keys = {**DEFAULT_KEYS, **saved}
     taken = {k.strip() for a, v in keys.items() if a not in LATE_ACTIONS or a in saved for k in v.split('|')}
-    for action in LATE_ACTIONS:  # a default key the player gave to something else stays theirs
+    for action in LATE_ACTIONS:
         if action not in saved and DEFAULT_KEYS[action] in taken:
             keys[action] = ''
+    return keys
+
+
+def write_input_ini(s):
+    """input.ini: the keyboard, mouse and controller bindings the game reads at start."""
+    keys = key_bindings(s)
     pad = {**DEFAULT_PAD, **(s.get('pad_bindings') or {})}
     lines = ['# Uncharted controls (written by the launcher, Controls page)',
              f"mouse_look={1 if s.get('mouse_look', True) else 0}",
              f"mouse_sensitivity={mouse_sensitivity(s)}",
-             f"mouse_aim_sensitivity={mouse_sensitivity(s, 'mouse_aim_sensitivity')}",
+             f"mouse_aim_sensitivity={mouse_ratio(s, 'mouse_aim_sensitivity')}",
+             f"mouse_vertical={mouse_ratio(s, 'mouse_vertical')}",
              f"mouse_invert_y={1 if s.get('mouse_invert_y') else 0}",
              f"free_view_smoothing={1 if s.get('free_view_smoothing') else 0}",
              f"pad_invert_y={1 if s.get('pad_invert_y') else 0}",
@@ -607,51 +790,45 @@ def write_input_ini(s):
     lines += [f'key.{action}={keys.get(action, "")}' for action in DEFAULT_KEYS]
     lines += [f'pad.{action}={pad.get(action, "none")}' for action in DEFAULT_PAD]
     path = input_ini_path()
-    atomic_write_text(path, '\n'.join(lines) + '\n')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(path, '\n'.join(lines) + '\n')
     return path
 
 
-def screen_size():
-    """(width, height) of the main display in pixels, or None."""
+def game_environment_frame_rate(s):
+    """The rate the games run at (BB_VBLANK_HZ)."""
     try:
-        user32 = ctypes.windll.user32
-        return int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1))
-    except (AttributeError, OSError):
-        return None
-
-
-def parse_size(text):
-    try:
-        width, height = (int(part) for part in str(text).lower().replace('×', 'x').split('x'))
+        return max(1, int(s.get('frame_rate') or 60))
     except ValueError:
-        return None
-    return (width, height) if width > 0 and height > 0 else None
+        return 60
 
 
-def game_resolution(s, screen=None):
-    """The size the games render at, 'WxH' (even numbers, the pixel count within what their GPU memory holds), or ''
-    for their own 1920x1080."""
-    height = int(s.get('render_height') or 1080) if str(s.get('render_height') or '1080').isdigit() else 1080
-    shape = s.get('aspect') or '16:9'
-    if shape == 'window':
-        size = screen if s.get('fullscreen') else parse_size(s.get('window_size'))
-        size = size or screen or (1920, 1080)
-        ratio = size[0] / size[1]
-    else:
-        ratio = ASPECT_RATIOS.get(shape, 16 / 9)
-    ratio = min(max(ratio, 1.0), 4.0)
-    for height in sorted({height, 2160, 1800, 1620, 1440, 1260, 1080, 900, 720}, reverse=True):
-        if height > int(s.get('render_height') or 1080) if str(s.get('render_height') or '1080').isdigit() else height > 1080:
-            continue
-        width = SCREEN_WIDTHS.get((shape, height)) or int(round(height * ratio / 2)) * 2
-        if width * height <= MAX_RENDER_PIXELS:   # the next smaller height of the same shape
-            break
-    return '' if (width, height) == (1920, 1080) else f'{width}x{height}'
+def game_frame_cap(s):
+    """BB_FPS_LIMIT for the Frame rate limit, or 0 to leave it unset. The port's limit counts the
+    game's own frames and lets them through as soon as they are ready, apart from the vblank: the
+    option counts the frames shown, generated ones included, and only ever lowers the rate."""
+    try:
+        limit = int(s.get('fps_limit') or 0)
+    except ValueError:
+        return 0
+    if limit <= 0:
+        return 0
+    multiplier = 1
+    if str(s.get('frame_generation') or 'off') != 'off':
+        try:
+            multiplier = max(1, int(s.get('frame_gen_multiplier') or 2))
+        except ValueError:
+            multiplier = 2
+    cap = max(1, round(limit / multiplier))
+    return cap if cap < game_environment_frame_rate(s) else 0
 
 
 def game_environment(s, start=None):
     env = dict(os.environ)
-    env['BB_INPUT_CONFIG'] = str(write_input_ini(s))
+    try:
+        env['BB_INPUT_CONFIG'] = str(write_input_ini(s))
+    except OSError:
+        pass
     start = start or s['start']
     # The collection folder; with none, the folder of the game started. A game with a folder of its own
     # (Game page) is taken from it, also when another game of the collection starts it.
@@ -660,6 +837,10 @@ def game_environment(s, start=None):
         if str(s.get(f'game_dir_{key}') or '').strip():
             env[f'BB_GAME_DIR_{key.upper()}'] = game_folder(s, key)
     env['BB_EXE'] = start
+    # Drake's Fortune shares eboot.bin with the collection menu: start at its own title instead
+    # (extra_env BB_SKIP_COLLECTION_MENU=0 keeps the menu).
+    if env['BB_EXE'] == 'u1':
+        env['BB_SKIP_COLLECTION_MENU'] = '1'
     if s['user_dir']:
         env['BB_USER_DIR'] = s['user_dir']
     env['BB_LANGUAGE'] = s['language']
@@ -668,52 +849,103 @@ def game_environment(s, start=None):
     env['BB_FULLSCREEN'] = '1' if s['fullscreen'] else '0'
     env['BB_PRESENT_MODE'] = s['present_mode']
     env['BB_VBLANK_HZ'] = str(s.get('frame_rate') or '60')
-    if str(s.get('fps_limit') or '0') != '0':
-        env['BB_FPS_LIMIT'] = str(s['fps_limit'])
+    cap = game_frame_cap(s)
+    if cap:
+        env['BB_FPS_LIMIT'] = str(cap)
     env['BB_WINDOW_SIZE'] = str(s.get('window_size') or '1920x1080')
-    resolution = game_resolution(s, screen_size())
-    if resolution:
-        env['BB_GAME_RES'] = resolution
-    window = parse_size(s.get('window_size'))
-    if not s.get('fullscreen') and resolution and window and s.get('aspect', '16:9') != '16:9':
-        shape = parse_size(resolution)
-        # A window of another shape than the picture would show bars: keep its height, take the picture's width.
-        env['BB_WINDOW_SIZE'] = f'{round(window[1] * shape[0] / shape[1] / 2) * 2}x{window[1]}'
-    if str(s.get('speakers') or 'auto') != 'auto':
-        env['BB_SPEAKERS'] = str(s['speakers'])
+    sizes = render_sizes(s, start)
+    if sizes:
+        # The upscaling hooks (BB_OUTPUT_RES) work in all three games: Uncharted 1 and 2 draw
+        # their final composite, HUD-less frame and HUD with Uncharted 3's shaders. They are
+        # also what runs the anti-aliasing at native: without BB_OUTPUT_RES the older path
+        # only works at the games' own 1920x1080, so at any other size it never ran (U1 and U2
+        # at Native had no anti-aliasing at all, only the sub-pixel jitter).
+        env['BB_RENDER_RES'], env['BB_OUTPUT_RES'] = sizes
+    env['BB_ULTRAWIDE'] = str(s.get('ultrawide') or 'auto')
+    env['BB_FOV'] = str(s.get('fov') or '100')
+    if not s.get('bloom', True):
+        env['BB_BLOOM'] = '0'
+    env['BB_DOF'] = str(s.get('depth_of_field') or '1')
     if s.get('skip_intro', False):
         env['BB_SKIP_INTRO'] = '1'
+    if s.get('unlock_chapters', False):
+        env['BB_UNLOCK_CHAPTERS'] = '1'
+    if s.get('unlock_rewards', False):
+        env['BB_UNLOCK_REWARDS'] = '1'
     if s.get('skip_friends_notice', True):
         env['BB_OFFLINE_NPID'] = '1'
+    job_threads = str(s.get('job_threads') or 'auto')
+    if job_threads != 'auto':
+        env['BB_JOB_SLEEP'] = '0' if job_threads == 'spin' else '1'
+    env['BB_ANISO'] = str(s.get('anisotropy') or '0')
     env['BB_FSR1'] = '1' if s.get('scaler', 'fsr1') == 'fsr1' else '0'
     sharpening = str(s.get('sharpening') or 'off')
     env['BB_RCAS'] = '0' if sharpening == 'off' else '1'
     if sharpening != 'off':
         env['BB_RCAS_ATTENUATION'] = sharpening
     env['BB_UPSCALER'] = str(s.get('anti_aliasing') or 'off')
-    quality = str(s.get('upscale_quality') or '0')
-    if env['BB_UPSCALER'] not in ('off', 'taa') and quality in {q for q, _t in UPSCALE_QUALITY} - {'0'}:
-        env['BB_UPSCALE_PRESET'] = quality
-        env['BB_VELOCITY_SCALE'] = '1'
+    if str(s.get('dlss_model') or 'default') != 'default':
+        env['BB_DLSS_PRESET'] = str(s.get('dlss_model'))
     env['BB_FSR_SHARPNESS'] = str(s.get('aa_sharpness') or '0')
     env['BB_FRAME_GEN'] = str(s.get('frame_generation') or 'off')
-    probe = controller_probe_path()   # where the launcher put NVIDIA's DLSS DLLs (uncharted_dlss.py)
-    dlss_folder = probe and uncharted_dlss.runtime_folder(probe.parent, DATA_DIR / 'dlss')
-    if dlss_folder and 'BB_DLSS_DIR' not in env:
-        env['BB_DLSS_DIR'] = str(dlss_folder)
     env['BB_FRAME_GEN_MULTIPLIER'] = str(s.get('frame_gen_multiplier') or '2')
-    for key, (_title, _hint, choices) in FIXES.items():
-        env.update(choices.get(str(s.get(key) or 'auto'), {}))
+    env['BB_LOW_LATENCY'] = str(s.get('low_latency') or '0')
+    if str(s.get('speakers') or 'auto') != 'auto':
+        env['BB_SPEAKERS'] = str(s['speakers'])
     env['BB_BUTTON_PROMPTS'] = str(s.get('button_prompts') or 'auto')
+    # The controller also while another window is in front (runtime_pad.c; keyboard and mouse never).
+    if s.get('pad_background', False):
+        env['BB_PAD_BACKGROUND'] = '1'
     if str(s.get('aim_assist') or 'on') == 'off':
         env['BB_AIM_ASSIST'] = '0'
-    env['BB_CHEATS'] = ','.join(f'{game}:{cheat}' for game, _t, _s, _e in GAMES for cheat in ('health', 'ammo')
-                                if s.get(f'{game}_infinite_{cheat}'))
-    env['BB_KEY_ICONS'] = '1' if s.get('key_icons', True) else '0'
+    if s.get('key_icons', False):
+        env['BB_KEY_ICONS'] = '1'
+    # The in-game menu (Insert) speaks the launcher's language.
+    env['BB_UI_LANGUAGE'] = uncharted_i18n.language_code(str(s.get('ui_language') or ''))
+    env['BB_CHEATS'] = ','.join([f'{game}:{cheat}' for game, _t, _s, _e in GAMES for cheat in ('health', 'ammo')
+                                 if s.get(f'{game}_infinite_{cheat}')] +
+                                [f'{game}:devmode' for game, _t, _s, _e in GAMES if s.get(f'{game}_devmode')] +
+                                [f'{game}:{cheat}' for game, cheats in SWITCH_CHEATS.items() for cheat in cheats
+                                 if s.get(f'{game}_{cheat}')])
+    # Developer mode also opens Naughty Dog's menus, which the games build but never open: F11 the Dev Menu, F8 the
+    # Quick Menu (runtime_pad.c).
+    if any(s.get(f'{game}_devmode') for game, _t, _s, _e in GAMES):
+        env['BB_DEV_MENU'] = '1'
+    # Shader preparation: the game builds its shader list once, before play (a full-screen page) or behind it.
+    lists = shader_list(start)
+    preparation = str(s.get('shader_preparation') or 'before')
+    if unsupported_version(s, start):
+        preparation = 'off'
+    if lists and preparation != 'off':
+        env['BB_VARIANT_SHIP'] = str(lists[0])
+        if lists[1].is_file():
+            env['BB_KEY_LIST'] = str(lists[1])
+        # Where the shaders sit in this release's files: no scan of the whole game folder on the first preparation.
+        locations = shader_locations(lists, s, start)
+        if locations and locations.is_file():
+            env['BB_SHADER_LOCATIONS'] = str(locations)
+        # The texture (de)tiling pipelines the game uses, built ahead (shaders/tiling_pipelines_<game>.txt).
+        tiling = lists[0].with_name(f'tiling_pipelines_{start}.txt')
+        if tiling.is_file():
+            env['BB_TILING_LIST'] = str(tiling)
+        # The compute pipelines (shaders/<game>_compute_keys.txt: one hash per line).
+        compute = lists[0].with_name(f'{start}_compute_keys.txt')
+        if compute.is_file():
+            env['BB_COMPUTE_LIST'] = str(compute)
+        if preparation == 'background':
+            env['BB_PREP_SCREEN'] = '0'
+        elif str(s.get('preparation_speed') or 'all') == 'half':
+            env['BB_SHIP_THREADS'] = str(max(1, (os.cpu_count() or 2) // 2))
     for item in str(s['extra_env']).split():
         if '=' in item:
             key, value = item.split('=', 1)
             env[key] = value
+    # drakolordx7's render size (BB_GAME_RES=WxH, with BB_UPSCALE_PRESET and BB_VELOCITY_SCALE=1 for DLSS/FSR
+    # upscaling and run.py's 4K memory budget), given in the extra environment, replaces the Render resolution
+    # setting: the two never run together.
+    if env.get('BB_GAME_RES'):
+        env.pop('BB_RENDER_RES', None)
+        env.pop('BB_OUTPUT_RES', None)
     env['PYTHONUNBUFFERED'] = '1'
     env['PYTHONIOENCODING'] = 'utf-8'
     env['PYTHONUTF8'] = '1'  # open() and the pipes must not fall back to the ANSI code page (GBK, ...)
@@ -721,69 +953,20 @@ def game_environment(s, start=None):
 
 
 # ---------------------------------------------------------------------------------------------
-# Surfaces, after Drake's journal by lamplight: leather-dark cover and pages, parchment for what is
-# selected or pressed (textures/paper.jpg), brass gold for headings and switches.
+# Surfaces: an old leather journal by lamplight: dark warm browns, parchment text, brass accent.
 
-BG, PANEL, SURFACE, CARD, LINE = '#0e0b08', '#120e0b', '#16120e', '#1e1914', '#3a3027'
-TEXT, MUTED, GOLD, GOLD_HI, GOLD_DIM = '#eee3cc', '#a5967e', '#d6ab52', '#e9c470', '#8e6e36'
-CARD_HI = '#2a231c'
-SIDE_WIDTH, COMPACT_BELOW = 236, 1000  # the sidebar, and the window width that folds it to icons
-LABEL_WIDTH = 190  # the label column of the settings cards (unscaled pixels)
-INK = '#2b1d0f'
+BG, PANEL, SURFACE, CARD, LINE = '#0d0a07', '#110d09', '#15100b', '#1e1710', '#352a1d'
+TEXT, MUTED, GOLD, GOLD_HI, GOLD_DIM = '#f3e9d4', '#9c8e76', '#e2a64a', '#f4c46e', '#a5762f'
+CARD_HI = '#271e15'
 COLORS = {'surface': SURFACE, 'card': CARD, 'card_hi': CARD_HI, 'line': LINE, 'text': TEXT, 'muted': MUTED,
-          'gold': GOLD, 'gold_hi': GOLD_HI, 'track': '#3a3128', 'knob': '#b3a58c', 'knob_on': '#f4ead6',
-          'button': '#2a231c', 'button_hi': '#2a231c', 'line_hi': '#5a4a37', 'card_line': '#2e261e',
-          'ink': INK, 'side_hi': '#1a1510'}
+          'gold': GOLD, 'gold_hi': GOLD_HI, 'track': '#33281c', 'knob': '#a3957d', 'knob_on': '#fbf1dc',
+          'button': '#2a2117', 'button_hi': '#36291c'}
 # Sidebar icons (Segoe Fluent Icons on Windows 11, Segoe MDL2 Assets on Windows 10).
-PLAY_ICON, STOP_ICON = chr(0xE768), chr(0xE71A)
 NAV_ICONS = {'play': '\ue768', 'game': '\ue7fc', 'display': '\ue7f4', 'controls': '\ue765',
-             'cheats': '\ue945', 'fixes': '\ue90f', 'trophies': '\ue734', 'saves': '\ue74e', 'advanced': '\ue713', 'log': '\ue8a5'}
+             'cheats': '\ue945', 'trophies': '\ue734', 'advanced': '\ue713', 'log': '\ue8a5'}
 # Trophy grades as the console colours them (the platinum cool white-blue, the rest metal).
 TROPHY_COLORS = {'P': '#9fd0f5', 'G': GOLD, 'S': '#cfd3da', 'B': '#cf8548'}
 RUST, RUST_HI = GOLD, GOLD_HI
-DWM_USE_IMMERSIVE_DARK_MODE = 20
-DWM_USE_IMMERSIVE_DARK_MODE_LEGACY = 19
-DWM_CAPTION_COLOR, DWM_TEXT_COLOR = 35, 36
-GA_ROOT = 2
-
-
-def set_dark_title_bar(window):
-    """Match the native Windows caption to the launcher's dark palette."""
-    if sys.platform != 'win32':
-        return False
-    try:
-        hwnd = window.winfo_id()
-        if not hwnd:
-            return False
-        get_root = ctypes.windll.user32.GetAncestor
-        get_root.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
-        get_root.restype = ctypes.c_void_p
-        root_hwnd = get_root(ctypes.c_void_p(hwnd), GA_ROOT)  # Tk client HWND -> caption HWND.
-        if root_hwnd:
-            hwnd = root_hwnd
-        set_attribute = ctypes.windll.dwmapi.DwmSetWindowAttribute
-        set_attribute.argtypes = (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32)
-        set_attribute.restype = ctypes.c_long
-    except (AttributeError, OSError, TypeError, ValueError):
-        return False
-
-    def apply(attribute, value):
-        native_value = ctypes.c_uint32(value)
-        try:
-            return set_attribute(ctypes.c_void_p(hwnd), ctypes.c_uint32(attribute),
-                                 ctypes.byref(native_value), ctypes.sizeof(native_value)) == 0
-        except (AttributeError, OSError, TypeError, ValueError):
-            return False
-
-    # Honor the system dark theme on versions that support only the immersive flag.
-    dark_mode = apply(DWM_USE_IMMERSIVE_DARK_MODE, 1)
-    if not dark_mode:
-        dark_mode = apply(DWM_USE_IMMERSIVE_DARK_MODE_LEGACY, 1)  # Legacy Windows 10 attribute.
-
-    # Explicit colors keep this dark-themed launcher consistent when Windows is in Light mode.
-    caption = apply(DWM_CAPTION_COLOR, 0x000A0908)  # #08090a.
-    text = apply(DWM_TEXT_COLOR, 0x00E6EFF3)  # #f3efe6.
-    return dark_mode or (caption and text)
 
 
 class Launcher:
@@ -792,56 +975,70 @@ class Launcher:
         self.tk, self.ttk, self.filedialog, self.messagebox = tk, ttk, filedialog, messagebox
         self.root = root
         self.app = {**APP_DEFAULTS, **load_json(CONFIG_FILE, {})}
-        # Raw mouse aiming is one setting with the in-game menu's (bbport.ini gyro_aim): its value there wins
-        gyro = get_ini('gyro_aim')
-        if gyro in ('0', '1'):
-            self.app['aim_raw'] = gyro == '1'
         UI_LANGUAGE = uncharted_i18n.language_code(self.app.get('ui_language', ''))
-        self.configure_art()
         self.vars = {}
         self.process = self.job = None
+        self.preparing = False
         self.entered, self.last_problem, self.stopping = False, '', False
         self.output = queue.Queue()
         self.ui_calls = queue.Queue()
         self.banner_key = self.banner_scaled = self.cover_image = None
         self.card_hot = None
+        try:
+            self.configure_art()
+        except Exception:
+            pass
         self.info, self.available = None, {}
         self.update_box = None
-        try:  # a save left in place by a game the launcher did not see end goes back to its slot
-            slot_problems = uncharted_slots.recover(saves_user_dir(self.app), uncharted_saves.game_process_running)
-        except Exception as error:  # never keep the launcher from opening
-            slot_problems = {'all': str(error)}
-        root.title(f'{NAME}: The Nathan Drake Collection')
+        self.update_offer = self.update_text = None  # shown again after a language change
+        self.updating = False
+        self.reader = None
+        self.closed = False
+        root.title(f'{NAME} — The Nathan Drake Collection for Windows · by {AUTHOR}')
         root.configure(bg=BG)
         self.dpi = root.winfo_fpixels('1i') / 96.0
         root.geometry(f'{self.px(1180)}x{self.px(860)}')
-        root.minsize(self.px(820), self.px(600))
-        self._titlebar_map_binding = root.bind('<Map>', self._on_window_map, add='+')
+        root.minsize(self.px(1040), self.px(760))
         self.set_icon()
         self.load_fonts()
         self.style()
         self.build()
         self.show('play')
-        for error in slot_problems.values():
-            self.append(_('Could not store the save in its slot: {}').format(error) + '\n')
         root.protocol('WM_DELETE_WINDOW', self.close)
         root.after(100, self.drain_output)
         root.after(150, self.detect_controller)
-        if self.app.get('check_updates', True):
+        # This version's release notes, once (the first start after an update).
+        if self.app.get('notes_seen') != VERSION and not self.app.get('notes_hide_after_update'):
+            root.after(900, self.show_new_notes)
+        threading.Thread(target=self.find_vram, daemon=True).start()
+        if UPDATES and self.app.get('check_updates', True):
             threading.Thread(target=self.check_update, daemon=True).start()
-        threading.Thread(target=self.download_art, daemon=True).start()
-        threading.Thread(target=self.download_dlss, daemon=True).start()
+
+    def find_vram(self):
+        global GPU_VRAM_MIB
+        GPU_VRAM_MIB = detect_vram()
+        self.ui_calls.put(self.update_vram_note)
+
+    def update_vram_note(self):
+        """A note under Render resolution when a small card would draw above 1920 x 1080."""
+        note = getattr(self, 'vram_note', None)
+        if note is None:
+            return
+        s = dict(self.app)
+        for key in ('render_resolution', 'window_size', 'fullscreen'):
+            s[key] = self.var(key).get()
+        sizes = render_sizes(s)
+        width, height = (int(v) for v in sizes[0].split('x')) if sizes else (1920, 1080)
+        text = ''
+        if small_card() and width * height > 1920 * 1080:
+            text = _('Your graphics card has {} GB of video memory: above 1920 × 1080 the game may not '
+                     'fit in it and can run at half speed or stutter. 1920 × 1080, Automatic or '
+                     'Performance is recommended; FSR needs about 350 MB less video memory than '
+                     'DLSS.').format(round(GPU_VRAM_MIB / 1024))
+        note.configure(text=text)
 
     def px(self, size):
         return int(size * self.dpi)
-
-    def _on_window_map(self, event):
-        if event.widget is not self.root:
-            return
-        if self._titlebar_map_binding:
-            self.root.unbind('<Map>', self._titlebar_map_binding)
-            self._titlebar_map_binding = None
-        set_dark_title_bar(self.root)
 
     def set_icon(self):
         try:
@@ -867,15 +1064,13 @@ class Launcher:
         self.font_brand_lg = (self.brand_family, 18, 'bold')
         self.font_brand_md = (self.brand_family, 13, 'bold')
         self.font_brand_sm = (self.brand_family, 10)
-        self.font_hero = (self.brand_family, 26, 'bold')
         self.font_ui = ('Segoe UI', 10)
         self.font_ui_sm = ('Segoe UI', 9)
         self.font_ui_md = ('Segoe UI Semibold', 10)
         self.font_button = ('Segoe UI Semibold', 10)
-        self.font_play = (self.brand_family, 14, 'bold')
-        self.font_title = (self.brand_family, 20, 'bold')
-        self.font_card = (self.brand_family, 11, 'bold')
-        self.font_nav = ('Segoe UI Semibold', 10)
+        self.font_play = ('Segoe UI Semibold', 13)
+        self.font_title = ('Segoe UI Semibold', 22)
+        self.font_card = ('Segoe UI Semibold', 9)
         import tkinter.font as tkfont
         families = set(tkfont.families(self.root))
         icons = next((f for f in ('Segoe Fluent Icons', 'Segoe MDL2 Assets') if f in families), None)
@@ -890,8 +1085,8 @@ class Launcher:
         images = []
         for checked in (False, True):
             image = tk.PhotoImage(width=n + self.px(8), height=n)
-            image.put(GOLD if checked else COLORS['line_hi'], to=(0, 0, n, n))
-            image.put(INK if checked else CARD, to=(1, 1, n - 1, n - 1))
+            image.put(GOLD if checked else '#6a5c40', to=(0, 0, n, n))
+            image.put('#1a1408' if checked else CARD, to=(1, 1, n - 1, n - 1))
             if checked:
                 x0, y0, x1, y1, x2, y2 = .22 * n, .52 * n, .42 * n, .72 * n, .78 * n, .28 * n
                 width = max(1, round(n / 9))
@@ -915,7 +1110,6 @@ class Launcher:
         self.root.option_add('*TCombobox*Listbox.background', CARD)
         self.root.option_add('*TCombobox*Listbox.foreground', TEXT)
         self.root.option_add('*TCombobox*Listbox.selectBackground', RUST)
-        self.root.option_add('*TCombobox*Listbox.selectForeground', INK)
         self.root.option_add('*TCombobox*Listbox.font', base)
         s.configure('.', background=SURFACE, foreground=TEXT, fieldbackground=CARD, bordercolor=LINE,
                     lightcolor=LINE, darkcolor=LINE, troughcolor=CARD, focuscolor=GOLD, font=base)
@@ -925,6 +1119,7 @@ class Launcher:
         s.configure('TLabel', background=CARD, foreground=TEXT)
         s.configure('Shell.TLabel', background=SURFACE, foreground=TEXT)
         s.configure('Muted.TLabel', background=CARD, foreground=MUTED, font=('Segoe UI', 9))
+        s.configure('Warn.TLabel', background=CARD, foreground=GOLD, font=('Segoe UI', 9))
         s.configure('ShellMuted.TLabel', background=SURFACE, foreground=MUTED, font=('Segoe UI', 9))
         s.configure('Section.TLabel', background=SURFACE, foreground=GOLD_DIM,
                     font=(self.brand_family, 10, 'bold'))
@@ -936,19 +1131,21 @@ class Launcher:
                     lightcolor=CARD_HI, darkcolor=CARD_HI, background=CARD_HI, arrowsize=14)
         s.map('TCombobox', fieldbackground=[('readonly', CARD_HI)], foreground=[('readonly', TEXT)],
               selectbackground=[('readonly', CARD_HI)], selectforeground=[('readonly', TEXT)],
-              bordercolor=[('focus', GOLD_DIM)], lightcolor=[('focus', GOLD_DIM)], background=[('active', CARD_HI)])
+              bordercolor=[('focus', GOLD_DIM)], lightcolor=[('focus', GOLD_DIM)], background=[('active', '#30251a')])
         s.configure('TEntry', foreground=TEXT, insertcolor=TEXT, padding=(8, 5), fieldbackground=CARD_HI,
                     bordercolor=CARD_HI, lightcolor=CARD_HI, darkcolor=CARD_HI)
         s.map('TEntry', bordercolor=[('focus', GOLD_DIM)], lightcolor=[('focus', GOLD_DIM)])
-        s.configure('TButton', background=CARD_HI, foreground=TEXT, padding=(14, 7), borderwidth=0)
-        s.map('TButton', background=[('active', COLORS['line_hi']), ('disabled', PANEL)], foreground=[('disabled', MUTED)])
+        s.configure('TButton', background='#221f1a', foreground=TEXT, padding=(14, 7), borderwidth=0)
+        s.map('TButton', background=[('active', '#322c24'), ('disabled', PANEL)], foreground=[('disabled', MUTED)])
         s.configure('Play.TButton', background=GOLD, foreground='#1a1408', font=('Segoe UI', 13, 'bold'),
                     padding=(42, 12), borderwidth=0)
-        s.map('Play.TButton', background=[('active', '#f3d78a'), ('disabled', '#3a3428')],
+        s.map('Play.TButton', background=[('active', '#f4c46e'), ('disabled', '#3a3428')],
               foreground=[('disabled', '#8a8070'), ('active', '#1a1408')])
-        s.configure('Vertical.TScrollbar', background=CARD_HI, arrowcolor=MUTED, troughcolor=SURFACE,
-                    bordercolor=SURFACE, lightcolor=CARD_HI, darkcolor=CARD_HI, gripcount=0, arrowsize=12)
-        s.map('Vertical.TScrollbar', background=[('active', COLORS['line_hi'])])
+        s.configure('Vertical.TScrollbar', background='#30251a', arrowcolor=MUTED, troughcolor=SURFACE,
+                    bordercolor=SURFACE, lightcolor='#30251a', darkcolor='#30251a', gripcount=0, arrowsize=12)
+        s.map('Vertical.TScrollbar', background=[('active', '#463624')])
+        s.configure('Gold.Horizontal.TProgressbar', background=GOLD, troughcolor=CARD_HI, bordercolor=CARD_HI,
+                    lightcolor=GOLD, darkcolor=GOLD_DIM, thickness=self.px(10))
 
     # ---- widget helpers ----------------------------------------------------------------------
     def var(self, key):
@@ -993,16 +1190,8 @@ class Launcher:
         from uncharted_widgets import Card
         card = Card(self.tk, page, COLORS, self.px, title, self.font_card)
         card.canvas.grid(row=self.next_row(page), column=0, columnspan=2, sticky='ew', pady=(0, self.px(14)))
-        card.inner.columnconfigure(0, minsize=self.px(LABEL_WIDTH))  # the controls line up across cards
         self.page_cards[page] = card
         return card
-
-    def card_of(self, parent):
-        """The card the next rows of a page go into (None outside a page)."""
-        if parent in self.page_cards:
-            self.target(parent)
-            return self.page_cards[parent]
-        return None
 
     def toggle(self, parent, variable, background=CARD):
         from uncharted_widgets import Toggle
@@ -1014,47 +1203,34 @@ class Launcher:
                           self.font_play if kind == 'primary' and icon else self.font_button, kind,
                           background, padding, icon, self.font_icon_sm)
 
-    def row(self, parent, title, widget, hint=None, sticky='w'):
-        card = self.card_of(parent)
+    def row(self, parent, title, widget, hint=None):
         parent = self.target(parent)
         r = self.next_row(parent)
-        self.ttk.Label(parent, text=title, wraplength=self.px(LABEL_WIDTH - 16), justify='left').grid(
-            row=r, column=0, sticky='nw', padx=(0, self.px(16)), pady=(self.px(8), 0))
-        widget.grid(row=r, column=1, sticky=sticky, pady=(self.px(4), 0), in_=parent)
+        self.ttk.Label(parent, text=title).grid(row=r, column=0, sticky='nw', padx=(0, 24), pady=(9, 0))
+        widget.grid(row=r, column=1, sticky='w', pady=(5, 0), in_=parent)
         widget.lift()
         if hint:
-            label = self.ttk.Label(parent, text=hint, style='Muted.TLabel', wraplength=self.px(520), justify='left')
-            label.grid(row=r + 1, column=1, sticky='w', pady=(self.px(3), self.px(4)))
-            if card:
-                card.wrap(label, self.px(LABEL_WIDTH))
+            self.ttk.Label(parent, text=hint, style='Muted.TLabel', wraplength=self.px(560), justify='left').grid(
+                row=r + 1, column=1, sticky='w', pady=(3, 4))
         return widget
 
     def check(self, parent, key, title, hint=None):
-        card = self.card_of(parent)
         parent = self.target(parent)
         r = self.next_row(parent)
         line = self.tk.Frame(parent, bg=CARD)
-        line.grid(row=r, column=0, columnspan=2, sticky='w', pady=(self.px(8), 0))
-        self.toggle(line, self.var(key)).pack(side='left', anchor='n')
-        label = self.tk.Label(line, text=title, bg=CARD, fg=TEXT, font=self.font_ui, cursor='hand2',
-                              justify='left', anchor='w')
+        line.grid(row=r, column=0, columnspan=2, sticky='w', pady=(7, 0))
+        self.toggle(line, self.var(key)).pack(side='left')
+        label = self.tk.Label(line, text=title, bg=CARD, fg=TEXT, font=self.font_ui, cursor='hand2')
         label.pack(side='left', padx=(self.px(12), 0))
         label.bind('<Button-1>', lambda _e: self.var(key).set(not self.var(key).get()))
-        if card:
-            card.wrap(label, self.px(56))
         if hint:
-            note = self.ttk.Label(parent, text=hint, style='Muted.TLabel', wraplength=self.px(600), justify='left')
-            note.grid(row=r + 1, column=0, columnspan=2, sticky='w', padx=(self.px(52), 0), pady=(2, 2))
-            if card:
-                card.wrap(note, self.px(56))
+            self.ttk.Label(parent, text=hint, style='Muted.TLabel', wraplength=self.px(640), justify='left').grid(
+                row=r + 1, column=0, columnspan=2, sticky='w', padx=(self.px(52), 0), pady=(2, 2))
 
     def note(self, parent, text, top=12):
-        card = self.card_of(parent)
         parent = self.target(parent)
-        label = self.ttk.Label(parent, text=text, style='Muted.TLabel', wraplength=self.px(640), justify='left')
-        label.grid(row=self.next_row(parent), column=0, columnspan=2, sticky='w', pady=(top, 0))
-        if card:
-            card.wrap(label)
+        self.ttk.Label(parent, text=text, style='Muted.TLabel', wraplength=self.px(680), justify='left').grid(
+            row=self.next_row(parent), column=0, columnspan=2, sticky='w', pady=(top, 0))
 
     def section(self, parent, title, top=18):
         if parent in self.page_cards:
@@ -1066,7 +1242,7 @@ class Launcher:
     def folder(self, parent, key, title, prompt, hint=None, on_change=None):
         var = self.var(key)
         holder = self.tk.Frame(self.target(parent), bg=CARD)
-        self.ttk.Entry(holder, textvariable=var, width=24).pack(side='left', fill='x', expand=True)
+        self.ttk.Entry(holder, textvariable=var, width=54).pack(side='left')
 
         def browse():
             chosen = self.filedialog.askdirectory(title=prompt, initialdir=var.get() or str(PORT_DIR))
@@ -1077,152 +1253,17 @@ class Launcher:
                   padding=(12, 6)).pack(side='left', padx=(4, 0))
         if on_change:
             var.trace_add('write', lambda *_a: on_change())
-        return self.row(parent, title, holder, hint, sticky='ew')
-
-    def image_path(self, title, current=''):
-        """Choose and validate a local image."""
-        chosen = self.filedialog.askopenfilename(
-            title=title, initialdir=str(Path(current).parent) if current else str(PORT_DIR),
-            filetypes=[(_('Image files'), '*.png *.jpg *.jpeg *.webp *.ico'), (_('All files'), '*.*')])
-        if not chosen:
-            return ''
-        try:
-            from PIL import Image
-            with Image.open(chosen) as image:
-                image.verify()
-        except (OSError, ValueError) as error:
-            self.messagebox.showerror(NAME, _('This image could not be opened: {}').format(error))
-            return ''
-        return str(Path(chosen))
-
-    def enable_image_drop(self, widget, callback):
-        """Accept Explorer file drops when tkinterdnd2 is bundled; clicking always remains available."""
-        try:
-            from tkinterdnd2 import DND_FILES
-            widget.drop_target_register(DND_FILES)
-            widget.dnd_bind('<<Drop>>', lambda event: callback(self.root.tk.splitlist(event.data)[0]))
-        except (ImportError, self.tk.TclError, AttributeError, IndexError):
-            pass
-
-    def edit_art(self, key, title, size, crop_key, initial_path=None, initial_crop=None):
-        """Preview, position and save one local image without copying it into the project."""
-        from PIL import Image, ImageTk
-        import uncharted_art
-
-        window = self.tk.Toplevel(self.root)
-        window.title(title)
-        window.configure(bg=PANEL)
-        window.transient(self.root)
-        window.grab_set()
-        window.resizable(False, False)
-        path = self.tk.StringVar(value=self.app.get(key, '') if initial_path is None else initial_path)
-        saved = (self.app.setdefault('art_crops', {}).get(crop_key, {})
-                 if initial_crop is None else initial_crop)
-        result = {'value': None}
-        zoom = self.tk.DoubleVar(value=float(saved.get('zoom', 1.0)))
-        focus_x = self.tk.DoubleVar(value=float(saved.get('x', 0.5)))
-        focus_y = self.tk.DoubleVar(value=float(saved.get('y', 0.5)))
-        preview_w = self.px(560)
-        preview_h = max(self.px(180), round(preview_w * size[1] / size[0]))
-        if preview_h > self.px(390):
-            preview_h = self.px(390)
-            preview_w = round(preview_h * size[0] / size[1])
-        shell = self.tk.Frame(window, bg=PANEL)
-        shell.pack(padx=self.px(24), pady=self.px(22))
-        self.tk.Label(shell, text=title, bg=PANEL, fg=TEXT, font=self.font_title).pack(anchor='w')
-        self.tk.Label(shell, text=_('Drag an image here or click Choose image.'), bg=PANEL, fg=MUTED,
-                      font=self.font_ui).pack(anchor='w', pady=(2, self.px(12)))
-        canvas = self.tk.Canvas(shell, width=preview_w, height=preview_h, bg=BG, highlightthickness=2,
-                                highlightbackground=GOLD_DIM, bd=0, cursor='hand2')
-        canvas.pack()
-        preview = {'photo': None}
-
-        def redraw(*_args):
-            canvas.delete('all')
-            try:
-                with Image.open(path.get()) as source:
-                    crop = {'zoom': zoom.get(), 'x': focus_x.get(), 'y': focus_y.get()}
-                    image = uncharted_art.crop_image(source.convert('RGB'), (preview_w, preview_h), crop)
-                preview['photo'] = ImageTk.PhotoImage(image)
-                canvas.create_image(0, 0, image=preview['photo'], anchor='nw')
-            except (OSError, ValueError, self.tk.TclError):
-                preview['photo'] = None
-                canvas.create_text(preview_w // 2, preview_h // 2, text=_('Choose image'), fill=MUTED,
-                                   font=self.font_ui_md)
-            canvas.create_rectangle(1, 1, preview_w - 2, preview_h - 2, outline=GOLD, width=2)
-
-        def choose(candidate=''):
-            chosen = candidate or self.image_path(title, path.get())
-            if chosen:
-                try:
-                    with Image.open(chosen) as image:
-                        image.verify()
-                except (OSError, ValueError) as error:
-                    self.messagebox.showerror(NAME, _('This image could not be opened: {}').format(error))
-                    return
-                path.set(str(Path(chosen)))
-                redraw()
-
-        controls = self.tk.Frame(shell, bg=PANEL)
-        controls.pack(fill='x', pady=(self.px(14), 0))
-        for row, (label, variable, start, end, step) in enumerate((
-                (_('Zoom'), zoom, 1.0, 3.0, 0.01), (_('Horizontal position'), focus_x, 0.0, 1.0, 0.01),
-                (_('Vertical position'), focus_y, 0.0, 1.0, 0.01))):
-            self.tk.Label(controls, text=label, bg=PANEL, fg=TEXT, font=self.font_ui,
-                          width=20, anchor='w').grid(row=row, column=0, sticky='w', pady=2)
-            scale = self.tk.Scale(controls, variable=variable, from_=start, to=end, resolution=step,
-                                  orient='horizontal', showvalue=False, length=self.px(380), bg=PANEL,
-                                  fg=TEXT, troughcolor=CARD_HI, activebackground=GOLD, highlightthickness=0,
-                                  command=redraw)
-            scale.grid(row=row, column=1, sticky='ew', pady=2)
-        buttons = self.tk.Frame(shell, bg=PANEL)
-        buttons.pack(fill='x', pady=(self.px(16), 0))
-        self.pill(buttons, _('Choose image'), choose, background=PANEL).pack(side='left')
-
-        def restore():
-            path.set('')
-            zoom.set(1.0)
-            focus_x.set(0.5)
-            focus_y.set(0.5)
-            redraw()
-
-        self.pill(buttons, _('Restore'), restore, kind='ghost', background=PANEL).pack(side='left', padx=(6, 0))
-        self.pill(buttons, _('Cancel'), window.destroy, kind='ghost', background=PANEL).pack(side='right')
-
-        def save():
-            result['value'] = (path.get(), {'zoom': zoom.get(), 'x': focus_x.get(), 'y': focus_y.get()})
-            window.destroy()
-
-        self.pill(buttons, _('Save changes'), save, kind='primary', background=PANEL).pack(side='right', padx=(0, 6))
-        canvas.bind('<Button-1>', lambda _event: choose())
-        self.enable_image_drop(canvas, choose)
-        for variable in (path, zoom, focus_x, focus_y):
-            variable.trace_add('write', redraw)
-        redraw()
-        window.bind('<Escape>', lambda _event: window.destroy())
-        window.wait_window()
-        return result['value']
-
-    def edit_launcher_art(self, key, title, size, crop_key, initial_path=None):
-        result = self.edit_art(key, title, size, crop_key, initial_path=initial_path)
-        if not result:
-            return
-        self.app[key], self.app.setdefault('art_crops', {})[crop_key] = result
-        self.change_art()
+        return self.row(parent, title, holder, hint)
 
     def page(self, name, title, subtitle):
         tk = self.tk
         outer = tk.Frame(self.content, bg=SURFACE)
         shell = tk.Frame(outer, bg=SURFACE)
-        shell.pack(fill='both', expand=True, padx=self.px(10), pady=(self.px(10), 0))
+        shell.pack(fill='both', expand=True, padx=self.px(18), pady=(self.px(14), 0))
         head = tk.Frame(shell, bg=SURFACE)
-        head.pack(fill='x', padx=self.px(26), pady=(self.px(16), self.px(12)))
+        head.pack(fill='x', padx=self.px(26), pady=(self.px(18), self.px(14)))
         tk.Label(head, text=title, bg=SURFACE, fg=TEXT, font=self.font_title).pack(anchor='w')
-        if subtitle:
-            note = tk.Label(head, text=subtitle, bg=SURFACE, fg=MUTED, font=self.font_ui, justify='left',
-                            anchor='w')
-            note.pack(anchor='w', fill='x', pady=(self.px(2), 0))
-            head.bind('<Configure>', lambda e, n=note: n.configure(wraplength=max(self.px(200), e.width)))
+        tk.Label(head, text=subtitle, bg=SURFACE, fg=MUTED, font=self.font_ui).pack(anchor='w', pady=(2, 0))
         # The page body scrolls when it is taller than the window (Display holds many options).
         body = tk.Frame(shell, bg=SURFACE)
         body.pack(fill='both', expand=True)
@@ -1268,65 +1309,87 @@ class Launcher:
     # ---- layout ------------------------------------------------------------------------------
     def build(self):
         tk, ttk = self.tk, self.ttk
-        from uncharted_widgets import NavTab
-        side_w = self.px(SIDE_WIDTH)
+        side_w = self.px(248)
         side = tk.Frame(self.root, bg=BG, width=side_w)
         side.pack(side='left', fill='y')
         side.pack_propagate(False)
-        # The journal cover: the series' name in the brand face, then the pages as bookmark tabs.
-        self.brand = tk.Frame(side, bg=BG)
-        self.brand.pack(fill='x', padx=self.px(22), pady=(self.px(26), self.px(18)))
-        tk.Label(self.brand, text='Uncharted', bg=BG, fg=GOLD, font=self.font_brand_lg, anchor='w').pack(anchor='w')
-        tk.Label(self.brand, text='The Nathan Drake Collection', bg=BG, fg=MUTED, font=self.font_brand_sm,
-                 anchor='w', justify='left', wraplength=side_w - self.px(40)).pack(anchor='w', pady=(self.px(2), 0))
-        self.brand_mark = tk.Label(side, text='U', bg=BG, fg=GOLD, font=self.font_brand_lg)
+        brand_wrap = side_w - 36
+        self.emblem_image = None
+        try:
+            from PIL import ImageTk
+            import uncharted_art
+            mark = uncharted_art.emblem(self.px(64))
+            self.emblem_image = ImageTk.PhotoImage(mark) if mark else None
+        except Exception:
+            self.emblem_image = None
+        if self.emblem_image:
+            tk.Label(side, image=self.emblem_image, bg=BG, bd=0).pack(anchor='w', padx=14, pady=(22, 0))
+        tk.Label(side, text='UNCHARTED', bg=BG, fg=GOLD, font=self.font_brand_lg, anchor='w').pack(
+            anchor='w', padx=18, pady=(10 if self.emblem_image else 28, 0))
+        tk.Label(side, text='NATHAN DRAKE', bg=BG, fg=MUTED, font=self.font_brand_sm, anchor='w').pack(
+            anchor='w', padx=18, pady=(8, 0))
+        tk.Label(side, text='COLLECTION', bg=BG, fg=MUTED, font=self.font_brand_sm, anchor='w').pack(
+            anchor='w', padx=18, pady=(1, 0))
+        tk.Label(side, text=_('by {}').format(AUTHOR), bg=BG, fg=TEXT, font=self.font_ui_md,
+                 anchor='w', wraplength=brand_wrap, justify='left').pack(anchor='w', padx=18, pady=(10, 0))
+        version_label = tk.Label(side, text=_('version {}').format(VERSION) + '  \u00b7  ' + _("what's new"),
+                                 bg=BG, fg='#6e604c', font=self.font_ui_sm, anchor='w', cursor='hand2')
+        version_label.pack(anchor='w', padx=18, pady=(1, 0))
+        version_label.bind('<Button-1>', lambda _e: self.show_notes())
+        version_label.bind('<Enter>', lambda _e: version_label.configure(fg=GOLD))
+        version_label.bind('<Leave>', lambda _e: version_label.configure(fg='#6e604c'))
+        tk.Frame(side, bg=LINE, height=1).pack(fill='x', padx=18, pady=(16, 14))
         self.nav, self.nav_pills, self.nav_icons, self.nav_marks, self.current_page = {}, {}, {}, {}, None
-        # Everyday pages first; the ones for troubleshooting sit apart at the bottom of the list.
-        pages = ((('play', _('Play')), ('game', _('Game')), ('display', _('Display')), ('controls', _('Controls')),
-                  ('saves', _('Saves')), ('trophies', _('Trophies')), ('cheats', _('Cheats'))),
-                 (('fixes', _('Fixes')), ('advanced', _('Advanced')), ('log', _('Log'))))
-        self.nav_rules = []
-        for group, entries in enumerate(pages):
-            if group:
-                rule = tk.Frame(side, bg=COLORS['card_line'], height=1)
-                rule.pack(fill='x', padx=self.px(24), pady=self.px(10))
-                self.nav_rules.append(rule)
-            for name, title in entries:
-                tab = NavTab(tk, side, title, NAV_ICONS[name] if self.font_icon else None,
-                             lambda n=name: self.show(n), COLORS, self.px, self.font_nav, self.font_icon_sm, BG)
-                tab.pack(fill='x', pady=self.px(1))
-                self.nav[name] = tab
+        for name, title in (('play', _('Play')), ('game', _('Game')), ('cheats', _('Cheats')), ('display', _('Display')),
+                            ('controls', _('Controls')), ('trophies', _('Trophies')), ('advanced', _('Advanced')),
+                            ('log', _('Log'))):
+            row = tk.Frame(side, bg=BG, cursor='hand2')
+            row.pack(fill='x', padx=(0, 12), pady=2)
+            mark = tk.Frame(row, bg=BG, width=self.px(3))
+            mark.pack(side='left', fill='y')
+            pill = tk.Frame(row, bg=BG, cursor='hand2')
+            pill.pack(side='left', fill='x', expand=True, padx=(self.px(9), 0))
+            widgets = [row, pill]
+            if self.font_icon:
+                icon = tk.Label(pill, text=NAV_ICONS[name], bg=BG, fg=MUTED, font=self.font_icon,
+                                padx=self.px(12), pady=self.px(9), cursor='hand2')
+                icon.pack(side='left')
+                self.nav_icons[name] = icon
+                widgets.append(icon)
+            item = tk.Label(pill, text=title, bg=BG, fg=TEXT, anchor='w', font=self.font_ui_md,
+                            padx=self.px(2 if self.font_icon else 14), pady=self.px(9), cursor='hand2')
+            item.pack(side='left', fill='x', expand=True)
+            widgets.append(item)
+            for widget in widgets:
+                widget.bind('<Button-1>', lambda _e, n=name: self.show(n))
+                widget.bind('<Enter>', lambda _e, n=name: self._nav_hover(n, True))
+                widget.bind('<Leave>', lambda _e, n=name: self._nav_hover(n, False))
+            self.nav[name], self.nav_pills[name], self.nav_marks[name] = item, pill, mark
         tk.Frame(side, bg=BG).pack(fill='both', expand=True)
         self.side = side
-        self.side_note = tk.Label(side, text='',
+        self.side_note = tk.Label(side, text=_('Native port: the original PS4 game code runs directly on Windows.'),
                                   bg=BG, fg=MUTED, font=('Segoe UI', 9), justify='left',
                                   wraplength=side_w - 36)
         self.side_note.pack(anchor='w', padx=18, pady=(0, 18))
-        self.credit = tk.Label(side, text=_('Port by {}').format(AUTHOR) + '\n' + _('Build by {}').format(COMMUNITY_AUTHOR) + f'\nv{VERSION}',
-                               bg=BG, fg=MUTED, font=self.font_ui_sm, justify='left', anchor='w',
-                               wraplength=side_w - self.px(44))
-        self.credit.pack(anchor='w', fill='x', padx=self.px(22), pady=(0, self.px(18)), before=self.side_note)
-        self.compact = False
-        self.root.bind('<Configure>', self.fit_sidebar, add='+')
 
         tk.Frame(self.root, bg=LINE, width=1).pack(side='left', fill='y')
         right = tk.Frame(self.root, bg=SURFACE)
         right.pack(side='left', fill='both', expand=True)
-        bar = tk.Frame(right, bg=PANEL, height=self.px(72))
+        bar = tk.Frame(right, bg=PANEL, height=self.px(78))
         bar.pack(fill='x', side='bottom')
         bar.pack_propagate(False)
         tk.Frame(bar, bg=LINE, height=1).pack(fill='x')
         dock = tk.Frame(bar, bg=PANEL)
         dock.pack(fill='both', expand=True)
-        self.play_button = self.pill(dock, _('Play'), self.play, kind='primary', background=PANEL,
-                                     padding=(34, 8), icon=PLAY_ICON if self.font_icon else None)
-        self.play_button.pack(side='right', padx=(self.px(10), self.px(22)), pady=self.px(12))
-        self.stop_button = self.pill(dock, _('Stop'), self.stop, background=PANEL, padding=(22, 8),
-                                     icon=STOP_ICON if self.font_icon else None)
-        self.stop_button.configure(state='disabled')
-        self.stop_button.pack(side='right', pady=self.px(12))
         self.status = tk.Label(dock, text='', bg=PANEL, fg=MUTED, font=('Segoe UI', 10), anchor='w', justify='left')
-        self.status.pack(side='left', fill='x', expand=True, padx=self.px(24), pady=self.px(12))
+        self.status.pack(side='left', padx=24, pady=14)
+        self.play_button = self.pill(dock, _('Play'), self.play, kind='primary', background=PANEL,
+                                     padding=(30, 9), icon='\ue768' if self.font_icon else None)
+        self.play_button.pack(side='right', padx=(10, 22), pady=12)
+        self.stop_button = self.pill(dock, _('Stop'), self.stop, background=PANEL, padding=(24, 9),
+                                     icon='\ue71a' if self.font_icon else None)
+        self.stop_button.configure(state='disabled')
+        self.stop_button.pack(side='right', pady=12)
         self.content = tk.Frame(right, bg=SURFACE)
         self.content.pack(fill='both', expand=True)
 
@@ -1337,42 +1400,29 @@ class Launcher:
         self.build_game()
         self.build_display()
         self.build_controls()
-        self.build_fixes()
         self.build_trophies()
-        self.build_saves()
         self.build_cheats()
         self.build_advanced()
         self.build_log()
         self.refresh()
 
     def _nav_style(self, name, active=False, hover=False):
-        self.nav[name].set(active=active)
+        if active:
+            bg, fg, icon = '#1e1710', TEXT, GOLD
+        elif hover:
+            bg, fg, icon = '#120d09', TEXT, TEXT
+        else:
+            bg, fg, icon = BG, MUTED, MUTED
+        self.nav_pills[name].configure(bg=bg)
+        self.nav[name].configure(bg=bg, fg=fg)
+        if name in self.nav_icons:
+            self.nav_icons[name].configure(bg=bg, fg=icon)
+        self.nav_marks[name].configure(bg=GOLD if active else BG)
 
     def _nav_hover(self, name, inside):
-        self.nav[name].set(hover=inside)
-
-    def fit_sidebar(self, event=None):
-        """Narrow windows fold the sidebar to its icons (the page keeps the room)."""
-        if event is not None and event.widget is not self.root:
+        if name == self.current_page:
             return
-        compact = self.root.winfo_width() < self.px(COMPACT_BELOW) and self.font_icon and not self.update_box
-        if compact == self.compact:
-            return
-        self.compact = compact
-        self.side.configure(width=self.px(64) if compact else self.px(SIDE_WIDTH))
-        if compact:
-            self.brand.pack_forget()
-            self.credit.pack_forget()
-            self.brand_mark.pack(before=next(iter(self.nav.values())).canvas, pady=(self.px(22), self.px(14)))
-        else:
-            self.brand_mark.pack_forget()
-            self.brand.pack(before=next(iter(self.nav.values())).canvas, fill='x', padx=self.px(22),
-                            pady=(self.px(26), self.px(18)))
-            self.credit.pack(anchor='w', fill='x', padx=self.px(22), pady=(0, self.px(18)), before=self.side_note)
-        for rule in self.nav_rules:
-            rule.pack_configure(padx=self.px(14 if compact else 24))
-        for tab in self.nav.values():
-            tab.set(compact=compact)
+        self._nav_style(name, hover=inside)
 
     def _card_hover(self, key):
         if self.card_hot == key:
@@ -1394,75 +1444,54 @@ class Launcher:
             self.trophy_info.clear()  # the game folder or the language may have changed
             self.trophy_state = None
             self.render_trophies()
-        elif name == 'saves':
-            self.render_saves()
 
     def build_play(self):
         tk, ttk = self.tk, self.ttk
         page = tk.Frame(self.content, bg=SURFACE)
         self.pages['play'] = page
-        self.hero_hot = False
-        self.hero = tk.Canvas(page, height=self.px(220), bg=SURFACE, highlightthickness=0, bd=0, cursor='hand2')
+        self.hero = tk.Canvas(page, height=self.px(260), bg=SURFACE, highlightthickness=0, bd=0)
         self.hero.pack(fill='x')
         self.hero.bind('<Configure>', self._sync_hero_height)
-        self.hero.bind('<Enter>', lambda _e: self._hero_hover(True))
-        self.hero.bind('<Leave>', lambda _e: self._hero_hover(False))
         self.hero.bind('<Button-1>', lambda _e: self.edit_launcher_art(
             'art_banner', _('Collection banner'), (1600, 450), 'banner'))
-        self.enable_image_drop(self.hero, lambda path: self.quick_art('art_banner', 'banner', path))
+        self.hero.configure(cursor='hand2')
         shell = tk.Frame(page, bg=SURFACE)
-        shell.pack(fill='both', expand=True, padx=self.px(22), pady=(self.px(14), self.px(8)))
+        shell.pack(fill='both', expand=True, padx=self.px(22), pady=(self.px(6), self.px(10)))
+        head = tk.Frame(shell, bg=SURFACE)
+        head.pack(fill='x', padx=self.px(22), pady=(self.px(14), self.px(8)))
+        tk.Label(head, text=_('Library'), bg=SURFACE, fg=TEXT,
+                 font=('Segoe UI Semibold', 14)).pack(side='left')
+        tk.Label(head, text=_('Double-click a cover to launch'), bg=SURFACE, fg=MUTED,
+                 font=self.font_ui_sm).pack(side='right')
         cards = tk.Frame(shell, bg=SURFACE)
-        cards.pack(fill='x', padx=self.px(14))
+        cards.pack(fill='x', padx=self.px(14), pady=(0, self.px(6)))
         self.cards, self.card_images = {}, {}
         for column, (key, _title, _subtitle, _exe) in enumerate(GAMES):
             cards.columnconfigure(column, weight=1, uniform='games')
-            card = tk.Canvas(cards, height=self.px(420), bg=SURFACE, highlightthickness=0, bd=0, cursor='hand2')
-            card.grid(row=0, column=column, sticky='nsew', padx=(0 if column == 0 else self.px(14), 0))
+            card = tk.Canvas(cards, height=self.px(460), bg=SURFACE, highlightthickness=0, bd=0, cursor='hand2')
+            card.grid(row=0, column=column, sticky='nsew', padx=(0 if column == 0 else 18, 0))
             card.bind('<Configure>', lambda _e, k=key: self.draw_card(k))
             card.bind('<Button-1>', lambda _e, k=key: self.var('start').set(k))
             card.bind('<Double-Button-1>', lambda _e, k=key: (self.var('start').set(k), self.play()))
             card.bind('<Enter>', lambda _e, k=key: self._card_hover(k))
             card.bind('<Leave>', lambda _e, k=key: self._card_hover(None))
-            self.enable_image_drop(card, lambda path, k=key: self.quick_art(f'art_{k}', k, path))
             self.cards[key] = card
         cards.bind('<Configure>', self.fit_posters)
-        # The chosen game's save slot, right under the covers.
-        slot_row = tk.Frame(shell, bg=SURFACE)
-        slot_row.pack(fill='x', padx=self.px(22), pady=(self.px(12), 0))
-        tk.Label(slot_row, text=_('Save slot'), bg=SURFACE, fg=MUTED, font=self.font_ui).pack(side='left', padx=(0, self.px(8)))
-        self.slot_box = ttk.Combobox(slot_row, state='readonly', width=22)
-        self.slot_box.pack(side='left')
-        self.slot_box.bind('<<ComboboxSelected>>', self.choose_slot)
-        self.pill(slot_row, _('Manage'), lambda: self.show('saves'), kind='ghost', background=SURFACE,
-                  padding=(12, 5)).pack(side='right')
-        self.slot_progress = tk.Label(slot_row, text='', bg=SURFACE, fg=MUTED, font=self.font_ui_sm, anchor='w')
-        self.slot_progress.pack(side='left', fill='x', expand=True, padx=(self.px(14), self.px(8)))
-        self.slot_choices = []
-        # The settings people change most, next to the games; the rest are a page away.
+        tk.Frame(shell, bg=SURFACE, height=1).pack(fill='x', padx=self.px(22), pady=(self.px(4), self.px(8)))
         row = tk.Frame(shell, bg=SURFACE)
-        row.pack(fill='x', padx=self.px(22), pady=(self.px(10), self.px(4)))
+        row.pack(fill='x', padx=self.px(22), pady=(0, self.px(8)))
         self.toggle(row, self.var('fullscreen'), SURFACE).pack(side='left')
         fullscreen = tk.Label(row, text=_('Fullscreen'), bg=SURFACE, fg=TEXT, font=self.font_ui, cursor='hand2')
-        fullscreen.pack(side='left', padx=(self.px(10), self.px(22)))
+        fullscreen.pack(side='left', padx=(self.px(10), 0))
         fullscreen.bind('<Button-1>', lambda _e: self.var('fullscreen').set(not self.var('fullscreen').get()))
-        for key, title, options, width in (('frame_rate', _('Frame rate'), FRAME_RATES, 20),
-                                           ('render_height', _('Resolution'), RENDER_HEIGHTS, 18)):
-            tk.Label(row, text=title, bg=SURFACE, fg=MUTED, font=self.font_ui).pack(side='left', padx=(0, self.px(8)))
-            self.choice(row, key, options, width).pack(side='left', padx=(0, self.px(18)))
-        foot = tk.Frame(shell, bg=SURFACE)
-        foot.pack(fill='x', padx=self.px(22), pady=(self.px(6), self.px(10)))
-        self.pill(foot, _('Desktop shortcut'), self.shortcut, background=SURFACE, padding=(12, 5)).pack(side='right')
-        self.pill(foot, _('Add to Steam'), self.add_to_steam, background=SURFACE, padding=(12, 5)).pack(
-            side='right', padx=(0, self.px(8)))
-        self.ready = tk.Label(foot, text='', bg=SURFACE, fg=MUTED, font=self.font_ui_sm, justify='left', anchor='w')
-        self.ready.pack(side='left', fill='x', expand=True, padx=(0, self.px(12)))
-        foot.bind('<Configure>', lambda e: self.ready.configure(wraplength=max(self.px(160), e.width - self.px(300))))
+        self.pill(row, _('Add to Steam'), self.add_to_steam, background=SURFACE, padding=(14, 6)).pack(
+            side='left', padx=(self.px(24), 0))
+        self.pill(row, _('Desktop shortcut'), self.shortcut, background=SURFACE, padding=(14, 6)).pack(
+            side='left', padx=(self.px(8), 0))
+        self.ready = tk.Label(shell, text='', bg=SURFACE, fg=MUTED, font=self.font_ui_sm,
+                              wraplength=self.px(820), justify='left')
+        self.ready.pack(anchor='w', padx=self.px(22), pady=(0, self.px(16)))
         self.var('start').trace_add('write', lambda *_a: self.refresh())
-
-    def _hero_hover(self, inside):
-        self.hero_hot = inside
-        self.draw_hero()
 
     def fit_posters(self, _event=None):
         """Poster tiles keep the cover shape, but stay short enough that the caption is on screen."""
@@ -1476,9 +1505,9 @@ class Launcher:
         natural = int(round(width * 365 / 273)) + self.px(78)
         avail = natural
         if page is not None and page.winfo_height() > 240:
-            # Leave the quick settings and the folder line under the covers on screen.
-            avail = page.winfo_height() - self.hero.winfo_height() - self.px(176)
-        total = max(self.px(150), min(natural, avail))
+            # Leave the library heading, the fullscreen row, and the status line on screen.
+            avail = page.winfo_height() - self.hero.winfo_height() - self.px(196)
+        total = max(self.px(168), min(natural, avail))
         for card in self.cards.values():
             if int(card['height']) != total:
                 card.configure(height=total)
@@ -1513,8 +1542,7 @@ class Launcher:
                 from PIL import ImageTk
                 import uncharted_art
                 scene = uncharted_art.poster_tile(key, inner_w, inner_h, title, subtitle, selected=chosen,
-                                                  hover=hot and not chosen, dimmed=not present, page=page,
-                                                  radius=self.px(6))
+                                                  hover=hot and not chosen, dimmed=not present, page=page)
                 image = ImageTk.PhotoImage(scene)
             except Exception:
                 image = None
@@ -1530,7 +1558,7 @@ class Launcher:
             label = _('Change image')
             box_w = max(self.px(108), len(label) * self.px(7))
             card.create_rectangle(w - box_w - self.px(12), self.px(12), w - self.px(12), self.px(42),
-                                  fill=BG, outline=GOLD_DIM, tags='edit_art')
+                                  fill='#120d09', outline=GOLD_DIM, tags='edit_art')
             card.create_text(w - box_w // 2 - self.px(12), self.px(27), text=label, fill=TEXT,
                              font=self.font_ui_sm, tags='edit_art')
             card.tag_bind('edit_art', '<Button-1>', lambda _e, k=key: self.edit_launcher_art(
@@ -1540,9 +1568,7 @@ class Launcher:
         """Keep the header at the banner's 16:9 aspect ratio."""
         c = self.hero
         w = max(c.winfo_width(), 400)
-        room = self.pages['play'].winfo_height()
-        top = self.px(230) if room < 2 or room > self.px(760) else self.px(150)  # small windows give the covers room
-        h = max(self.px(120), min(top, int(w * 450 / 1600)))
+        h = max(self.px(180), min(self.px(280), int(w * 576 / 1024)))
         if int(c['height']) != h:
             c.configure(height=h)
         self.draw_hero()
@@ -1558,23 +1584,152 @@ class Launcher:
         key = (w, h, start, game_dir, self.app.get('art_banner', ''))
         if self.banner_key != key:
             self.banner_key = key
-            # The collection banner when this machine has it (launcher art is not distributed),
-            # otherwise the background art of the player's own dump.
-            self.banner_scaled = self.photo_collection_banner(w, h) or \
-                self.scaled_art(Path(game_dir or '.') / 'sce_sys' / 'pic1.png', w) or \
-                self.photo_hero(start, w, h)
+            # The collection banner (original art that comes with the port), else the scene.
+            self.banner_scaled = self.photo_collection_banner(w, h) or self.photo_hero(start, w, h)
             self.cover_image = None
         if self.banner_scaled:
             c.create_image(w // 2, h // 2, image=self.banner_scaled)
         c.create_rectangle(0, h - 1, w, h, fill=GOLD_DIM, outline='')
-        # The chosen game's name set on the banner, as the collection's menu does.
-        c.create_text(self.px(36), h - self.px(40), text=_(title), anchor='sw', fill='#f6eedc',
-                      font=self.font_hero)
-        c.create_text(self.px(38), h - self.px(18), text=_(subtitle), anchor='sw', fill=GOLD,
+        info = self.info
+        sub = (f"{info['id']}  ·  {_('version')} {info['version']}" if info
+               else _('Set your game folder on the Game page'))
+        c.create_text(self.px(24), h - self.px(14), text=sub, anchor='sw', fill=GOLD,
                       font=self.font_brand_sm)
-        if self.hero_hot:
-            c.create_text(w - self.px(24), self.px(18), text=_('Change image'), anchor='ne', fill='#e4d6b8',
-                          font=self.font_ui_sm)
+        c.create_text(w - self.px(24), h - self.px(14), text=f'{_(title)}  ·  {_(subtitle)}',
+                      anchor='se', fill='#f8eedb', font=self.font_brand_md)
+        c.create_text(w - self.px(24), self.px(18), text=_('Change image'), anchor='ne', fill='#d6c9ae',
+                      font=self.font_ui_sm)
+
+    def configure_art(self):
+        import uncharted_art
+        crops = self.app.get('art_crops', {})
+        uncharted_art.set_custom_art({
+            'collection_banner.jpg': self.app.get('art_banner', ''),
+            'u1.jpg': self.app.get('art_u1', ''),
+            'u2.jpg': self.app.get('art_u2', ''),
+            'u3.jpg': self.app.get('art_u3', ''),
+        }, {
+            'collection_banner.jpg': crops.get('banner', {}),
+            'u1.jpg': crops.get('u1', {}),
+            'u2.jpg': crops.get('u2', {}),
+            'u3.jpg': crops.get('u3', {}),
+        })
+
+    def image_path(self, title, current=''):
+        """Choose and validate a local image."""
+        chosen = self.filedialog.askopenfilename(
+            title=title, initialdir=str(Path(current).parent) if current else str(PORT_DIR),
+            filetypes=[(_('Image files'), '*.png *.jpg *.jpeg *.webp'), (_('All files'), '*.*')])
+        if not chosen:
+            return ''
+        try:
+            from PIL import Image
+            with Image.open(chosen) as image:
+                image.verify()
+        except (OSError, ValueError) as error:
+            self.messagebox.showerror(NAME, _('This image could not be opened: {}').format(error))
+            return ''
+        return str(Path(chosen))
+
+    def edit_art(self, key, title, size, crop_key):
+        """Preview, position and save one local image without copying it into the port."""
+        from PIL import Image, ImageTk
+        import uncharted_art
+
+        window = self.tk.Toplevel(self.root)
+        window.title(title)
+        window.configure(bg=PANEL)
+        window.transient(self.root)
+        window.grab_set()
+        window.resizable(False, False)
+        path = self.tk.StringVar(value=self.app.get(key, ''))
+        saved = self.app.setdefault('art_crops', {}).get(crop_key, {})
+        result = {'value': None}
+        zoom = self.tk.DoubleVar(value=float(saved.get('zoom', 1.0)))
+        focus_x = self.tk.DoubleVar(value=float(saved.get('x', 0.5)))
+        focus_y = self.tk.DoubleVar(value=float(saved.get('y', 0.5)))
+        preview_w = self.px(560)
+        preview_h = max(self.px(180), round(preview_w * size[1] / size[0]))
+        if preview_h > self.px(390):
+            preview_h = self.px(390)
+            preview_w = round(preview_h * size[0] / size[1])
+        shell = self.tk.Frame(window, bg=PANEL)
+        shell.pack(padx=self.px(24), pady=self.px(22))
+        self.tk.Label(shell, text=title, bg=PANEL, fg=TEXT, font=self.font_title).pack(anchor='w')
+        self.tk.Label(shell, text=_('Click the picture or Choose image; Restore goes back to the original.'),
+                      bg=PANEL, fg=MUTED, font=self.font_ui).pack(anchor='w', pady=(2, self.px(12)))
+        canvas = self.tk.Canvas(shell, width=preview_w, height=preview_h, bg=BG, highlightthickness=2,
+                                highlightbackground=GOLD_DIM, bd=0, cursor='hand2')
+        canvas.pack()
+        preview = {'photo': None}
+
+        def redraw(*_args):
+            canvas.delete('all')
+            try:
+                with Image.open(path.get()) as source:
+                    crop = {'zoom': zoom.get(), 'x': focus_x.get(), 'y': focus_y.get()}
+                    image = uncharted_art.crop_image(source.convert('RGB'), (preview_w, preview_h), crop)
+                preview['photo'] = ImageTk.PhotoImage(image)
+                canvas.create_image(0, 0, image=preview['photo'], anchor='nw')
+            except (OSError, ValueError, self.tk.TclError):
+                preview['photo'] = None
+                canvas.create_text(preview_w // 2, preview_h // 2, text=_('Original picture'), fill=MUTED,
+                                   font=self.font_ui_md)
+            canvas.create_rectangle(1, 1, preview_w - 2, preview_h - 2, outline=GOLD, width=2)
+
+        def choose():
+            chosen = self.image_path(title, path.get())
+            if chosen:
+                path.set(chosen)
+
+        controls = self.tk.Frame(shell, bg=PANEL)
+        controls.pack(fill='x', pady=(self.px(14), 0))
+        for row, (label, variable, start, end, step) in enumerate((
+                (_('Zoom'), zoom, 1.0, 3.0, 0.01), (_('Horizontal position'), focus_x, 0.0, 1.0, 0.01),
+                (_('Vertical position'), focus_y, 0.0, 1.0, 0.01))):
+            self.tk.Label(controls, text=label, bg=PANEL, fg=TEXT, font=self.font_ui,
+                          width=20, anchor='w').grid(row=row, column=0, sticky='w', pady=2)
+            self.tk.Scale(controls, variable=variable, from_=start, to=end, resolution=step,
+                          orient='horizontal', showvalue=False, length=self.px(380), bg=PANEL,
+                          fg=TEXT, troughcolor=CARD_HI, activebackground=GOLD, highlightthickness=0,
+                          command=redraw).grid(row=row, column=1, sticky='ew', pady=2)
+        buttons = self.tk.Frame(shell, bg=PANEL)
+        buttons.pack(fill='x', pady=(self.px(16), 0))
+        self.pill(buttons, _('Choose image'), choose, background=PANEL).pack(side='left')
+
+        def restore():
+            path.set('')
+            zoom.set(1.0)
+            focus_x.set(0.5)
+            focus_y.set(0.5)
+
+        self.pill(buttons, _('Restore'), restore, kind='ghost', background=PANEL).pack(side='left', padx=(6, 0))
+        self.pill(buttons, _('Cancel'), window.destroy, kind='ghost', background=PANEL).pack(side='right')
+
+        def save():
+            result['value'] = (path.get(), {'zoom': zoom.get(), 'x': focus_x.get(), 'y': focus_y.get()})
+            window.destroy()
+
+        self.pill(buttons, _('Save changes'), save, kind='primary', background=PANEL).pack(side='right', padx=(0, 6))
+        canvas.bind('<Button-1>', lambda _event: choose())
+        for variable in (path, zoom, focus_x, focus_y):
+            variable.trace_add('write', redraw)
+        redraw()
+        window.bind('<Escape>', lambda _event: window.destroy())
+        window.wait_window()
+        return result['value']
+
+    def edit_launcher_art(self, key, title, size, crop_key):
+        """Change image: the player's own picture for a cover or the banner (kept where it is, not copied)."""
+        result = self.edit_art(key, title, size, crop_key)
+        if not result:
+            return
+        self.app[key], self.app.setdefault('art_crops', {})[crop_key] = result
+        self.collect()
+        self.configure_art()
+        self.banner_key = self.banner_scaled = None
+        self.card_images = {}
+        self.refresh()
 
     def photo_collection_banner(self, width, height):
         try:
@@ -1630,115 +1785,195 @@ class Launcher:
             return None
 
     def build_game(self):
-        f = self.page('game', _('Game'), '')
+        f = self.page('game', _('Game'), _('Your own decrypted dump of the collection (CUSA02343, CUSA02320, …).'))
         self.folder(f, 'game_dir', _('Game folder'), _('The folder with eboot.bin'),
-                    _('Empty if each game has its own folder below.'),
+                    _('The folder with eboot.bin, big2-ps4_Shipping.elf and big3-ps4_Shipping.elf. '
+                      'Leave it empty if every game has a folder of its own, below.'),
                     on_change=self.refresh)
-        self.folder(f, 'user_dir', _('Saves folder'), _('Choose the saves folder'),
+        self.folder(f, 'user_dir', _('Saves folder'), _('Where saves and the shader cache are kept'),
                     _('Empty: the user folder next to the launcher.'))
         self.section(f, _('Separate game folders'))
-        self.note(f, _('Empty rows use the game folder above.'), top=2)
+        self.note(f, _('Only when the games are not in one collection folder (each dumped on its own). A game with '
+                       'a folder here is taken from it; the others from the collection folder above.'), top=2)
         for key, _title, subtitle, _exe in GAMES:
-            self.folder(f, f'game_dir_{key}', _(subtitle.split(' · ')[0]), _('Choose the folder for this game'),
-                        on_change=self.refresh)
+            self.folder(f, f'game_dir_{key}', _(subtitle.split(' · ')[0]), _('The folder of this game'),
+                        _('Empty: the collection folder.'), on_change=self.refresh)
         self.section(f, _('Console'))
         self.row(f, _('Language'), self.choice(f, 'language', LANGUAGES, 30),
-                 _('Text and voices.'))
+                 _('The language the PS4 would be set to; the games use it for text and speech.'))
         name = self.ttk.Entry(f, textvariable=self.var('player_name'), width=30)
-        self.row(f, _('Player name'), name)
+        self.row(f, _('Player name'), name, _('Shown where the game uses the PSN name.'))
         self.check(f, 'skip_intro', _('Skip intro logos'),
-                   _('Go straight to the title screen.'))
+                   _('Starts at the title screen without the Sony, Naughty Dog and Bluepoint logos '
+                     'and their music (they cannot be skipped with a button). All three games.'))
+        self.check(f, 'unlock_chapters', _('Unlock all chapters'),
+                   _('Every chapter in Chapter Select and the Brutal difficulty from the start, in all three '
+                     'games. Saves and progress are not changed; turned off, the menus show your own progress. '
+                     'By BilalReloaded.'))
+        self.check(f, 'unlock_rewards', _('Unlock all rewards'),
+                   _('Every reward in Bonuses (skins, weapons, render modes, art galleries, gameplay tweaks such as '
+                     'Slow Motion or Mirror World) and every story cutscene, in all three games; rewards that '
+                     'normally need the game finished first can be turned on right away. Nothing is written to the '
+                     'save: turned off, the menus show your own progress again. Treasures, medals and trophies are '
+                     'not touched. By BilalReloaded.'))
         self.check(f, 'skip_friends_notice', _("Skip the friends' stats notice"),
                    _("Continue and New Game go straight into the game: the game gets a local player name "
                      "instead of 'signed out' and does not stop on the notice that friends' stats are not "
                      "available. Nothing goes online."))
 
     def build_display(self):
-        f = self.page('display', _('Display'), '')
-        self.check(f, 'fullscreen', _('Fullscreen'))
+        f = self.page('display', _('Display'), _('How the game window is shown.'))
+        self.check(f, 'fullscreen', _('Fullscreen'), _('Alt+Enter switches between window and fullscreen while you play.'))
         self.row(f, _('Presentation'), self.choice(f, 'present_mode', PRESENT_MODES, 34),
-                 _('Mailbox or Immediate for high frame rates.'))
+                 _('Mailbox shows each frame as soon as it is ready without tearing; FIFO waits for the display.'))
         refresh = display_refresh_rate()
-        hint = _('Cutscenes stay at 60.')
+        hint = _('Gameplay keeps its normal speed at every setting; the cutscene videos always play at '
+                 '60 FPS. Above your display\'s refresh rate use Mailbox or Immediate.')
         if refresh:
             hint += ' ' + _('Your display runs at {} Hz.').format(refresh)
-        self.row(f, _('Game frame rate'), self.choice(f, 'frame_rate', FRAME_RATES, 34), hint)
-        self.row(f, _('Frame rate cap'), self.choice(f, 'fps_limit', FPS_LIMITS, 34),
-                 _('Doesn\'t change game speed.'))
+        self.row(f, _('Frame rate'), self.choice(f, 'frame_rate', FRAME_RATES, 34), hint)
+        self.row(f, _('Frame rate limit'), self.choice(f, 'fps_limit', FPS_LIMITS, 34),
+                 _('Shows at most this many frames per second, generated frames included. It only '
+                   'lowers the rate: a limit at or above what the frame rate (and frame generation) give '
+                   'changes nothing. Lower it for a steadier picture on a slower PC or to save power.'))
+        self.row(f, _('Idle game threads'), self.choice(f, 'job_threads', JOB_THREADS, 34),
+                 _('Spinning keeps the camera turn smooth but uses several CPU cores. Sleeping saves them '
+                   '(best for 4-8 thread CPUs) but the camera judders slightly when turning.'))
         self.section(f, _('Resolution'))
-        self.row(f, _('Render resolution'), self.choice(f, 'render_height', RENDER_HEIGHTS, 34),
-                 _('Higher needs more VRAM.'))
-        self.row(f, _('Aspect ratio'), self.choice(f, 'aspect', ASPECTS, 34),
-                 _('For ultrawide screens.'))
-        self.row(f, _('Window size'), self.choice(f, 'window_size', WINDOW_SIZES, 34))
-        self.row(f, _('Upscaling'), self.choice(f, 'scaler', SCALERS, 34))
-        self.row(f, _('Sharpening'), self.choice(f, 'sharpening', SHARPENING, 34))
+        self.row(f, _('Window size'), self.choice(f, 'window_size', WINDOW_SIZES, 34),
+                 _('The window\'s size in windowed mode. With Render resolution at 1920 × 1080, a larger '
+                   'window, or fullscreen on a 1440p or 4K screen, gets the image upscaled to fit.'))
+        self.row(f, _('Render resolution'), self.choice(f, 'render_resolution', RENDER_RESOLUTIONS, 58),
+                 _('The size the game draws its picture at. Native draws at your window size (or your '
+                   'screen in fullscreen) for the sharpest image. Quality, Balanced and Performance draw '
+                   'a smaller picture and let DLSS or FSR rebuild it at full size, while the HUD stays '
+                   'sharp. These go up to about 3440 × 1440; the 4K choices draw at 3840 × 2160 or 3840 × 1600 '
+                   'whatever the window (experimental: only short tests so far). In busy '
+                   'scenes the CPU usually sets the frame rate, so a smaller size gains little there.'))
+        # Small cards: a note when the chosen size is above 1920 x 1080 (filled in once the card
+        # is known and whenever the size, window or fullscreen changes).
+        parent = self.target(f)
+        self.vram_note = self.ttk.Label(parent, text='', style='Warn.TLabel', wraplength=self.px(560),
+                                        justify='left')
+        self.vram_note.grid(row=self.next_row(parent), column=1, sticky='w', pady=(0, 4))
+        for key in ('render_resolution', 'window_size', 'fullscreen'):
+            self.var(key).trace_add('write', lambda *_a: self.update_vram_note())
+        self.row(f, _('Wide screens'), self.choice(f, 'ultrawide', ULTRAWIDE, 34),
+                 _('On a screen or window wider than 16:9 (21:9, 32:9) gameplay shows more at the sides '
+                   'and fills it. Menus, loading screens and cutscene videos stay 16:9; the in-game HUD '
+                   'is stretched for now. Always fill never switches to 16:9 (if the switching '
+                   'misfires for you): menus, loading screens and videos are then stretched.'))
+        self.row(f, _('Field of view'), self.choice(f, 'fov', FIELDS_OF_VIEW, 34),
+                 _('Shows more of the scene in every direction, also when aiming and in cutscenes.'))
+        self.row(f, _('Texture filtering'), self.choice(f, 'anisotropy', ANISOTROPY, 34),
+                 _('Anisotropic filtering: floors, roads and walls seen at a shallow angle stay sharp '
+                   'into the distance. In Uncharted 3 with DLSS it makes the picture softer, so it is off by default.'))
+        self.check(f, 'bloom', _('Bloom'),
+                   _('The soft glow around bright lights and glints (all three games share the effect); '
+                     'turn it off for a crisper, flatter picture.'))
+        self.row(f, _('Depth of field'), self.choice(f, 'depth_of_field', DEPTH_OF_FIELD, 34),
+                 _('The blur of what is out of focus. Uncharted 2 and 3 blur the background while aiming and '
+                   'in some scenes and cutscenes. "Off only while aiming" keeps the picture sharp while aiming, '
+                   'the rest as the games have it; "Off everywhere" removes it in cutscenes too. '
+                   'Uncharted 2 and 3 only.'))
+        self.row(f, _('Upscaling'), self.choice(f, 'scaler', SCALERS, 34),
+                 _('FSR 1 keeps edges sharp when the image is enlarged; bilinear is softer.'))
+        self.row(f, _('Sharpening'), self.choice(f, 'sharpening', SHARPENING, 34),
+                 _('AMD RCAS after FSR 1 (only while the image is enlarged).'))
         self.section(f, _('Anti-aliasing'))
         modes = ANTI_ALIASING + ([FSR411] if fsr411_assets() else []) + ([XESS] if xess_available() else [])
         self.row(f, _('Anti-aliasing'), self.choice(f, 'anti_aliasing', modes, 34),
-                 _('FSR 4 runs best on RX 7000/9000 or RTX 40/50.'))
-        self.row(f, _('Anti-aliasing sharpness'), self.choice(f, 'aa_sharpness', AA_SHARPNESS, 34))
-        self.row(f, _('Upscaling quality'), self.choice(f, 'upscale_quality', UPSCALE_QUALITY, 34),
-                 _('DLSS, FSR and XeSS: renders below the render resolution and upscales.'))
+                 _('Temporal anti-aliasing with the games\' own motion vectors: smoother edges and less '
+                   'shimmering than the games\' own. At Native render resolution DLSS is DLAA; with '
+                   'Quality, Balanced or Performance DLSS or FSR also rebuilds the full size. DLSS needs '
+                   'a GeForce RTX; FSR 4 runs best on a Radeon RX 7000/9000 or a GeForce RTX 40/50. The '
+                   'first time FSR 4 starts (and after a graphics driver update) the game can pause for '
+                   'about 10 seconds while the driver prepares it. Intel XeSS runs on any GPU (best on '
+                   'Intel Arc).'))
+        self.row(f, _('DLSS model'), self.choice(f, 'dlss_model', DLSS_MODELS, 34),
+                 _('With NVIDIA DLSS: the AI model it uses. K is NVIDIA\'s choice for this (DLAA) mode; '
+                   'L and M are the newer DLSS 4.5 models, made for heavier upscaling. Compare them '
+                   'in motion.'))
+        self.row(f, _('Anti-aliasing sharpness'), self.choice(f, 'aa_sharpness', AA_SHARPNESS, 34),
+                 _('Sharpens the picture after the anti-aliasing (DLSS, FSR, TAA), which can look '
+                   'slightly soft, most at the upscaled render resolutions.'))
         self.section(f, _('Frame generation'))
-        hint = _('Adds input lag. Pauses above about 165 FPS.')
+        hint = _('Frames made between two of the game\'s, for smoother motion: 60 FPS shows as 120. '
+                 'Use Mailbox or Immediate presentation and a display of at least that refresh rate. '
+                 'Adds a little input latency; menus and cutscene videos are not generated. Use it '
+                 'with the 60 or 120 FPS frame rate: above about 165 FPS it pauses.')
         if refresh:
             hint += ' ' + _('Your display runs at {} Hz.').format(refresh)
         self.row(f, _('Frame generation'), self.choice(f, 'frame_generation', FRAME_GENERATION, 34), hint)
         self.row(f, _('Multiplier'), self.choice(f, 'frame_gen_multiplier', FRAME_GEN_MULTIPLIERS, 34),
-                 _('FSR 3 and RTX 40: 2× only.'))
+                 _('FSR 3 makes one frame (2×). DLSS makes up to three on a GeForce RTX 50 (4×), '
+                   'one on an RTX 40.'))
+        self.row(f, _('Low latency'), self.choice(f, 'low_latency', LOW_LATENCY, 34),
+                 _('NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). '
+                   'The game waits to read the controller until the GPU is ready for the next frame, so '
+                   'what you press shows sooner. It helps most when the GPU is the limit; the FPS '
+                   'counter shows it when it is on.'))
         self.check(f, 'show_fps', _('Show the FPS counter'))
         self.section(f, _('Audio'))
         self.row(f, _('Speakers'), self.choice(f, 'speakers', SPEAKERS, 34),
-                 _('Pick 5.1 or 7.1 if you only get stereo.'))
+                 _('What the games are told the speakers are, which sets the choices in their Audio Output '
+                   'menu (stereo, 5.1, 7.1). Automatic follows the Windows speaker configuration of the '
+                   'default playback device; set it to 5.1 or 7.1 when the games only offer stereo.'))
 
     def build_controls(self):
-        f = self.page('controls', _('Controls'), _('Changes apply when the game starts.'))
+        f = self.page('controls', _('Controls'),
+                      _('Keyboard, mouse and controller. They work together; changes apply when the game starts.'))
         self.key_buttons = {}
         self.capturing = None
         self.section(f, _('Mouse'), top=6)
         self.check(f, 'mouse_look', _('Look around with the mouse'),
-                   _('Left Alt frees the cursor.'))
+                   _('The cursor stays in the game window; hold Left Alt (or switch windows) to free it. '
+                     'Insert opens the in-game settings menu.'))
         from uncharted_widgets import Slider
         self.row(f, _('Mouse sensitivity'),
                  Slider(self.tk, self.target(f), self.var('mouse_sensitivity'), MOUSE_SENS_MIN, MOUSE_SENS_MAX, 0.05,
                         COLORS, self.px, self.font_ui_md, width=300, log=True, entry=True),
-                 _('Default is 1.00.'))
-        self.row(f, _('Aim sensitivity'),
-                 Slider(self.tk, self.target(f), self.var('mouse_aim_sensitivity'), MOUSE_SENS_MIN, MOUSE_SENS_MAX, 0.05,
-                        COLORS, self.px, self.font_ui_md, width=300, log=True, entry=True),
-                 _('Multiplies the mouse sensitivity while aiming (right button held); 1.00 turns as fast as free look.'))
+                 _('How far the camera turns for a mouse movement; 1.00 is the default. Drag the slider or '
+                   'type a number (0.1 to 10) for a faster turn.'))
+        self.row(f, _('Aiming sensitivity'),
+                 Slider(self.tk, self.target(f), self.var('mouse_aim_sensitivity'), MOUSE_RATIO_MIN, MOUSE_RATIO_MAX,
+                        0.05, COLORS, self.px, self.font_ui_md, width=300, log=True, entry=True),
+                 _('Times the mouse sensitivity while aiming (right mouse button or L2): 1.00 turns as fast '
+                   'as looking around, 0.50 half as fast for finer aim. The in-game menu (Insert) changes it '
+                   'while you play.'))
+        self.row(f, _('Vertical sensitivity'),
+                 Slider(self.tk, self.target(f), self.var('mouse_vertical'), MOUSE_RATIO_MIN, MOUSE_RATIO_MAX,
+                        0.05, COLORS, self.px, self.font_ui_md, width=300, log=True, entry=True),
+                 _('Times the sensitivity for moving the mouse up and down, looking and aiming: 1.00 is the '
+                   'same as sideways.'))
         self.check(f, 'mouse_invert_y', _('Invert the mouse vertically'))
         self.check(f, 'free_view_smoothing', _('Smooth the free camera (game smoothing)'),
                    _('Uncharted 1: off by default, the walking camera follows the mouse at once. Turn it on for the '
                      "game's own slow, smoothed camera."))
-        self.check(f, 'aim_raw', _('Raw mouse aiming'),
-                   _('The same setting as the in-game menu\'s. Builds with the 1:1 mouse camera: off, the mouse moves '
-                     'the right stick. Other builds: raw aiming and the cover camera; off, aiming and cover use the '
-                     'right stick.'))
-        self.check(f, 'key_icons', _('Show keyboard and mouse keys in the prompts'),
-                   _('Uncharted 1: the buttons of the prompts (Press ✕, ▲, L1...) become the keys and mouse buttons '
-                     'set below. Turn it off to see the controller buttons.'))
-
-        self.section(f, _('Aiming'))
         self.row(f, _('Aim assist'), self.choice(f, 'aim_assist', AIM_ASSIST_CHOICES, 24),
                  _('Off: the aim no longer slows down on enemies or follows them.'))
 
-        self.section(f, _('Button prompts'))
-        self.row(f, _('Style'), self.choice(f, 'button_prompts', BUTTON_PROMPTS, 40))
+        self.section(f, _('Button pictures'))
+        self.row(f, _('Show in the game'), self.choice(f, 'button_prompts', BUTTON_PROMPTS, 40),
+                 _('The pictures of buttons in menus and hints. Automatic shows your keys while you use '
+                   'the keyboard or mouse, Xbox buttons after an Xbox (or other) controller, and the '
+                   'PlayStation buttons after a PlayStation controller.'))
+        self.check(f, 'key_icons', _('Uncharted 1: keys painted into the button pictures'),
+                   _('The older Uncharted 1 key pictures: the buttons of the prompts become the keys and mouse '
+                     'buttons set below. Leave it off with the pictures above.'))
 
         self.section(f, _('Keyboard and mouse buttons'))
-        self.note(f, _('Click a box, then press a key or button. ✕ clears.'), top=2)
+        self.note(f, _('Click a box, then press a key or a mouse button (the wheel counts too). '
+                       '✕ removes a binding. Each action can have two.'), top=2)
         card = self.target(f)
         table = self.tk.Frame(card, bg=CARD)
         table.grid(row=self.next_row(card), column=0, columnspan=2, sticky='w', pady=(10, 0))
-        rows = ([(a, t) for a, t, _k, _p in BUTTON_ACTIONS] + [(a, t) for a, t, _k in STICK_ACTIONS]
-                + [(a, t) for a, t, _k in MENU_ACTIONS])
+        rows = [(a, t) for a, t, _k, _p in BUTTON_ACTIONS] + [(a, t) for a, t, _k in STICK_ACTIONS]
         for r, (action, title) in enumerate(rows):
             self.ttk.Label(table, text=_(title)).grid(row=r, column=0, sticky='w', padx=(0, 24), pady=3)
             for slot in (0, 1):
                 button = self.tk.Button(table, width=16, relief='flat', bg=CARD_HI, fg=TEXT,
-                                        activebackground=COLORS['line_hi'], activeforeground=TEXT,
+                                        activebackground='#30251a', activeforeground=TEXT,
                                         font=self.font_ui, cursor='hand2', bd=0, padx=8, pady=4,
                                         command=lambda a=action, i=slot: self.capture_key(a, i))
                 button.grid(row=r, column=1 + slot * 2, sticky='w', pady=3)
@@ -1752,13 +1987,14 @@ class Launcher:
         self.show_keys()
         holder = self.tk.Frame(card, bg=CARD)
         holder.grid(row=self.next_row(card), column=0, columnspan=2, sticky='w', pady=(12, 0))
-        self.pill(holder, _('Reset keys'), self.reset_keys).pack(side='left')
+        self.pill(holder, _('Default keys'), self.reset_keys).pack(side='left')
         self.row(f, _('Walk speed'),
-                 Slider(self.tk, self.target(f), self.var('walk_speed'), 10, 100, 5,
+                 Slider(self.tk, self.target(f), self.var('walk_speed'), WALK_SPEED_MIN, WALK_SPEED_MAX, 5,
                         COLORS, self.px, self.font_ui_md, fmt='{:.0f}', width=300, suffix='%'),
-                 _('How far the walk key pushes the stick. Default is 45%.'))
+                 _('How far the walk key pushes the stick. Default is 65%; below about 55% the games do not move the character.'))
 
         self.section(f, _('Controller'))
+        self.note(f, _('Which controller button gives each PS4 button (Xbox / PlayStation names).'), top=2)
         self.pad_vars = {}
         for action, title, _k, _p in BUTTON_ACTIONS:
             var = self.tk.StringVar(value=(self.app.get('pad_bindings') or {}).get(action, DEFAULT_PAD[action]))
@@ -1770,18 +2006,23 @@ class Launcher:
             var.trace_add('write', lambda *_a, b=box, v=var: b.current(values.index(v.get())))
             self.row(f, _(title), box)
         self.check(f, 'pad_invert_y', _('Invert the right stick vertically'))
+        self.check(f, 'pad_background', _('Keep the controller working in the background'),
+                   _('The game takes the controller also while another window is in front (the game on one '
+                     'screen, other programs on the other). The keyboard and mouse only work while the game '
+                     'window is in front.'))
         card = self.target(f)
         holder = self.tk.Frame(card, bg=CARD)
         holder.grid(row=self.next_row(card), column=0, columnspan=2, sticky='w', pady=(12, 0))
-        self.pill(holder, _('Reset controller buttons'), self.reset_pad).pack(side='left')
+        self.pill(holder, _('Default controller buttons'), self.reset_pad).pack(side='left')
 
         self.section(f, _('Vibration'))
         self.controller_name = self.ttk.Label(self.target(f), text=_('Detecting…'))
         self.row(f, _('Controller'), self.controller_name)
-        self.controller_status = self.ttk.Label(self.target(f), text=_('Checking…'),
+        self.controller_status = self.ttk.Label(self.target(f), text=_('Checking vibration support…'),
                                                 style='Muted.TLabel')
         self.row(f, _('Status'), self.controller_status)
-        self.check(f, 'pad_vibration', _('Controller vibration'))
+        self.check(f, 'pad_vibration', _('Controller vibration'),
+                   _('The setting applies the next time the game starts.'))
         self.row(f, _('Vibration intensity'),
                  Slider(self.tk, self.target(f), self.var('pad_vibration_strength'), 0, 100, 5,
                         COLORS, self.px, self.font_ui_md, fmt='{:.0f}', width=300, suffix='%'))
@@ -1796,28 +2037,19 @@ class Launcher:
         self.controller_test_button.configure(state='disabled')
 
     def key_list(self, action):
-        value = (self.app.get('key_bindings') or {}).get(action, DEFAULT_KEYS[action])
+        value = key_bindings(self.app).get(action, '')
         parts = (value.split('|') + ['', ''])[:2]
         return [p.strip() for p in parts]
 
     def show_keys(self):
         for (action, slot), button in self.key_buttons.items():
             if self.capturing == (action, slot):
-                button.configure(text=_('Press a key…'), bg=GOLD, fg=INK)
+                button.configure(text=_('Press a key…'), bg=GOLD, fg='#141008')
             else:
                 name = self.key_list(action)[slot]
                 button.configure(text=name or '—', bg=CARD_HI, fg=TEXT if name else MUTED)
 
     def set_key(self, action, slot, name):
-        if action in ('overlay', 'share') and name in OVERLAY_BAD_BUTTONS:
-            self.status.configure(text=_('The in-game menu cannot use the left or right mouse button or the wheel.')
-                                  if action == 'overlay' else
-                                  _('The screenshot key cannot use the left or right mouse button or the wheel.'),
-                                  fg=GOLD)
-            self.capturing = None
-            self.release_capture()
-            self.show_keys()
-            return
         keys = self.key_list(action)
         keys[slot] = name
         if name:  # one binding per key: taken from the action that had it
@@ -1912,15 +2144,12 @@ class Launcher:
         for action, var in self.pad_vars.items():
             var.set(DEFAULT_PAD[action])
 
-    def build_fixes(self):
-        f = self.page('fixes', _('Fixes'), _('Leave these on Automatic unless you see the problem a fix is for.'))
-        for key, (title, hint, _choices) in FIXES.items():
-            self.row(f, _(title), self.choice(f, key, FIX_CHOICES, 16), _(hint))
-
     # ---- trophies ----------------------------------------------------------------------------
     def build_trophies(self):
         tk = self.tk
-        f = self.page('trophies', _('Trophies'), '')
+        f = self.page('trophies', _('Trophies'),
+                      _("The games' own trophy lists. A trophy shows here, and as a notice in the game, "
+                        'when you earn it.'))
         self.trophy_game = self.app.get('trophy_game') if self.app.get('trophy_game') in dict(
             (k, 1) for k, _t, _s, _e in GAMES) else GAMES[0][0]
         self.trophy_filter = 'all'
@@ -2022,14 +2251,15 @@ class Launcher:
             child.destroy()
         if not info:
             self.trophy_summary.configure(text='')
-            self.note_in(self.trophy_body, _('No trophy list found in the game folder.'))
+            self.note_in(self.trophy_body, _('No trophy list for this game. Set the game folder on the Game page '
+                                             '(it needs sce_sys/trophy/trophy0N.trp).'))
             return
         progress = trophies.progress(info, unlocked)
         grades = '   '.join(f"{_(trophies.GRADE_NAMES[g])} {progress['earned'][g]}/{progress['total'][g]}"
                             for g in 'PGSB' if progress['total'][g])
         self.trophy_summary.configure(
-            text=f"{info['title']}\n" + _('{} of {} earned ({}%)').format(
-                progress['count'], len(info['trophies']), progress['percent']) + f'      {grades}')
+            text=info['title'] + '\n' + _('{} of {} earned · {}%').format(
+                progress['count'], len(info['trophies']), progress['percent']) + f'   ·   {grades}')
         shown = 0
         size = self.px(52)
         for number, grade, hidden, name, detail in info['trophies']:
@@ -2059,7 +2289,7 @@ class Launcher:
                      wraplength=self.px(520)).pack(anchor='w', pady=(1, 0))
         if not shown:
             self.note_in(self.trophy_body, _('Nothing here yet.') if self.trophy_filter == 'earned'
-                         else _('All trophies earned.'))
+                         else _('Every trophy is earned.'))
 
     def note_in(self, parent, text):
         self.tk.Label(parent, text=text, bg=SURFACE, fg=MUTED, font=self.font_ui, anchor='w', justify='left',
@@ -2074,538 +2304,54 @@ class Launcher:
                 pass
         self.root.after(1500, self.poll_trophies)
 
-    # ---- saves ---------------------------------------------------------------------------------
-    def build_saves(self):
-        f = self.page('saves', _('Saves'), _('Save slots and backups.'))
-        self.save_details = {}
-        self.save_card = self.new_card(f, _('Your saves'))
-        self.save_body = self.tk.Frame(self.save_card.inner, bg=CARD)
-        self.save_body.grid(row=1, column=0, columnspan=4, sticky='we')
-        self.save_body.columnconfigure(0, weight=1)
-        self.note(f, _('Slots hold the campaign save. Unlocks, difficulties and settings are shared.'), top=10)
-        self.section(f, _('Backups'))
-        self.check(f, 'auto_backup', _('Back up the saves before every game start'),
-                   _('Skipped if nothing changed.'))
-        self.row(f, _('Automatic backups to keep'),
-                 self.choice(f, 'backup_keep', [(n, n) for n in ('3', '5', '10', '20', '50')], width=8))
-        inner = self.target(f)
-        holder = self.tk.Frame(inner, bg=CARD)
-        holder.grid(row=self.next_row(inner), column=0, columnspan=2, sticky='w', pady=(14, 4))
-        self.pill(holder, _('Back up all'), lambda: self.backup_saves('all'), kind='primary').pack(side='left')
-        self.pill(holder, _('Import backup…'), self.import_save_backup).pack(side='left', padx=(8, 0))
-        self.pill(holder, _('Open the backups folder'), self.open_backups).pack(side='left', padx=(8, 0))
-        self.backup_card = self.page_cards[f]
-        self.backup_body = self.tk.Frame(inner, bg=CARD)
-        self.backup_body.grid(row=self.next_row(inner), column=0, columnspan=4, sticky='we', pady=(8, 0))
-        self.backup_body.columnconfigure(0, weight=1)
-
-    def save_game_name(self, key):
-        names = {k: f'{t} · {s}' for k, t, s, _e in GAMES}
-        names.update(shared=_('Shared collection profile'), all=_('All games'))
-        return names.get(key, key or '?')
-
-    def save_running(self):
-        return bool(self.process) or uncharted_saves.game_process_running()
-
-    def render_saves(self):
-        tk = self.tk
-        user = saves_user_dir(self.current())
-        describe = getattr(load_save_editor(), 'describe', None)
-        for child in self.save_body.winfo_children():
-            child.destroy()
-        try:
-            found = uncharted_saves.list_saves(user)
-        except OSError:
-            found = []
-        row = 0
-        for key in ('u1', 'u2', 'u3', 'shared', None):
-            group = [s for s in found if s['game'] == key]
-            slots = self.slot_list(key) if key in uncharted_slots.GAMES else []
-            if not group and not slots:
-                continue
-            head = tk.Frame(self.save_body, bg=CARD)
-            head.grid(row=row, column=0, sticky='we', pady=(14 if row else 2, 6))
-            tk.Label(head, text=self.save_game_name(key) if key else _('Other saves'), bg=CARD, fg=TEXT,
-                     font=self.font_ui_md, anchor='w').pack(side='left')
-            if key:
-                self.pill(head, _('Back up'), lambda k=key: self.backup_saves(k), padding=(14, 6)).pack(side='right')
-            if slots:
-                self.pill(head, _('New slot'), lambda k=key: self.new_slot(k), padding=(14, 6)).pack(
-                    side='right', padx=(0, self.px(8)))
-            row += 1
-            if slots:
-                active = self.active_slot(key, slots)
-                in_place = next((s for s in group if s['dir'] == uncharted_slots.GAME_SAVE[key]), None)
-                for slot in slots:
-                    self.slot_line(row, key, slot, slot['id'] == active, in_place, describe)
-                    row += 1
-                group = [s for s in group if s['dir'] != uncharted_slots.GAME_SAVE[key]]
-            for save in group:
-                line = tk.Frame(self.save_body, bg=CARD_HI)
-                line.grid(row=row, column=0, sticky='we', pady=(0, 4))
-                row += 1
-                if slots:  # lines up with the slots' ribbon
-                    tk.Frame(line, bg=CARD_HI, width=self.px(3)).pack(side='left', fill='y')
-                text = tk.Frame(line, bg=CARD_HI)
-                text.pack(side='left', fill='x', expand=True, padx=(self.px(10), 12) if slots else 12, pady=6)
-                title = save['subtitle'] or save['dir']
-                if slots and save['dir'].endswith('P'):
-                    title = _('Profile') + ('' if title.casefold() == 'profile' else ' · ' + title)
-                tk.Label(text, text=title, bg=CARD_HI, fg=TEXT, font=self.font_ui, anchor='w').pack(anchor='w')
-                when = time.strftime('%d %b %Y %H:%M', time.localtime(save['modified'])) if save['modified'] else '?'
-                extra = ' · '.join(x for x in (save['detail'].replace('\n', ' · ').strip(' ·'), save['dir'],
-                                               _('Modified {}').format(when)) if x)
-                details = self.save_describe(describe, save)
-                if details:
-                    extra += '\n' + details
-                tk.Label(text, text=extra, bg=CARD_HI, fg=MUTED, font=self.font_ui_sm, anchor='w', justify='left',
-                         wraplength=self.px(560)).pack(anchor='w')
-                if key in ('u1', 'u2', 'u3'):
-                    self.pill(line, _('Edit'), lambda s=save: self.edit_save(s), background=CARD_HI,
-                              padding=(14, 6)).pack(side='right', padx=10)
-        if not row:
-            tk.Label(self.save_body, text=_('No saves yet. They appear here once a game has saved.'), bg=CARD,
-                     fg=MUTED, font=self.font_ui, anchor='w').grid(row=0, column=0, sticky='w', pady=(4, 0))
-        self.save_card.refit()
-        self.render_backups()
-
-    def slot_line(self, row, game, slot, active, save, describe):
-        """One save slot on the Saves page: name (gold ribbon when active), progress, when, actions."""
-        tk = self.tk
-        line = tk.Frame(self.save_body, bg=CARD_HI)
-        line.grid(row=row, column=0, sticky='we', pady=(0, 4))
-        tk.Frame(line, bg=GOLD if active else CARD_HI, width=self.px(3)).pack(side='left', fill='y')
-        actions = tk.Frame(line, bg=CARD_HI)  # packed before the text, so a long line wraps instead
-        actions.pack(side='right', fill='y')
-        text = tk.Frame(line, bg=CARD_HI)
-        text.pack(side='left', fill='x', expand=True, padx=(self.px(10), 12), pady=6)
-        top = tk.Frame(text, bg=CARD_HI)
-        top.pack(anchor='w')
-        tk.Label(top, text=self.slot_name(slot), bg=CARD_HI, fg=GOLD_HI if active else TEXT, font=self.font_ui_md,
-                 anchor='w').pack(side='left')
-        if active:
-            tk.Label(top, text=_('Active'), bg=CARD_HI, fg=GOLD, font=self.font_brand_sm, anchor='w').pack(
-                side='left', padx=(self.px(10), 0))
-        when = self.slot_when(slot)
-        extra = ' · '.join(x for x in (self.slot_progress_text(slot), when) if x)
-        if active and save and not slot['empty']:
-            details = self.save_describe(describe, save)
-            if details:
-                extra += '\n' + details
-        info = tk.Label(text, text=extra, bg=CARD_HI, fg=MUTED, font=self.font_ui_sm, anchor='w', justify='left',
-                        wraplength=self.px(520))
-        info.pack(anchor='w')
-        text.bind('<Configure>', lambda e: info.configure(wraplength=max(self.px(160), e.width)))
-        buttons =[(_('Duplicate'), lambda: self.duplicate_slot(game, slot)),
-                   (_('Rename'), lambda: self.rename_slot(game, slot))]
-        if active:
-            if save and not slot['empty']:
-                buttons.append((_('Edit'), lambda: self.edit_save(save)))
-        else:
-            buttons = [(_('Delete'), lambda: self.delete_slot(game, slot))] + buttons + \
-                [(_('Use'), lambda: self.use_slot(game, slot['id']))]
-        for index, (label, command) in enumerate(buttons):
-            self.pill(actions, label, command, kind='ghost' if label == _('Delete') else 'secondary',
-                      background=CARD_HI, padding=(12, 5)).pack(side='right', padx=(4, 10 if index == 0 else 0))
-
-    # ---- save slots ----------------------------------------------------------------------------
-    def slot_name(self, slot):
-        return shown_slot_name(slot['name'])
-
-    def slot_list(self, game):
-        try:
-            return uncharted_slots.list_slots(saves_user_dir(self.current()), game)
-        except (OSError, uncharted_saves.SaveError):
-            return []
-
-    def active_slot(self, game, slots):
-        """The slot chosen for a game; the one in place when the choice is unknown."""
-        wanted = active_slots(self.app).get(game)
-        ids = [s['id'] for s in slots]
-        if wanted in ids:
-            return wanted
-        return next((s['id'] for s in slots if s['in_place']), ids[0] if ids else None)
-
-    def slot_progress_text(self, slot):
-        return _('Empty: starts a new game') if slot['empty'] else slot['subtitle']
-
-    def slot_when(self, slot):
-        if slot['last_played']:
-            when = time.strptime(slot['last_played'][:19], '%Y-%m-%dT%H:%M:%S')
-            return _('Last played {}').format(time.strftime('%d %b %Y %H:%M', when))
-        if slot['saved']:
-            return _('Modified {}').format(time.strftime('%d %b %Y %H:%M', time.localtime(slot['saved'])))
-        return ''
-
-    def refresh_slot_choice(self):
-        """The Play page's slot chooser for the chosen game."""
-        game = self.var('start').get()
-        slots = self.slot_list(game)
-        self.slot_choices = slots
-        active = self.active_slot(game, slots)
-        self.slot_box.configure(values=[self.slot_name(s) for s in slots] + [_('New slot…')])
-        index = next((i for i, s in enumerate(slots) if s['id'] == active), None)
-        if index is None:
-            self.slot_box.set('')
-            self.slot_progress.configure(text='')
-        else:
-            self.slot_box.current(index)
-            self.slot_progress.configure(text=self.slot_progress_text(slots[index]))
-
-    def choose_slot(self, _event=None):
-        game = self.var('start').get()
-        index = self.slot_box.current()
-        self.slot_box.selection_clear()
-        if index >= len(self.slot_choices):
-            self.new_slot(game)
-        elif index >= 0:
-            self.use_slot(game, self.slot_choices[index]['id'])
-        self.refresh_slot_choice()
-
-    def slot_message(self, error):
-        messages = {'running': _('Close the game first.'), 'name-empty': _('Choose a name.'),
-                    'name-taken': _('A slot with this name already exists.')}
-        return messages.get(getattr(error, 'code', '')) or _('Could not change the save slot: {}').format(error)
-
-    def slot_error(self, error):
-        self.messagebox.showerror(NAME, self.slot_message(error))
-
-    def slots_changed(self):
-        self.refresh_slot_choice()
-        if self.current_page == 'saves':
-            self.render_saves()
-
-    def use_slot(self, game, slot_id):
-        """Make a slot active: its save goes in place now (refused while a game runs)."""
-        if self.process:
-            self.slot_error(uncharted_slots.SlotError('close the game first', 'running'))
-            return False
-        try:
-            uncharted_slots.activate(saves_user_dir(self.current()), game, slot_id,
-                                     uncharted_saves.game_process_running)
-        except (OSError, uncharted_saves.SaveError) as error:
-            self.slot_error(error)
-            self.slots_changed()
-            return False
-        self.app['save_slots'] = {**active_slots(self.app), game: slot_id}
-        self.collect()
-        name = next((self.slot_name(s) for s in self.slot_list(game) if s['id'] == slot_id), slot_id)
-        self.status.configure(text=_('Save slot: {}').format(name), fg=MUTED)
-        self.slots_changed()
-        return True
-
-    def slot_dialog(self, title, button, submit, name='', copy_name=None):
-        """A small window asking for a slot name (and, for a new slot, what it starts with); `submit`
-        (name, copy) returns a message to show, or None when done."""
-        tk = self.tk
-        window = tk.Toplevel(self.root)
-        window.title(title)
-        window.configure(bg=PANEL)
-        window.transient(self.root)
-        window.resizable(False, False)
-        shell = tk.Frame(window, bg=PANEL)
-        shell.pack(padx=self.px(24), pady=self.px(22))
-        tk.Label(shell, text=title, bg=PANEL, fg=TEXT, font=self.font_title).pack(anchor='w')
-        tk.Label(shell, text=_('Name'), bg=PANEL, fg=MUTED, font=self.font_ui).pack(
-            anchor='w', pady=(self.px(14), self.px(4)))
-        value = tk.StringVar(value=name)
-        entry = self.ttk.Entry(shell, textvariable=value, width=36)
-        entry.pack(anchor='w', fill='x')
-        copy = tk.StringVar(value='empty')
-        if copy_name is not None:
-            tk.Label(shell, text=_('Start with'), bg=PANEL, fg=MUTED, font=self.font_ui).pack(
-                anchor='w', pady=(self.px(14), self.px(4)))
-            for flag, text in (('empty', _('Empty (new game)')), ('copy', _('Copy of {}').format(copy_name))):
-                tk.Radiobutton(shell, text=text, variable=copy, value=flag, bg=PANEL, fg=TEXT, selectcolor=CARD_HI,
-                               activebackground=PANEL, activeforeground=TEXT, font=self.font_ui, highlightthickness=0,
-                               bd=0, anchor='w', cursor='hand2').pack(anchor='w', pady=1)
-        problem = tk.Label(shell, text='', bg=PANEL, fg='#e07a4f', font=self.font_ui_sm, anchor='w')
-        problem.pack(anchor='w', pady=(self.px(8), 0))
-        buttons = tk.Frame(shell, bg=PANEL)
-        buttons.pack(fill='x', pady=(self.px(8), 0))
-
-        def done(*_args):
-            message = submit(value.get(), copy.get() == 'copy')
-            if message:
-                problem.configure(text=message)
-            else:
-                window.destroy()
-        self.pill(buttons, _('Cancel'), window.destroy, kind='ghost', background=PANEL).pack(side='right')
-        self.pill(buttons, button, done, kind='primary', background=PANEL).pack(side='right', padx=(0, 6))
-        window.bind('<Return>', done)
-        window.bind('<Escape>', lambda _event: window.destroy())
-        window.update_idletasks()
-        x = self.root.winfo_rootx() + (self.root.winfo_width() - window.winfo_reqwidth()) // 2
-        y = self.root.winfo_rooty() + (self.root.winfo_height() - window.winfo_reqheight()) // 3
-        window.geometry(f'+{max(0, x)}+{max(0, y)}')
-        entry.focus_set()
-        entry.select_range(0, 'end')
-        window.grab_set()
-        window.wait_window()
-
-    def new_slot(self, game):
-        """A new slot for the game (empty or a copy of the active one); it becomes the active slot."""
-        user = saves_user_dir(self.current())
-        slots = self.slot_list(game)
-        active = next((s for s in slots if s['id'] == self.active_slot(game, slots)), None)
-        names = {self.slot_name(s).casefold() for s in slots}
-        number = len(slots) + 1
-        while _('Slot {}').format(number).casefold() in names:
-            number += 1
-        made = {}
-
-        def submit(name, copy):
-            try:
-                made['id'] = uncharted_slots.create_slot(user, game, name, active['id'] if copy and active else None,
-                                                         shown=shown_slot_name)
-            except (OSError, uncharted_saves.SaveError) as error:
-                return self.slot_message(error)
-            return None
-        self.slot_dialog(_('New slot'), _('Create'), submit, _('Slot {}').format(number),
-                         self.slot_name(active) if active else None)
-        if made:
-            self.use_slot(game, made['id'])
-        self.slots_changed()
-
-    def rename_slot(self, game, slot):
-        user = saves_user_dir(self.current())
-
-        def submit(name, _copy):
-            try:
-                uncharted_slots.rename_slot(user, game, slot['id'], name, shown=shown_slot_name)
-            except (OSError, uncharted_saves.SaveError) as error:
-                return self.slot_message(error)
-            return None
-        self.slot_dialog(_('Rename slot'), _('Save changes'), submit, self.slot_name(slot))
-        self.slots_changed()
-
-    def duplicate_slot(self, game, slot):
-        user = saves_user_dir(self.current())
-        base = _('{} (copy)').format(self.slot_name(slot))
-        for number in range(1, 100):
-            name = base if number == 1 else f'{base} {number}'
-            try:
-                uncharted_slots.duplicate_slot(user, game, slot['id'], name, shown=shown_slot_name)
-                break
-            except uncharted_saves.SaveError as error:
-                if getattr(error, 'code', '') != 'name-taken':
-                    self.slot_error(error)
-                    break
-            except OSError as error:
-                self.slot_error(error)
-                break
-        self.slots_changed()
-
-    def delete_slot(self, game, slot):
-        if not self.messagebox.askyesno(NAME, _('Delete the slot {}? A backup is kept.').format(self.slot_name(slot))):
-            return
-        s = self.current()
-        user = saves_user_dir(s)
-        try:
-            made = uncharted_slots.delete_slot(user, game, slot['id'], self.active_slot(game, self.slot_list(game)))
-            # these backups are the only copy of the slot: not counted in "backups to keep"
-            uncharted_saves.prune(uncharted_saves.backup_dir(user), uncharted_saves.DELETE_BACKUPS_KEEP,
-                                  kind='before-delete')
-            if made:
-                self.status.configure(text=_('Backup created: {}').format(made.name), fg=MUTED)
-        except (OSError, uncharted_saves.SaveError) as error:
-            self.slot_error(error)
-        self.slots_changed()
-
-    def save_describe(self, describe, save):
-        """save_editor.describe() of a save as one line (cached per save and modification time)."""
-        if not describe:
-            return ''
-        key = (str(save['path']), save['modified'])
-        if key not in self.save_details:
-            try:
-                value = describe(str(save['path']))
-            except Exception:  # the editor cannot read this save: show the time only
-                value = None
-            if isinstance(value, dict):
-                value = ' · '.join(f'{k}: {v}' for k, v in value.items() if v not in (None, ''))
-            self.save_details[key] = str(value)[:200] if value else ''
-        return self.save_details[key]
-
-    def render_backups(self):
-        tk = self.tk
-        for child in self.backup_body.winfo_children():
-            child.destroy()
-        backups = uncharted_saves.list_backups(uncharted_saves.backup_dir(saves_user_dir(self.current())))
-        kinds = {'manual': _('manual'), 'auto': _('automatic'), 'before-restore': _('before a restore'),
-                 'before-edit': _('before editing'), 'before-delete': _('before deleting a slot'),
-                 'imported': _('imported')}
-        if not backups:
-            tk.Label(self.backup_body, text=_('No backups yet.'), bg=CARD, fg=MUTED, font=self.font_ui,
-                     anchor='w').grid(row=0, column=0, sticky='w')
-        for row, backup in enumerate(backups[:40]):
-            line = tk.Frame(self.backup_body, bg=CARD_HI)
-            line.grid(row=row, column=0, sticky='we', pady=(0, 4))
-            text = tk.Frame(line, bg=CARD_HI)
-            text.pack(side='left', fill='x', expand=True, padx=12, pady=6)
-            usable = backup['manifest'] is not None
-            tk.Label(text, text=self.save_game_name(backup['game']) if usable else backup['name'], bg=CARD_HI,
-                     fg=TEXT if usable else MUTED, font=self.font_ui, anchor='w').pack(anchor='w')
-            when = backup['created'].replace('T', ' ')[:16] or \
-                time.strftime('%Y-%m-%d %H:%M', time.localtime(backup['mtime']))
-            tk.Label(text, text=f"{when} · {kinds.get(backup['kind'], backup['kind'])} · "
-                                f"{max(1, backup['size'] // 1024)} KB · {backup['name']}",
-                     bg=CARD_HI, fg=MUTED, font=self.font_ui_sm, anchor='w').pack(anchor='w')
-            self.pill(line, _('Delete'), lambda b=backup: self.delete_save_backup(b), background=CARD_HI,
-                      padding=(14, 6)).pack(side='right', padx=(4, 10))
-            if usable:
-                self.pill(line, _('Restore'), lambda b=backup: self.restore_save_backup(b['path']),
-                          background=CARD_HI, padding=(14, 6)).pack(side='right')
-        self.backup_card.refit()
-
-    def backup_saves(self, key):
-        s = self.current()
-        try:
-            made = uncharted_saves.create_backup(saves_user_dir(s), key, game=game_info(game_folder(s, s['start'])))
-        except (OSError, uncharted_saves.SaveError) as error:
-            self.messagebox.showerror(NAME, _('Could not create the backup: {}').format(error))
-            return
-        if not made:
-            self.messagebox.showinfo(NAME, _('No saves yet. They appear here once a game has saved.'))
-            return
-        self.status.configure(text=_('Backup created: {}').format(made.name), fg=MUTED)
-        self.render_backups()
-
-    def restore_save_backup(self, path):
-        if self.save_running():
-            self.messagebox.showerror(NAME, _('Close the game first.'))
-            return
-        manifest = uncharted_saves.read_manifest(path) or {}
-        game = self.save_game_name('all' if manifest.get('format') == uncharted_saves.OLD_FORMAT
-                                   else manifest.get('game'))
-        created = str(manifest.get('created', '')).replace('T', ' ')
-        replaced = self.restore_replaces(manifest)
-        question = _('Restore {}? The current saves of this game are backed up first.').format(f'{game} ({created})')
-        if replaced:
-            question += ' ' + _('The save in these slots is replaced: {}.').format(replaced)
-        if not self.messagebox.askyesno(NAME, question):
-            return
-        s = self.current()
-        user = saves_user_dir(s)
-        info = game_info(game_folder(s, s['start']))
-        expected = set(uncharted_saves.title_ids(user)) or ({info['id']} if info else set())
-        try:  # the restored save goes into the active slots
-            self.app['save_slots'] = uncharted_slots.sync(user, active_slots(self.app), self.save_running)
-        except (OSError, uncharted_saves.SaveError) as error:
-            self.slot_error(error)
-            self.slots_changed()
-            return
-        try:
-            done, before = uncharted_saves.restore_backup(
-                user, path, backup_keep(s), self.save_running, expected or None, info)
-        except (OSError, uncharted_saves.SaveError) as error:
-            self.messagebox.showerror(NAME, _('Could not restore the backup: {}').format(error))
-            self.slots_changed()
-            return
-        for _game, error in uncharted_slots.store_back_all(user).items():
-            self.messagebox.showerror(NAME, _('Could not store the save in its slot: {}').format(error))
-        self.slots_changed()
-        text = _('Saves restored. The previous saves are in {}.').format(before.name) if before             else _('Saves restored.')
-        renamed = ', '.join(f"{item['name']}" for item in done.get('slots_renamed', []))
-        if renamed:
-            text += ' ' + _('Slots restored under a new name: {}.').format(renamed)
-        unchanged = ', '.join(shown_slot_name(name) for name in done.get('slots_unchanged', []))
-        if unchanged:
-            text += ' ' + _('Slots already there, left as they are: {}.').format(unchanged)
-        self.messagebox.showinfo(NAME, text)
-
-    def restore_replaces(self, manifest):
-        """The slots whose save a restore of this backup replaces, as text ("Drake's Fortune: Main"):
-        the active slot of every game the backup covers."""
-        scope = 'all' if manifest.get('format') == uncharted_saves.OLD_FORMAT else manifest.get('game')
-        names = []
-        for key, title, _subtitle, _exe in GAMES:
-            if scope in (key, 'all'):
-                slots = self.slot_list(key)
-                active = next((x for x in slots if x['id'] == self.active_slot(key, slots)), None)
-                if active:
-                    names.append(f'{title}: {self.slot_name(active)}')
-        return ', '.join(names)
-
-    def delete_save_backup(self, backup):
-        if not self.messagebox.askyesno(NAME, _('Delete the backup {}? This cannot be undone.').format(backup['name'])):
-            return
-        try:
-            uncharted_saves.delete_backup(backup['path'], backup['path'].parent)
-        except (OSError, uncharted_saves.SaveError) as error:
-            self.messagebox.showerror(NAME, _('Could not delete the backup: {}').format(error))
-        self.render_backups()
-
-    def import_save_backup(self):
-        source = self.filedialog.askopenfilename(title=_('Import a save backup'),
-                                                 filetypes=[(_('Save backup'), '*.zip')])
-        if not source:
-            return
-        try:
-            made = uncharted_saves.import_backup(source, uncharted_saves.backup_dir(saves_user_dir(self.current())))
-        except (OSError, uncharted_saves.SaveError) as error:
-            self.messagebox.showerror(NAME, _('Could not import the backup: {}').format(error))
-            return
-        self.status.configure(text=_('Backup imported: {}').format(made.name), fg=MUTED)
-        self.render_backups()
-
-    def open_backups(self):
-        self.open_path(uncharted_saves.backup_dir(saves_user_dir(self.current())))
-
-    def edit_save(self, save):
-        """The Edit button: save_editor.open_editor(save_dir, game='u1'|'u2'|'u3', parent=<Tk root>) from
-        scripts/save_editor.py, after a backup of that game; only while no game runs."""
-        editor = load_save_editor()
-        if not editor or not callable(getattr(editor, 'open_editor', None)):
-            self.messagebox.showinfo(NAME, _('The save editor is not part of this build yet.'))
-            return
-        if self.save_running():
-            self.messagebox.showerror(NAME, _('Close the game first.'))
-            return
-        s = self.current()
-        user = saves_user_dir(s)
-        slotted = save['game'] in uncharted_slots.GAMES and save['dir'] == uncharted_slots.GAME_SAVE[save['game']]
-        if slotted:  # the editor changes the save in place: the active slot's
-            try:
-                uncharted_slots.activate(user, save['game'], self.active_slot(save['game'], self.slot_list(save['game'])),
-                                         self.save_running)
-            except (OSError, uncharted_saves.SaveError) as error:
-                self.slot_error(error)
-                self.slots_changed()
-                return
-        try:
-            uncharted_saves.create_backup(user, save['game'], kind='before-edit',
-                                          game=game_info(game_folder(s, s['start'])))
-            uncharted_saves.prune(uncharted_saves.backup_dir(user), backup_keep(s), kind='before-edit')
-            editor.open_editor(str(save['path']), game=save['game'], parent=self.root)
-        except Exception as error:  # the editor is a separate tool: report, keep the launcher running
-            self.messagebox.showerror(NAME, _('Could not open the save editor: {}').format(error))
-        if slotted:
-            try:
-                uncharted_slots.store_back(user, save['game'])
-            except (OSError, uncharted_saves.SaveError) as error:
-                self.messagebox.showerror(NAME, _('Could not store the save in its slot: {}').format(error))
-        self.save_details.clear()
-        self.slots_changed()
-
     def build_cheats(self):
-        f = self.page('cheats', _('Cheats'), _('Changes apply when the game starts.'))
+        f = self.page('cheats', _('Cheats'), _('Each cheat only affects its own game; changes apply when the game starts.'))
         for game, title, subtitle, _exe in GAMES:
             self.section(f, f'{title} · {subtitle}')
-            self.check(f, f'{game}_infinite_health', _('Infinite health'))
-            self.check(f, f'{game}_infinite_ammo', _('Infinite ammo'))
+            self.check(f, f'{game}_infinite_health', _('Infinite Health'))
+            self.check(f, f'{game}_infinite_ammo', _('Infinite Ammo'))
+            for cheat in SWITCH_CHEATS.get(game, ()):
+                self.check(f, f'{game}_{cheat}', _(SWITCH_CHEAT_TITLES[cheat]))
+            self.check(f, f'{game}_devmode', _("Developer mode: Naughty Dog's debug text; F11 Dev Menu, F8 Quick Menu"))
 
     def build_advanced(self):
-        f = self.page('advanced', _('Advanced'), '')
-        self.section(f, _('Launcher'), top=2)
+        f = self.page('advanced', _('Advanced'), _('Maintenance and options for testing.'))
+        self.section(f, _('Launcher language'), top=2)
         self.row(f, _('Interface language'),
                  self.choice(f, 'ui_language', uncharted_i18n.LANGUAGES, 24, self.change_ui_language),
-                 _('The game language is on the Game page.'))
+                 _('This changes only the launcher. The game language is selected on the Game page.'))
         self.check(f, 'close_on_play', _('Close the launcher when the game starts'))
         extra = self.ttk.Entry(f, textvariable=self.var('extra_env'), width=60)
-        self.row(f, _('Environment variables'), extra, _('NAME=value, space-separated.'))
+        self.row(f, _('Environment'), extra, _('Extra variables for the game, NAME=value separated by spaces.'))
+        self.section(f, _('Shader preparation'))
+        self.note(f, _("Each game's shaders are built once for your graphics card, so play does not stutter "
+                       'when it meets a new one. It happens on the first start, or here ahead of time.'), top=2)
+        self.row(f, _('When'), self.choice(self.target(f), 'shader_preparation', [
+            ('before', 'Before playing (recommended)'), ('background', 'In the background while playing'),
+            ('off', 'Off (shaders are built as the game meets them)')]),
+            _('In the background the game starts at once but stutters until it is done.'))
+        self.row(f, _('Speed'), self.choice(self.target(f), 'preparation_speed', [
+            ('all', 'All CPU cores (fastest)'), ('half', 'Half the cores (the PC stays responsive)')]))
+        self.check(f, 'prep_unknown_versions', _('Also prepare versions the port has no shader index for'),
+                   _("Other regions' releases of a known game version. The "
+                     'first start then reads all the game files (about 60 GB) once to find the shaders. This can '
+                     'take a very long time: leave it running, a progress bar shows how far it is.'))
+        self.var('prep_unknown_versions').trace_add('write', lambda *_a: self.update_prep_status())
+        card = self.target(f)
+        self.prep_status = self.tk.Label(card, text='', bg=CARD, fg=TEXT, font=self.font_ui, justify='left')
+        self.prep_status.grid(row=self.next_row(card), column=0, columnspan=2, sticky='w', pady=(12, 0))
+        holder = self.tk.Frame(card, bg=CARD)
+        holder.grid(row=self.next_row(card), column=0, columnspan=2, sticky='w', pady=(12, 0))
+        self.pill(holder, _('Prepare shaders now'), lambda: self.play(prepare=True)).pack(side='left')
+        self.pill(holder, _('Prepare again'), self.prepare_again).pack(side='left', padx=(8, 0))
+        # Beside the buttons, filled from the game's PREP lines while it prepares (no game window then).
+        self.prep_bar = self.ttk.Progressbar(holder, style='Gold.Horizontal.TProgressbar', maximum=100,
+                                             length=self.px(360))
+        self.var('start').trace_add('write', lambda *_a: self.update_prep_status())
+        self.update_prep_status()
         self.section(f, _('Shader cache'))
-        self.note(f, _('Only if graphics break after an update.'), top=2)
+        self.note(f, _('Compiled shaders are kept so the game does not stutter again. Clear the cache only '
+                       'when the picture is broken after an update.'), top=2)
         card = self.target(f)
         holder = self.tk.Frame(card, bg=CARD)
         holder.grid(row=self.next_row(card), column=0, columnspan=2, sticky='w', pady=(12, 0))
@@ -2613,14 +2359,38 @@ class Launcher:
         self.pill(holder, _('Open the saves folder'),
                   lambda: self.open_path(self.var('user_dir').get(), 'user_dir')).pack(side='left', padx=(8, 0))
         self.section(f, _('Updates'))
-        self.check(f, 'check_updates', _('Check for updates on launch'))
+        if UPDATES:
+            self.check(f, 'check_updates', _('Look for a new version when the launcher starts'))
         card = self.target(f)
         holder = self.tk.Frame(card, bg=CARD)
         holder.grid(row=self.next_row(card), column=0, columnspan=2, sticky='w', pady=(12, 0))
-        self.pill(holder, _('Check for updates'),
-                  lambda: threading.Thread(target=self.check_update, args=(True,), daemon=True).start()
-                  ).pack(side='left')
-        self.pill(holder, _('Releases page'), lambda: webbrowser.open(RELEASES_PAGE)).pack(side='left', padx=(8, 0))
+        if UPDATES:
+            self.pill(holder, _('Check for updates'),
+                      lambda: threading.Thread(target=self.check_update, args=(True,), daemon=True).start()
+                      ).pack(side='left')
+            self.pill(holder, _('Releases page'), lambda: webbrowser.open(RELEASES_PAGE)).pack(side='left', padx=(8, 0))
+            self.pill(holder, _("What's new"), self.show_notes).pack(side='left', padx=(8, 0))
+        else:
+            self.tk.Label(holder, text=_('This is an unofficial fork (version {}): it does not update '
+                                         "itself. Official releases are on SuperMedo's page; "
+                                         'installing one replaces this build.').format(VERSION),
+                          bg=CARD, fg=MUTED, font=self.font_ui_sm, wraplength=self.px(560),
+                          justify='left').pack(anchor='w')
+            self.pill(holder, _('Official releases'), lambda: webbrowser.open(RELEASES_PAGE)
+                      ).pack(anchor='w', pady=(8, 0))
+        self.section(f, _('Reset'))
+        self.note(f, _('Puts every display, controls, cheats, game and advanced option back to its default. The '
+                       'game folders, the saves folder, the console and launcher languages, the player name and '
+                       'the cover art stay as they are. Your saves are not touched.'), top=2)
+        card = self.target(f)
+        holder = self.tk.Frame(card, bg=CARD)
+        holder.grid(row=self.next_row(card), column=0, columnspan=2, sticky='w', pady=(12, 0))
+        self.pill(holder, _('Reset all settings'), self.ask_reset).pack(side='left')
+        self.reset_confirm = self.tk.Frame(holder, bg=CARD)
+        self.tk.Label(self.reset_confirm, text=_('Reset every setting to its default?'), bg=CARD, fg=GOLD,
+                      font=self.font_ui).pack(side='left')
+        self.pill(self.reset_confirm, _('Reset'), self.reset_all).pack(side='left', padx=(12, 0))
+        self.pill(self.reset_confirm, _('Cancel'), self.cancel_reset).pack(side='left', padx=(8, 0))
 
     def build_log(self):
         tk = self.tk
@@ -2634,7 +2404,7 @@ class Launcher:
         self.pill(head, _('Copy'), self.copy_log, background=SURFACE, padding=(16, 6)).pack(side='right')
         body = tk.Frame(shell, bg=SURFACE)
         body.pack(fill='both', expand=True, padx=self.px(26), pady=(0, self.px(8)))
-        self.log = tk.Text(body, bg=CARD, fg='#dccfb6', insertbackground=TEXT, font=('Cascadia Mono', 9), wrap='none',
+        self.log = tk.Text(body, bg=CARD, fg='#e3d6bd', insertbackground=TEXT, font=('Cascadia Mono', 9), wrap='none',
                            relief='flat', state='disabled', highlightbackground=LINE, highlightthickness=1,
                            padx=self.px(12), pady=self.px(10))
         bar = self.ttk.Scrollbar(body, orient='vertical', command=self.log.yview)
@@ -2658,19 +2428,27 @@ class Launcher:
         for key in self.cards:
             self.draw_card(key)
         if not info:
-            ready = _('Set the game folder on the Game page.')
+            ready = _('Choose the game folder (the one with eboot.bin) on the Game page.')
         else:
             missing = [title for key, title, _s, _e in GAMES if not self.available[key]]
-            ready = f"{info['title']}, {info['id']} {_('version')} {info['version']}"
+            ready = f"{info['title']} · {info['id']} · {_('version')} {info['version']}"
             if missing:
                 ready += '\n' + _('Not in this folder: ') + ', '.join(missing)
-            ready += '\n' + _('Double-click a cover to play.')
+            if unsupported_version(s, start):
+                ready += '\n' + _('Shader preparation is off for this copy of the game (version {}): the port '
+                                  'does not know where its shaders are yet.').format(info['version'])
+                if known_code_without_index(s, start):
+                    ready += ' ' + _('Advanced > Shader preparation can turn it on for this version.')
+            elif needs_index_scan(s, start) and not shaders_prepared(s, start):
+                ready += '\n' + _('No shader index ships for this copy ({}): the first shader preparation reads all '
+                                  'the game files once. This can take a very long time: leave it running, a '
+                                  'progress bar shows how far it is.').format(info['id'])
         self.ready.configure(text=ready)
+        self.update_prep_status()
         if not self.process:
             title = next(t for k, t, _s, _e in GAMES if k == start)
             self.status.configure(text=_('Ready: {}').format(title) if info else _('No game folder yet.'),
                                   fg=MUTED)
-        self.refresh_slot_choice()
         self.draw_hero()
 
     # ---- actions -----------------------------------------------------------------------------
@@ -2678,93 +2456,63 @@ class Launcher:
         """Save and rebuild every label as soon as the interface language changes."""
         global UI_LANGUAGE
         page = self.current_page or 'advanced'
-        self.collect()
+        self.save_settings()  # a locked settings file must not keep the old language on screen
         UI_LANGUAGE = uncharted_i18n.language_code(self.app['ui_language'])
+        self.rebuild(page)
+
+    def ask_reset(self):
+        """Reset all settings, step one: the confirmation line beside the button."""
+        self.reset_confirm.pack(side='left', padx=(self.px(16), 0))
+
+    def cancel_reset(self):
+        self.reset_confirm.pack_forget()
+
+    def reset_all(self):
+        """Reset all settings, step two: every option back to its default (reset_settings keeps the folders,
+        the languages, the player name and the cover art), saved, and the pages built again."""
+        new = reset_settings(self.current())
+        self.app.clear()
+        self.app.update(new)
+        self.vars = {}
+        self.pad_vars = None  # (collect must not write the old controller buttons back)
+        self.save_settings()
+        self.rebuild('advanced')
+        self.status.configure(text=_('All settings are back to their defaults.'), fg=GOLD)
+
+    def rebuild(self, page):
+        """Every page built again from the settings (a new interface language, a reset)."""
         for child in self.root.winfo_children():
             child.destroy()
+        # The rebuild drops the widgets these point at: a kept update_box hid the offer and made
+        # "Check for updates" do nothing until a restart; the new hide box needs its trace again.
         self.vars = {}
+        self.update_box = self.notes_window = None
+        self.notes_hide_traced = False
         self.build()
         self.show(page)
         self.refresh()
+        if self.update_offer:
+            self.offer_update(*self.update_offer)
         if self.process:
             self.play_button.configure(state='disabled')
             self.stop_button.configure(state='normal')
-
-    def configure_art(self):
-        import uncharted_art
-        uncharted_art.set_download_dir(DATA_DIR / 'art')
-        uncharted_art.set_custom_art({
-            'collection_banner.jpg': self.app.get('art_banner', ''),
-            'u1.jpg': self.app.get('art_u1', ''),
-            'u2.jpg': self.app.get('art_u2', ''),
-            'u3.jpg': self.app.get('art_u3', ''),
-        }, {
-            'collection_banner.jpg': self.app.get('art_crops', {}).get('banner', {}),
-            'u1.jpg': self.app.get('art_crops', {}).get('u1', {}),
-            'u2.jpg': self.app.get('art_crops', {}).get('u2', {}),
-            'u3.jpg': self.app.get('art_crops', {}).get('u3', {}),
-        })
-
-    def quick_art(self, key, crop_key, path):
-        """Open a dropped image in the same crop editor used by click selection."""
-        try:
-            from PIL import Image
-            with Image.open(path) as image:
-                image.verify()
-        except (OSError, ValueError) as error:
-            self.messagebox.showerror(NAME, _('This image could not be opened: {}').format(error))
-            return
-        size = (1600, 450) if key == 'art_banner' else (600, 900)
-        title = _('Collection banner') if key == 'art_banner' else _('Change image')
-        self.edit_launcher_art(key, title, size, crop_key, str(Path(path)))
-
-    def download_art(self):
-        """Fetch the cover art that is missing (the launcher ships none); runs in a thread."""
-        try:
-            import uncharted_art
-            if uncharted_art.download_missing_art():
-                self.ui_calls.put(self.art_downloaded)
-        except Exception:  # the painted scenes stay; the next start tries again
-            pass
-
-    def download_dlss(self):
-        """NVIDIA's DLSS DLLs are not in the package: fetch them on a GeForce RTX card (a thread)."""
-        try:
-            probe = controller_probe_path()
-            if probe is None:
-                return
-            lines = []
-            uncharted_dlss.download_dlss_runtime(probe.parent, DATA_DIR / 'dlss', log=lines.append)
-            for line in lines:
-                self.ui_calls.put(lambda text=line: self.append(text + chr(10)))
-        except Exception:  # DLSS stays unavailable; the next start tries again
-            pass
-
-    def art_downloaded(self):
-        """New cover files arrived: reload them and repaint the cards and the banner."""
-        import uncharted_art
-        uncharted_art.clear_art_cache()
-        self.banner_key = self.banner_scaled = None
-        self.card_images = {}
-        self.refresh()
-
-    def change_art(self):
-        """Apply local artwork immediately while keeping the original as fallback."""
-        self.collect()
-        self.configure_art()
-        self.banner_key = self.banner_scaled = None
-        self.card_images = {}
-        self.refresh()
+            if self.preparing:
+                self.prep_bar.pack(side='left', padx=(self.px(28), 0))
+                self.prep_status.configure(text=_('Preparing shaders…'), fg=GOLD)
+            self.status.configure(text=_('The game is running.') if self.entered
+                                  else _('Preparing shaders…') if self.preparing
+                                  else _('Preparing the game; it opens in its own window…'), fg=GOLD)
+        self.detect_controller()
 
     def collect(self):
         for key, v in self.vars.items():
             self.app[key] = v.get()
         if getattr(self, 'pad_vars', None):
             self.app['pad_bindings'] = {a: v.get() for a, v in self.pad_vars.items()}
-        atomic_write_text(CONFIG_FILE, json.dumps(self.app, indent=2) + '\n')
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        write_atomic(CONFIG_FILE, json.dumps(self.app, indent=2) + '\n')
         try:
             set_ini('show_fps', '1' if self.app['show_fps'] else '0')
-            set_ini('gyro_aim', '1' if self.app['aim_raw'] else '0')
         except OSError:
             pass
 
@@ -2791,7 +2539,7 @@ class Launcher:
                                         errors='replace', timeout=5, env=controller_probe_environment(probe),
                                         creationflags=NO_WINDOW)
                 if result.returncode:
-                    raise OSError(result.stderr.strip() or _('controller check failed'))
+                    raise OSError(result.stderr.strip() or _('controller probe failed'))
                 info, error = parse_controller_probe(result.stdout), ''
             except (OSError, subprocess.TimeoutExpired) as failure:
                 info, error = None, str(failure)
@@ -2816,16 +2564,54 @@ class Launcher:
         self.controller_name.configure(text=info['name'] or _('Game controller'))
         self.controller_test_button.configure(state='normal' if info['rumble'] else 'disabled')
         if not info['rumble']:
-            status = _('Connected, no vibration')
+            status = _('Connected · Vibration not supported')
         elif test:
-            status = _('Connected, vibration test done') if info['tested'] \
-                else _('Connected, vibration test failed')
+            status = _('Connected · Vibration test completed') if info['tested'] \
+                else _('Connected · Vibration test failed')
         else:
-            status = _('Connected, vibration works')
+            status = _('Connected · Vibration supported')
         self.controller_status.configure(text=status)
 
-    def play(self):
+    def update_prep_status(self):
+        """The Shader preparation line for the selected game."""
+        if not getattr(self, 'prep_status', None) or self.preparing:
+            return
+        s = self.current()
+        title = next(t for k, t, _s, _e in GAMES if k == s['start'])
+        prepared = shaders_prepared(s, s['start'])
+        version = unsupported_version(s, s['start'])
+        if version:
+            text, colour = _('{}: off for this game version ({}).').format(title, version), MUTED
+        elif prepared is None:
+            text, colour = _('{}: no shader list for this game yet.').format(title), MUTED
+        elif prepared:
+            text, colour = _('{}: shaders prepared.').format(title), GOLD
+        else:
+            text, colour = _('{}: not prepared yet (a few minutes, once).').format(title), TEXT
+        self.prep_status.configure(text=text, fg=colour)
+
+    def prepare_again(self):
+        """Forget the selected game's preparation and prepare it now."""
         if self.process:
+            return
+        s = self.current()
+        lists = shader_list(s['start'])
+        if not lists:
+            return
+        for folder in shader_cache_dirs(s, s['start']):
+            (folder / f'prepared_{lists[0].stem}').unlink(missing_ok=True)
+        self.play(prepare=True)
+
+    def play(self, prepare=False):
+        if self.process:
+            return
+        if prepare and not shader_list(self.current()['start']):
+            self.messagebox.showinfo(NAME, _('There is no shader list for this game yet.'))
+            return
+        version = unsupported_version(self.current(), self.current()['start'])
+        if prepare and version:
+            self.messagebox.showinfo(NAME, _('Shader preparation is not available for this copy of the game '
+                                             '(version {}).').format(version))
             return
         self.collect()
         folder = game_folder(self.app, self.app['start'])
@@ -2837,116 +2623,163 @@ class Launcher:
             self.messagebox.showerror(NAME, _('This game is not in the chosen folder.'))
             return
         self.set_log('')
-        try:
-            made = backup_before_launch(self.app)
-            if made:
-                self.append(_('Automatic backup: {}').format(made) + '\n')
-        except Exception as error:  # a failed backup must not keep the game from starting
-            self.append(_('Automatic backup failed: {}').format(error) + '\n')
-        try:
-            placed = prepare_slots(self.app)
-            self.app['save_slots'] = dict(placed)
-            for game in sorted(placed.swapped):
-                self.append(f'Save slot swapped in: {game} {placed[game]}\n')
-            self.collect()
-        except (OSError, uncharted_saves.SaveError) as error:  # never start on the wrong save
-            self.slot_error(error)
-            self.refresh()
-            return
-        try:
-            env = game_environment(self.app)
-        except OSError as error:
-            self.messagebox.showerror(
-                NAME, _('Could not save the input configuration: {}').format(error))
-            return
+        env = game_environment(self.app)
+        if prepare:
+            # No window and no game (BB_PREPARE_ONLY): the progress comes back as PREP lines for the bar.
+            env['BB_PREPARE_ONLY'] = '1'
+            env.setdefault('BB_VARIANT_SHIP', str(shader_list(self.app['start'])[0]))
+        # The launcher closing itself after the start (close_on_play): the game writes its log file
+        # itself. Through a pipe nobody read once the launcher was gone, the scripts' next print
+        # (a game switch in the collection menu, an in-game restart) failed and the next game
+        # never started (review 2026-11-01).
+        closing = bool(self.app.get('close_on_play')) and not prepare
+        output, log = subprocess.PIPE, None
+        if closing:
+            try:
+                log = open_run_log(Path(self.app.get('user_dir') or DATA_DIR / 'user'))
+                log.write(log_header(self.app))
+                log.flush()
+                output = log
+            except OSError:
+                output = subprocess.DEVNULL
         try:
             self.process = subprocess.Popen(run_command(), cwd=PORT_DIR, env=env,
-                                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                            stdin=subprocess.DEVNULL, stdout=output,
                                             stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
         except OSError as error:
             self.append(_('Could not start: {}').format(error) + '\n')
             self.process = None
             return
+        finally:
+            if log:
+                log.close()  # the game has its own handle
         self.job = GameJob(self.process)
         self.entered, self.last_problem, self.stopping = False, '', False
-        threading.Thread(target=self.read_output, args=(self.process,), daemon=True).start()
+        if not closing:
+            self.reader = threading.Thread(target=self.read_output, args=(self.process,), daemon=True)
+            self.reader.start()
         self.play_button.configure(state='disabled')
         self.stop_button.configure(state='normal')
         self.controller_refresh_button.configure(state='disabled')
         self.controller_test_button.configure(state='disabled')
-        self.status.configure(text=_('Starting the game…'), fg=GOLD)
-        if self.app.get('close_on_play'):
+        self.preparing = prepare
+        if prepare:
+            self.prep_bar['value'] = 0
+            self.prep_bar.pack(side='left', padx=(self.px(28), 0))
+            self.prep_status.configure(text=_('Preparing shaders…'), fg=GOLD)
+        self.status.configure(text=_('Preparing shaders…') if prepare
+                              else _('Preparing the game; it opens in its own window…'), fg=GOLD)
+        if closing:
             self.root.after(5000, self.root.destroy)
 
     def read_output(self, process):
         """Helper thread: the game's output to the Log page and to <saves folder>/last_run.log."""
         log = None
+        header = log_header(self.app)
+        self.output.put(header)  # also on the Log page: copied logs name the build too
         try:
             log_dir = Path(self.app.get('user_dir') or DATA_DIR / 'user')
             log = open_run_log(log_dir)
+            log.write(header)
         except OSError:
             pass
         for raw in iter(process.stdout.readline, b''):
             text = raw.decode('utf-8', errors='replace')
-            self.output.put(text)
-            if log:
+            if not self.closed:  # nobody shows it once the window is closed (close())
+                self.output.put(text)
+            # PREP lines (4 a second while shaders are prepared) feed the bar, not the log file.
+            if log and not text.startswith('PREP '):
                 log.write(text.replace('\r\n', '\n'))
         if log:
             log.close()
         self.output.put((process.wait(),))
 
     def drain_output(self):
+        # One failing call (a widget a language change destroyed: TclError) must not stop this
+        # pump, or the game's output and exit are never handled again.
+        try:
+            self.drain_once()
+        except Exception as failure:  # noqa: BLE001
+            print(f'launcher: {failure!r}', file=sys.stderr)
+        self.root.after(100, self.drain_output)
+
+    def drain_once(self):
         while not self.ui_calls.empty():
-            self.ui_calls.get_nowait()()
+            try:
+                self.ui_calls.get_nowait()()
+            except Exception as failure:  # noqa: BLE001
+                print(f'launcher: {failure!r}', file=sys.stderr)
         try:
             for _i in range(500):
                 item = self.output.get_nowait()
                 if isinstance(item, tuple):
                     code = item[0]
-                    self.append(_('\nThe game closed (code {}).\n').format(code))
+                    self.append(_('\n— the game exited (code {}) —\n').format(code))
                     self.process = None
-                    for _game, error in uncharted_slots.store_back_all(saves_user_dir(self.app)).items():
-                        self.append(_('Could not store the save in its slot: {}').format(error) + '\n')
                     if self.job:
                         self.job.close()
                     self.play_button.configure(state='normal')
                     self.stop_button.configure(state='disabled')
+                    prepared, self.preparing = self.preparing, False
+                    if prepared:
+                        self.prep_bar.pack_forget()
                     self.refresh()
-                    if self.current_page == 'saves':
-                        self.render_saves()
                     self.detect_controller()
+                    if prepared and code == 0 and not self.stopping:
+                        self.status.configure(text=_('Shaders prepared.'), fg=GOLD)
+                    elif prepared and self.stopping:
+                        self.status.configure(text=_('Preparation stopped; it continues next time.'), fg=MUTED)
                     # It failed to start or crashed (not Stop, not closing the window): say why.
-                    if not self.stopping and (code != 0 or not self.entered):
+                    elif not self.stopping and (code != 0 or not self.entered):
                         reason = self.last_problem or _('see the Log page')
                         self.status.configure(text=_('The game stopped: {}').format(reason[:110]),
                                               fg='#e07a4f')
                         self.show('log')
+                elif item.startswith('PREP '):
+                    self.show_preparation(item)
                 else:
                     stripped = item.strip()
-                    self.last_problem = select_run_problem(self.last_problem, stripped)
+                    if stripped.startswith(('STOP:', 'ERROR', 'GPU crash: the', 'Fault:')) or \
+                            ('failed' in stripped and not stripped.startswith('GPU [')) or \
+                            stripped.startswith(('No eboot.bin', 'No big', 'Set BB_GAME_DIR', 'bb-probe.exe not found')):
+                        if not self.last_problem or stripped.startswith(('STOP:', 'GPU crash')):
+                            self.last_problem = stripped
                     if 'Entering original x86-64 code' in item:
                         self.entered = True
                         self.status.configure(text=_('The game is running.'), fg=GOLD)
                     elif item.startswith('Switching to '):
-                        self.status.configure(text=_('Starting the next game…'), fg=GOLD)
+                        self.status.configure(text=_('Starting the next game of the collection…'), fg=GOLD)
                     self.append(item)
         except queue.Empty:
             pass
-        self.root.after(100, self.drain_output)
+
+    def show_preparation(self, line):
+        """A 'PREP <percent> <done> <total> <step>|<time left>' line from the game into the bar and status."""
+        head, _bar, left = line.rstrip('\r\n').partition('|')
+        try:
+            percent, done, total, step = (int(v) for v in head.split()[1:5])
+        except ValueError:
+            return
+        self.prep_bar['value'] = percent
+        steps = {0: _('Starting…'), 1: _('Step 1 of 2: reading the shaders'),
+                 2: _('Step 2 of 2: compiling them for your graphics card'), 3: _('Finishing…'),
+                 4: _('Saving the prepared shaders'),
+                 5: _('Step 1 of 2: finding the shaders in your game files (only this once)')}
+        text = f'{steps.get(step, "")}   {percent} %'
+        if step == 5 and total:
+            text += f'   ({done / 1024:.1f} / {total / 1024:.1f} GB)'  # the scan counts MiB
+        elif step in (1, 2, 4) and total:
+            text += f'   ({done} / {total})'
+        if left.strip():
+            text += f' · {left.strip()}'
+        self.prep_status.configure(text=text, fg=GOLD)
+        self.status.configure(text=_('Preparing shaders: {} %').format(percent) +
+                              (f' · {left.strip()}' if left.strip() else ''), fg=GOLD)
 
     def stop(self):
-        if not self.process:
-            return
-        self.stop_button.configure(state='disabled')
-        try:
-            if not self.job or not self.job.terminate():
-                terminate_process_tree(self.process)
-        except (OSError, subprocess.SubprocessError) as error:
-            self.stop_button.configure(state='normal')
-            self.messagebox.showerror(NAME, _('Could not stop the game: {}').format(error))
-            return
-        self.stopping = True
-        self.status.configure(text=_('Stopping the game…'), fg=GOLD)
+        if self.job:
+            self.stopping = True
+            self.job.terminate()
 
     def append(self, text):
         self.log.configure(state='normal')
@@ -2975,11 +2808,112 @@ class Launcher:
             path.mkdir(parents=True, exist_ok=True)
         os.startfile(str(path))
 
+    # ---- release notes -------------------------------------------------------------------------
+    def show_notes(self, notes=None, title=None):
+        """Release notes in a window of their own: the notes' Markdown drawn simply (headings, bold, bullets,
+        code); notes = [(version, text)], by default the ones this copy carries."""
+        notes = release_notes() if notes is None else notes
+        if not notes:
+            webbrowser.open(RELEASES_PAGE)
+            return
+        tk = self.tk
+        if getattr(self, 'notes_window', None) and self.notes_window.winfo_exists():
+            self.notes_window.destroy()
+        win = tk.Toplevel(self.root)
+        self.notes_window = win
+        win.title(title or _("What's new"))
+        win.configure(bg=BG)
+        win.geometry(f'{self.px(760)}x{self.px(680)}')
+        win.transient(self.root)
+        body = tk.Frame(win, bg=BG)
+        body.pack(fill='both', expand=True, padx=self.px(16), pady=(self.px(16), self.px(10)))
+        bar = tk.Scrollbar(body)
+        bar.pack(side='right', fill='y')
+        view = tk.Text(body, wrap='word', bg=CARD, fg=TEXT, relief='flat', highlightthickness=0, cursor='arrow',
+                       padx=self.px(18), pady=self.px(14), font=self.font_ui, spacing1=self.px(2),
+                       spacing3=self.px(2), yscrollcommand=bar.set)
+        view.pack(side='left', fill='both', expand=True)
+        bar.configure(command=view.yview)
+        indent, step = self.px(10), self.px(18)
+        view.tag_configure('version', foreground=GOLD, font=self.font_brand_lg, spacing1=self.px(6),
+                           spacing3=self.px(8))
+        view.tag_configure('heading', foreground=GOLD, font=self.font_brand_md, spacing1=self.px(12),
+                           spacing3=self.px(4))
+        view.tag_configure('bold', font=(self.font_ui[0], self.font_ui[1], 'bold'))
+        view.tag_configure('code', font=('Consolas', self.font_ui[1]), foreground=MUTED)
+        view.tag_configure('bullet', lmargin1=indent, lmargin2=indent + step)
+        view.tag_configure('bullet2', lmargin1=indent + step, lmargin2=indent + 2 * step)
+        view.tag_configure('note', foreground=MUTED, font=self.font_ui_sm)
+
+        def inline(line, tags):
+            line = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', line)  # a link: its text
+            for part in re.split(r'(\*\*[^*]+\*\*|`[^`]+`)', line):
+                if len(part) > 4 and part.startswith('**') and part.endswith('**'):
+                    view.insert('end', part[2:-2], tags + ('bold',))
+                elif len(part) > 2 and part.startswith('`') and part.endswith('`'):
+                    view.insert('end', part[1:-1], tags + ('code',))
+                elif part:
+                    view.insert('end', part, tags)
+
+        for i, (version, markdown) in enumerate(notes):
+            view.insert('end', _('Version {}').format(version) + '\n', ('version',))
+            lines = markdown.splitlines()
+            for n, raw in enumerate(lines):
+                line = raw.rstrip()
+                if not line.strip():
+                    view.insert('end', '\n')
+                    continue
+                if line.lstrip().startswith('#'):
+                    view.insert('end', line.lstrip().lstrip('#').strip() + '\n', ('heading',))
+                    continue
+                bullet = re.match(r'^(\s*)[-*] (.*)$', line)
+                if bullet:
+                    level = 'bullet2' if len(bullet.group(1)) >= 2 else 'bullet'
+                    view.insert('end', '\u2022  ' if level == 'bullet' else '\u2013  ', (level,))
+                    inline(bullet.group(2).replace('\u21b3 ', ''), (level,))
+                    view.insert('end', '\n', (level,))
+                    continue
+                # A paragraph under a bullet (indented) keeps the bullet's margin; the first lines (fork note,
+                # installing) are smaller.
+                tags = ('bullet2',) if raw.startswith('  ') else (('note',) if n < 4 else ())
+                inline(line.strip(), tags)
+                view.insert('end', '\n', tags)
+            if i + 1 < len(notes):
+                view.insert('end', '\n')
+        view.configure(state='disabled')
+        buttons = tk.Frame(win, bg=BG)
+        buttons.pack(fill='x', padx=self.px(16), pady=(0, self.px(14)))
+        self.pill(buttons, _('Close'), win.destroy, kind='primary').pack(side='right')
+        self.pill(buttons, _('Releases page'), lambda: webbrowser.open(RELEASES_PAGE)).pack(side='right',
+                                                                                          padx=(0, 8))
+        # Don't show this after updates: the window then only opens from the version line or Advanced.
+        hide = self.var('notes_hide_after_update')
+        self.toggle(buttons, hide, background=BG).pack(side='left')
+        label = tk.Label(buttons, text=_("Don't show this after updates"), bg=BG, fg=MUTED, font=self.font_ui,
+                         cursor='hand2')
+        label.pack(side='left', padx=(self.px(10), 0))
+        label.bind('<Button-1>', lambda _e: hide.set(not hide.get()))
+        if not getattr(self, 'notes_hide_traced', False):
+            hide.trace_add('write', lambda *_a: self.save_settings())
+            self.notes_hide_traced = True
+        win.focus_set()
+
+    def show_new_notes(self):
+        """Once per version (the first start after an update or install): this version's notes."""
+        self.app['notes_seen'] = VERSION
+        try:
+            self.collect()
+        except OSError:
+            pass
+        current = [n for n in release_notes(1) if version_tuple(n[0]) == version_tuple(VERSION)]
+        if current:
+            self.show_notes(current)
+
     # ---- updates -------------------------------------------------------------------------------
     def check_update(self, manual=False):
         """Helper thread: asks GitHub for the newest release and offers it when it is newer."""
         try:
-            version, url, digest, page = latest_release()
+            version, url, page, body = latest_release()
         except (OSError, ValueError, KeyError) as failure:
             if manual:
                 self.ui_calls.put(lambda error=failure: self.messagebox.showerror(
@@ -2988,34 +2922,40 @@ class Launcher:
 
         def show():
             if version_tuple(version) > version_tuple(VERSION):
-                self.offer_update(version, url, digest, page)
+                self.offer_update(version, url, page, body)
             elif manual:
                 self.messagebox.showinfo(NAME, _('You have the latest version ({}).').format(VERSION))
         self.ui_calls.put(show)
 
-    def offer_update(self, version, url, digest, page):
-        if self.update_box:
+    def offer_update(self, version, url, page, body=''):
+        if self.update_box and self.update_box.winfo_exists():
             return
+        self.update_offer = (version, url, page, body)
         tk = self.tk
         text = _('Version {} is available.').format(version)
+        if self.updating and self.update_text:
+            text = self.update_text  # a download running through a language change
         box = tk.Frame(self.side, bg=CARD, highlightthickness=1, highlightbackground=GOLD_DIM)
         self.update_label = tk.Label(box, text=text, bg=CARD, fg=GOLD, font=self.font_ui_md,
                                      wraplength=self.px(190), justify='left')
         self.update_label.pack(anchor='w', padx=12, pady=(10, 8))
         buttons = tk.Frame(box, bg=CARD)
         buttons.pack(anchor='w', padx=12, pady=(0, 12))
-        self.update_button = self.pill(buttons, _('Update'),
-                                       lambda: self.install_update(version, url, digest, page),
+        self.update_button = self.pill(buttons, _('Update'), lambda: self.install_update(version, url, page),
                                        kind='primary', padding=(14, 6))
         self.update_button.pack(side='left')
-        self.pill(buttons, _("What's new"), lambda: webbrowser.open(page), padding=(12, 6)).pack(
+        if self.updating:
+            self.update_button.configure(state='disabled')
+        self.pill(buttons, _("What's new"),
+                  lambda: self.show_notes([(version, body)]) if body else webbrowser.open(page),
+                  padding=(12, 6)).pack(
             side='left', padx=(6, 0))
         box.pack(fill='x', padx=18, pady=(0, 14), before=self.side_note)
         self.update_box = box
         if not self.process:
-            self.status.configure(text=text, fg=GOLD)
+            self.status.configure(text=_('Version {} is available.').format(version), fg=GOLD)
 
-    def install_update(self, version, url, digest, page):
+    def install_update(self, version, url, page):
         if self.process:
             self.messagebox.showinfo(NAME, _('Close the game before updating.'))
             return
@@ -3023,22 +2963,33 @@ class Launcher:
             webbrowser.open(page)
             return
         if not self.messagebox.askyesno(NAME, _(
-                'Install version {} now? The launcher will restart.').format(version)):
+                'Install version {} now? The launcher closes, installs it and opens again. Saves and settings '
+                'are kept.').format(version)):
             return
         self.update_button.configure(state='disabled')
+        self.updating = True
 
         def progress(percent):
-            self.update_label.configure(text=_('Downloading version {}… {}%').format(version, percent))
+            self.update_text = _('Downloading version {}… {}%').format(version, percent)
+            self.update_label.configure(text=self.update_text)
 
         def work():
             try:
                 shutil.rmtree(UPDATE_DIR, ignore_errors=True)
                 UPDATE_DIR.mkdir(parents=True, exist_ok=True)
                 archive = UPDATE_DIR / 'update.zip'
-                download_update(url, digest, archive,
-                                lambda percent: self.ui_calls.put(lambda p=percent: progress(p)))
+                request = urllib.request.Request(url, headers={'User-Agent': 'uncharted-launcher'})
+                with urllib.request.urlopen(request, timeout=60) as response, open(archive, 'wb') as out:
+                    total, done, shown = int(response.headers.get('Content-Length') or 0), 0, -1
+                    while chunk := response.read(1 << 20):
+                        out.write(chunk)
+                        done += len(chunk)
+                        percent = done * 100 // total if total else 0
+                        if percent != shown:
+                            shown = percent
+                            self.ui_calls.put(lambda p=percent: progress(p))
                 with zipfile.ZipFile(archive) as package:
-                    extract_update(package, UPDATE_DIR / 'new')
+                    package.extractall(UPDATE_DIR / 'new')
                 archive.unlink()
                 new = next((p.parent for p in (UPDATE_DIR / 'new').rglob('Uncharted.exe')), None)
                 if not new:
@@ -3047,8 +2998,9 @@ class Launcher:
                 subprocess.Popen([str(new / 'Uncharted.exe'), '--install-update', str(PORT_DIR), str(os.getpid())],
                                  cwd=str(new), stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
                 self.ui_calls.put(self.close)
-            except (OSError, ValueError, zipfile.BadZipFile) as failure:
+            except (OSError, zipfile.BadZipFile) as failure:
                 def failed(error=failure):
+                    self.updating, self.update_text = False, None
                     self.update_button.configure(state='normal')
                     self.update_label.configure(text=_('Version {} is available.').format(version))
                     self.messagebox.showerror(NAME, _('Update failed: {}').format(error))
@@ -3058,115 +3010,21 @@ class Launcher:
     def clear_cache(self):
         if self.process:
             return
-        cache = Path(self.app['user_dir'] or DATA_DIR / 'user') / 'cache'
-        try:
-            shutil.rmtree(cache)
-        except FileNotFoundError:
-            pass
-        except OSError as error:
-            self.messagebox.showerror(NAME, _('Could not clear the shader cache: {}').format(error))
-            return
-        self.messagebox.showinfo(NAME, _('Shader cache cleared. Expect stutter on the next launch.'))
+        shutil.rmtree(DATA_DIR / 'user' / 'cache', ignore_errors=True)
+        self.messagebox.showinfo(NAME, _('Shader cache cleared. The next start stutters for a while as it is rebuilt.'))
 
     def shortcut(self):
-        """Configure the collection shortcut where the action happens."""
-        from PIL import Image, ImageTk
-
-        window = self.tk.Toplevel(self.root)
-        window.title(_('Desktop shortcut'))
-        window.configure(bg=PANEL)
-        window.transient(self.root)
-        window.grab_set()
-        window.resizable(False, False)
-        shell = self.tk.Frame(window, bg=PANEL)
-        shell.pack(padx=self.px(24), pady=self.px(22))
-        self.tk.Label(shell, text=_('Desktop shortcut'), bg=PANEL, fg=TEXT,
-                      font=self.font_title).grid(row=0, column=0, columnspan=2, sticky='w')
-        self.tk.Label(shell, text=_('Shortcut name'), bg=PANEL, fg=TEXT,
-                      font=self.font_ui).grid(row=1, column=0, sticky='w', pady=(18, 4))
-        name = self.tk.StringVar(value=self.app.get('shortcut_name', APP_DEFAULTS['shortcut_name']))
-        self.ttk.Entry(shell, textvariable=name, width=48).grid(row=2, column=0, columnspan=2, sticky='ew')
-        self.tk.Label(shell, text=_('Shortcut icon'), bg=PANEL, fg=TEXT,
-                      font=self.font_ui).grid(row=3, column=0, sticky='w', pady=(16, 4))
-        icon = self.tk.StringVar(value=self.app.get('shortcut_icon', ''))
-        preview = self.tk.Canvas(shell, width=self.px(112), height=self.px(112), bg=BG,
-                                 highlightthickness=2, highlightbackground=GOLD_DIM, cursor='hand2')
-        preview.grid(row=4, column=0, sticky='w')
-        photo = {'image': None}
-
-        def draw_icon(*_args):
-            preview.delete('all')
-            try:
-                with Image.open(icon.get()) as source:
-                    image = source.convert('RGBA')
-                    image.thumbnail((self.px(96), self.px(96)), Image.LANCZOS)
-                photo['image'] = ImageTk.PhotoImage(image)
-                preview.create_image(self.px(56), self.px(56), image=photo['image'])
-            except (OSError, ValueError, self.tk.TclError):
-                photo['image'] = None
-                preview.create_text(self.px(56), self.px(56), text=_('Original icon'), fill=MUTED,
-                                    font=self.font_ui_sm, width=self.px(86))
-
-        def choose_icon(candidate=''):
-            chosen = candidate or self.image_path(_('Shortcut icon'), icon.get())
-            if chosen:
-                try:
-                    with Image.open(chosen) as image:
-                        image.verify()
-                except (OSError, ValueError) as error:
-                    self.messagebox.showerror(NAME, _('This image could not be opened: {}').format(error))
-                    return
-                icon.set(chosen)
-
-        actions = self.tk.Frame(shell, bg=PANEL)
-        actions.grid(row=4, column=1, sticky='w', padx=(16, 0))
-        self.pill(actions, _('Choose image'), choose_icon, background=PANEL).pack(anchor='w')
-        self.pill(actions, _('Restore'), lambda: icon.set(''), kind='ghost', background=PANEL).pack(
-            anchor='w', pady=(6, 0))
-        buttons = self.tk.Frame(shell, bg=PANEL)
-        buttons.grid(row=5, column=0, columnspan=2, sticky='ew', pady=(18, 0))
-        self.pill(buttons, _('Cancel'), window.destroy, kind='ghost', background=PANEL).pack(side='right')
-
-        def create():
-            self.app['shortcut_name'] = name.get().strip() or APP_DEFAULTS['shortcut_name']
-            self.app['shortcut_icon'] = icon.get()
-            self.collect()
-            window.destroy()
-            self.create_shortcut()
-
-        self.pill(buttons, _('Create shortcut'), create, kind='primary', background=PANEL).pack(
-            side='right', padx=(0, 6))
-        preview.bind('<Button-1>', lambda _event: choose_icon())
-        self.enable_image_drop(preview, choose_icon)
-        icon.trace_add('write', draw_icon)
-        draw_icon()
-        window.bind('<Escape>', lambda _event: window.destroy())
-
-    def create_shortcut(self):
-        """Create the configured .lnk on the desktop."""
+        """Uncharted.lnk on the desktop."""
         if FROZEN:
             target, arguments, icon = sys.executable, '', f'{sys.executable},0'
         else:
             pythonw = Path(sys.executable).with_name('pythonw.exe')
             target = str(pythonw if pythonw.exists() else sys.executable)
             arguments, icon = Path(__file__).resolve(), PORT_DIR / 'launcher' / 'uncharted.ico'
-        custom_icon = self.app.get('shortcut_icon', '')
-        if custom_icon:
-            try:
-                from PIL import Image
-                CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-                icon = CONFIG_DIR / 'custom-shortcut.ico'
-                with Image.open(custom_icon) as image:
-                    image.convert('RGBA').save(icon, sizes=[(16, 16), (32, 32), (48, 48), (256, 256)])
-            except OSError as error:
-                self.messagebox.showerror(NAME, _('This image could not be opened: {}').format(error))
-                return
-        name = re.sub(r'[<>:"/\\|?*]', '', self.app.get('shortcut_name', '')).strip() or 'Uncharted'
-        ps = lambda value: "'" + str(value).replace("'", "''") + "'"
-        script = ('$desktop=[Environment]::GetFolderPath("Desktop");'
-                  f'$s=(New-Object -ComObject WScript.Shell).CreateShortcut($desktop+{ps(chr(92) + name + ".lnk")});'
-                  f'$s.TargetPath={ps(target)};$s.WorkingDirectory={ps(PORT_DIR)};$s.IconLocation={ps(icon)};'
-                  + (f'$s.Arguments={ps(chr(34) + str(arguments) + chr(34))};' if arguments else '') + '$s.Save()')
+        script = ('$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath("Desktop")'
+                  '+"\\Uncharted.lnk");'
+                  f'$s.TargetPath="{target}";$s.WorkingDirectory="{PORT_DIR}";$s.IconLocation="{icon}";'
+                  + (f"$s.Arguments='\"{arguments}\"';" if arguments else '') + '$s.Save()')
         result = subprocess.run(['powershell', '-NoProfile', '-Command', script], capture_output=True,
                                 creationflags=NO_WINDOW)
         if result.returncode == 0:
@@ -3175,102 +3033,12 @@ class Launcher:
             self.messagebox.showerror(NAME, result.stderr.decode(errors='replace')[:400])
 
     def add_to_steam(self):
-        """Preview the collection art before writing the non-Steam shortcut."""
-        from PIL import Image, ImageTk
-        import uncharted_art
-
-        window = self.tk.Toplevel(self.root)
-        window.title(_('Add to Steam'))
-        window.configure(bg=PANEL)
-        window.transient(self.root)
-        window.grab_set()
-        window.resizable(False, False)
-        shell = self.tk.Frame(window, bg=PANEL)
-        shell.pack(padx=self.px(24), pady=self.px(22))
-        self.tk.Label(shell, text=_('Add to Steam'), bg=PANEL, fg=TEXT,
-                      font=self.font_title).grid(row=0, column=0, columnspan=3, sticky='w')
-        self.tk.Label(shell, text=_('Choose one image, then adjust the crop of each Steam picture.'), bg=PANEL,
-                      fg=MUTED, font=self.font_ui).grid(row=1, column=0, columnspan=3, sticky='w', pady=(2, 14))
-        formats = [('portrait', _('Portrait'), (600, 900), (150, 225)),
-                   ('header', _('Header'), (920, 430), (230, 108)),
-                   ('hero', _('Hero'), (1920, 620), (300, 97))]
-        previews = {}
-        photos = {}
-        selected = {'path': self.app.get('steam_art', ''),
-                    'crops': {name: dict(self.app.get('art_crops', {}).get(f'steam_{name}', {}))
-                              for name, _label, _size, _preview in formats}}
-
-        def redraw():
-            for column, (name, label, size, preview_size) in enumerate(formats):
-                canvas = previews[name]
-                canvas.delete('all')
-                try:
-                    with Image.open(selected['path']) as source:
-                        image = uncharted_art.crop_image(
-                            source.convert('RGB'), preview_size, selected['crops'][name])
-                    photos[name] = ImageTk.PhotoImage(image)
-                    canvas.create_image(0, 0, image=photos[name], anchor='nw')
-                except (OSError, ValueError, self.tk.TclError):
-                    canvas.create_text(preview_size[0] // 2, preview_size[1] // 2,
-                                       text=_('Choose image'), fill=MUTED, font=self.font_ui_sm)
-                canvas.create_rectangle(1, 1, preview_size[0] - 2, preview_size[1] - 2,
-                                        outline=GOLD_DIM, width=2)
-
-        def choose(candidate=''):
-            chosen = candidate or self.image_path(_('Collection image'), selected['path'])
-            if chosen:
-                try:
-                    with Image.open(chosen) as image:
-                        image.verify()
-                except (OSError, ValueError) as error:
-                    self.messagebox.showerror(NAME, _('This image could not be opened: {}').format(error))
-                    return
-                selected['path'] = chosen
-                redraw()
-
-        def adjust(name, label, size):
-            result = self.edit_art('steam_art', label, size, f'steam_{name}',
-                                   initial_path=selected['path'], initial_crop=selected['crops'][name])
-            if result:
-                selected['path'], selected['crops'][name] = result
-                redraw()
-
-        for column, (name, label, size, preview_size) in enumerate(formats):
-            cell = self.tk.Frame(shell, bg=PANEL)
-            cell.grid(row=2, column=column, sticky='n', padx=(0 if column == 0 else 16, 0))
-            self.tk.Label(cell, text=label, bg=PANEL, fg=TEXT, font=self.font_ui_md).pack(anchor='w')
-            canvas = self.tk.Canvas(cell, width=preview_size[0], height=preview_size[1], bg=BG,
-                                    highlightthickness=0, cursor='hand2')
-            canvas.pack(pady=(6, 8))
-            previews[name] = canvas
-            canvas.bind('<Button-1>', lambda _e, n=name, l=label, s=size: adjust(n, l, s))
-            self.enable_image_drop(canvas, choose)
-            self.pill(cell, _('Adjust crop'), lambda n=name, l=label, s=size: adjust(n, l, s),
-                      background=PANEL, padding=(12, 6)).pack(anchor='w')
-        footer = self.tk.Frame(shell, bg=PANEL)
-        footer.grid(row=3, column=0, columnspan=3, sticky='ew', pady=(18, 0))
-        self.pill(footer, _('Choose image'), choose, background=PANEL).pack(side='left')
-        self.pill(footer, _('Cancel'), window.destroy, kind='ghost', background=PANEL).pack(side='right')
-
-        def add():
-            self.app['steam_art'] = selected['path']
-            self.app.setdefault('art_crops', {}).update(
-                {f'steam_{name}': crop for name, crop in selected['crops'].items()})
-            self.collect()
-            window.destroy()
-            self.perform_add_to_steam()
-
-        self.pill(footer, _('Add to Steam'), add, kind='primary', background=PANEL).pack(side='right', padx=(0, 6))
-        redraw()
-        window.bind('<Escape>', lambda _event: window.destroy())
-
-    def perform_add_to_steam(self):
-        """Write the collection shortcut and its user-selected artwork to Steam."""
+        """The collection in the Steam library (a non-Steam game that starts Uncharted.exe --play)."""
         import bbport_steam
         steam = bbport_steam.steam_folder()
         configs = bbport_steam.user_configs(steam) if steam else []
         if not configs:
-            self.messagebox.showerror(NAME, _('Steam not found, or no one is signed in.'))
+            self.messagebox.showerror(NAME, _('Steam was not found on this PC (or nobody has signed in to it yet).'))
             return
         if FROZEN:
             exe, options = Path(sys.executable), '--play'
@@ -3280,7 +3048,8 @@ class Launcher:
         self.collect()
         restart = False
         if bbport_steam.steam_running():
-            if not self.messagebox.askyesno(NAME, _('Steam must close to add the game. Close it now?')):
+            if not self.messagebox.askyesno(NAME, _('Steam has to close while the game is added; it starts '
+                                                    'again afterwards. Close Steam now?')):
                 return
             subprocess.Popen([str(steam / 'steam.exe'), '-shutdown'], creationflags=NO_WINDOW)
             for _i in range(60):
@@ -3288,7 +3057,7 @@ class Launcher:
                 if not bbport_steam.steam_running():
                     break
             else:
-                self.messagebox.showerror(NAME, _("Steam didn't close. Close it and try again."))
+                self.messagebox.showerror(NAME, _('Steam did not close. Close it yourself and try again.'))
                 return
             time.sleep(1)
             restart = True
@@ -3299,11 +3068,8 @@ class Launcher:
                 # Library pictures (cover, header, hero) from the box art of the player's game folder.
                 try:
                     import uncharted_art
-                    uncharted_art.steam_artwork(
-                        game_folder(self.app, 'u1') or game_folder(self.app, 'u2'), config / 'grid',
-                        bbport_steam.shortcut_id(f'"{exe}"', title), self.app.get('steam_art', ''), {
-                            name: self.app.get('art_crops', {}).get(f'steam_{name}', {})
-                            for name in ('portrait', 'header', 'hero')})
+                    uncharted_art.steam_artwork(game_folder(self.app, 'u1') or game_folder(self.app, 'u2'), config / 'grid',
+                                                bbport_steam.shortcut_id(f'"{exe}"', title))
                 except Exception:  # pictures are a nicety: the shortcut works without them
                     pass
         except (OSError, ValueError) as error:
@@ -3311,14 +3077,31 @@ class Launcher:
             return
         if restart:
             os.startfile('steam://open/games')
-        self.messagebox.showinfo(NAME, _('Added to your Steam library.'))
+        self.messagebox.showinfo(NAME, _('The collection is in your Steam library. It starts with the settings '
+                                         'saved in this launcher.'))
+
+    def save_settings(self):
+        try:
+            self.collect()
+        except OSError:  # a locked settings file: the window keeps working
+            pass
 
     def close(self):
         try:
             self.collect()
         except Exception:  # never keep the window open over a settings problem
             pass
+        # Closed by hand while the game runs: main() keeps this process reading the game's pipe
+        # (read_output, last_run.log) until the game exits. Without a reader the scripts' next
+        # print failed and a game switch or in-game restart never started (the close_on_play case,
+        # reviews 2026-11-01 / 2026-11-04).
+        self.closed = True
         self.root.destroy()
+
+    def wait_for_game(self):
+        """After the window closed: the reader thread to its end (the game and its successors exited)."""
+        if self.reader and self.reader.is_alive():
+            self.reader.join()
 
 
 class GameJob:
@@ -3326,106 +3109,60 @@ class GameJob:
     collection, an in-game restart), so Stop ends all of them."""
 
     def __init__(self, process):
-        self.kernel32 = ctypes.windll.kernel32
-        self.kernel32.CreateJobObjectW.restype = ctypes.c_void_p
-        self.handle = self.kernel32.CreateJobObjectW(None, None)
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+        self.handle = kernel32.CreateJobObjectW(None, None)
         if self.handle:
-            assigned = self.kernel32.AssignProcessToJobObject(
-                ctypes.c_void_p(self.handle), ctypes.c_void_p(int(process._handle)))
-            if not assigned:
-                self.kernel32.CloseHandle(ctypes.c_void_p(self.handle))
-                self.handle = None
+            kernel32.AssignProcessToJobObject(ctypes.c_void_p(self.handle), ctypes.c_void_p(int(process._handle)))
 
     def terminate(self):
-        return bool(self.handle and self.kernel32.TerminateJobObject(ctypes.c_void_p(self.handle), 1))
+        if self.handle:
+            ctypes.windll.kernel32.TerminateJobObject(ctypes.c_void_p(self.handle), 1)
 
     def close(self):
         if self.handle:
-            self.kernel32.CloseHandle(ctypes.c_void_p(self.handle))
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self.handle))
             self.handle = None
-
-
-def terminate_process_tree(process):
-    """Stop a launcher process and every child when its Windows job is unavailable."""
-    if process.poll() is not None:
-        return
-    taskkill = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/taskkill.exe'
-    result = subprocess.run([str(taskkill), '/PID', str(process.pid), '/T', '/F'],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, creationflags=NO_WINDOW, timeout=10)
-    if result.returncode and process.poll() is None:
-        detail = result.stdout.decode(errors='replace').strip()
-        raise OSError(detail or _('taskkill exited with code {}').format(result.returncode))
 
 
 def version_tuple(text):
     return tuple(int(number) for number in re.findall(r'\d+', text or ''))
 
 
+def notes_dir():
+    """The release notes this copy carries: notes/ in the package, docs/releases in a source tree."""
+    for folder in (PORT_DIR / 'notes', PORT_DIR / 'docs' / 'releases'):
+        if folder.is_dir():
+            return folder
+    return None
+
+
+def release_notes(limit=5):
+    """[(version, Markdown text)] of the newest release notes this copy carries, newest first."""
+    folder = notes_dir()
+    if not folder:
+        return []
+    found = sorted(((version_tuple(path.stem), path) for path in folder.glob('v*.md')
+                    if 'DRAFT' not in path.name.upper()), reverse=True)
+    notes = []
+    for version, path in found[:limit]:
+        try:
+            notes.append(('.'.join(str(n) for n in version), path.read_text(encoding='utf-8')))
+        except OSError:
+            pass
+    return notes
+
+
 def latest_release():
-    """(version, zip URL, SHA-256 digest, page URL) of the newest GitHub release."""
+    """(version, zip URL, page URL, release notes) of the newest GitHub release."""
     request = urllib.request.Request(RELEASES_API, headers={'Accept': 'application/vnd.github+json',
                                                             'User-Agent': 'uncharted-launcher'})
     with urllib.request.urlopen(request, timeout=15) as response:
         release = json.load(response)
     version = '.'.join(re.findall(r'\d+', release['tag_name']))
-    asset = next((item for item in release.get('assets', [])
-                  if item.get('name', '').lower() == 'uncharted-windows.zip'), None)
-    digest = (asset.get('digest') or '').lower() if asset else ''
-    verified = bool(re.fullmatch(r'sha256:[0-9a-f]{64}', digest))
-    return (version, asset.get('browser_download_url') if asset and verified else None,
-            digest if verified else None, release.get('html_url') or RELEASES_PAGE)
-
-
-def download_update(url, digest, destination, progress=lambda _percent: None):
-    """Download a release asset and publish it only after its GitHub SHA-256 matches."""
-    if not digest or not re.fullmatch(r'sha256:[0-9a-f]{64}', digest.lower()):
-        raise ValueError('the release does not provide a valid SHA-256 digest')
-    expected = digest.split(':', 1)[1].lower()
-    temporary = destination.with_suffix(destination.suffix + '.part')
-    request = urllib.request.Request(url, headers={'User-Agent': 'uncharted-launcher'})
-    try:
-        checksum = hashlib.sha256()
-        with urllib.request.urlopen(request, timeout=60) as response, temporary.open('wb') as out:
-            total, done, shown = int(response.headers.get('Content-Length') or 0), 0, -1
-            while chunk := response.read(1 << 20):
-                out.write(chunk)
-                checksum.update(chunk)
-                done += len(chunk)
-                percent = done * 100 // total if total else 0
-                if percent != shown:
-                    shown = percent
-                    progress(percent)
-        if checksum.hexdigest() != expected:
-            raise OSError('downloaded update does not match its SHA-256 digest')
-        os.replace(temporary, destination)
-    finally:
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
-
-
-def extract_update(package, destination):
-    """Extract regular ZIP entries without allowing absolute or parent paths."""
-    entries = []
-    for info in package.infolist():
-        name = info.filename.replace('\\', '/')
-        path = PurePosixPath(name)
-        mode = info.external_attr >> 16
-        if (not name or not path.parts or path.is_absolute() or '..' in path.parts
-                or any(':' in part for part in path.parts)
-                or (mode & 0o170000) == 0o120000):
-            raise ValueError(f'unsafe path in update archive: {info.filename}')
-        entries.append((info, path))
-    for info, path in entries:
-        target = destination.joinpath(*path.parts)
-        if info.is_dir():
-            target.mkdir(parents=True, exist_ok=True)
-            continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with package.open(info) as source, target.open('wb') as output:
-            shutil.copyfileobj(source, output)
+    url = next((asset['browser_download_url'] for asset in release.get('assets', [])
+                if asset.get('name', '').lower().endswith('.zip')), None)
+    return version, url, release.get('html_url') or RELEASES_PAGE, release.get('body') or ''
 
 
 def install_update(target, wait_pid):
@@ -3454,6 +3191,31 @@ def install_update(target, wait_pid):
     return 0
 
 
+def log_header(settings, start=None):
+    """The first line of last_run.log: which build, from which folder, started which game (the
+    first question about any report)."""
+    try:
+        commit = (PORT_DIR / 'commit.txt').read_text(encoding='utf-8').strip()
+    except OSError:
+        commit = ''
+    build = f'{VERSION} ({commit})' if commit else VERSION
+    saves = Path(settings.get('user_dir') or DATA_DIR / 'user')
+    start = start or settings.get('start')
+    info = game_info(game_folder(settings, start)) if start else None
+    game = f"Game: {info['id']} version {info['version']}" if info else 'Game: folder not found'
+    if info:
+        code = game_code(settings, start)
+        lists = shader_list(start)
+        locations = shader_locations(lists, settings, start) if lists else None
+        game += f' (game code {code})' if code else ' (game code unknown)' if code == '' else ''
+        game += (f'; shader locations {locations.name}' if locations
+                 else '; no shipped shader index: the game files are scanned once (Advanced override)'
+                 if needs_index_scan(settings, start)
+                 else '; shader preparation off: no index for it')
+    return (f'Port: {NAME} {build} in {PORT_DIR}, starting {start}\n'
+            f'Folders: saves {saves}, shader cache {DATA_DIR / "user" / "cache"}\n{game}\n')
+
+
 def open_run_log(log_dir, keep=5):
     """last_run.log for a new run; the previous ones move to last_run.1.log ... last_run.<keep-1>.log
     (a restart after a problem no longer overwrites the log that shows it)."""
@@ -3469,74 +3231,24 @@ def open_run_log(log_dir, keep=5):
 
 
 def play_without_window(settings):
-    """--play: the game with the saved settings (shortcuts, Steam); output to the console when
-    there is one and to <saves folder>/last_run.log."""
+    """--play [u1|u2|u3]: the game with the saved settings (shortcuts, Steam); output to the console
+    when there is one and to <saves folder>/last_run.log."""
     attach_stdio()
     log_dir = Path(settings.get('user_dir') or DATA_DIR / 'user')
     with open_run_log(log_dir) as log:
-        try:
-            made = backup_before_launch(settings)
-            if made:
-                log.write(f'Automatic backup: {made}\n')
-        except Exception as error:  # a failed backup must not keep the game from starting
-            log.write(f'Automatic backup failed: {error}\n')
-        try:
-            placed = prepare_slots(settings)
-            for game in sorted(placed.swapped):
-                log.write(f'Save slot swapped in: {game} {placed[game]}\n')
-        except (OSError, uncharted_saves.SaveError) as error:  # never start on the wrong save
-            text = _('Could not change the save slot: {}').format(error) + '\n'
-            log.write(text)
-            try:
-                sys.stderr.write(text)
-            except (OSError, ValueError):
-                pass
-            return 1
-        try:
-            env = game_environment(settings)
-        except OSError as error:
-            text = _('Could not save the input configuration: {}').format(error) + '\n'
-            log.write(text)
-            try:
-                sys.stderr.write(text)
-            except (OSError, ValueError):
-                pass
-            return 1
-        process = subprocess.Popen(run_command(), cwd=PORT_DIR, env=env,
+        log.write(log_header(settings))
+        process = subprocess.Popen(run_command(), cwd=PORT_DIR, env=game_environment(settings),
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
         for raw in iter(process.stdout.readline, b''):
             text = raw.decode('utf-8', errors='replace')
-            log.write(text)
+            if not text.startswith('PREP '):  # the bar's lines, 4 a second while preparing
+                log.write(text)
             try:
                 sys.stdout.write(text)
             except (OSError, ValueError):
                 pass
-        code = process.wait()
-        stored = {}
-        errors = uncharted_slots.store_back_all(saves_user_dir(settings), stored=stored)
-        for game, slot_id in sorted(stored.items()):
-            log.write(f'Save stored in slot: {game} {slot_id}\n')
-        for game, error in errors.items():
-            log.write(f'Could not store the {game} save in its slot: {error}\n')
-        return code
-
-
-def requested_game(args):
-    """The game named on the command line (--game u2, --game=u2 or --u2), or None."""
-    keys = [key for key, _title, _sub, _exe in GAMES]
-    for index, arg in enumerate(args):
-        if arg in ('--game', '-g') and index + 1 < len(args):
-            name = args[index + 1]
-        elif arg.startswith('--game='):
-            name = arg[len('--game='):]
-        elif arg.startswith('--'):
-            name = arg[2:]
-        else:
-            continue
-        if name.lower() in keys:
-            return name.lower()
-    return None
+        return process.wait()
 
 
 def main():
@@ -3548,10 +3260,18 @@ def main():
     if FROZEN and UPDATE_DIR not in PORT_DIR.parents:
         shutil.rmtree(UPDATE_DIR, ignore_errors=True)  # what a finished update left behind
     settings = {**APP_DEFAULTS, **load_json(CONFIG_FILE, {})}
-    game = requested_game(args)
-    if game:  # Uncharted.exe --u2: that game, no window (the same as --play with it as the start game)
-        settings['start'] = game
-    if ('--play' in args or game) and game_available(settings, settings['start']):
+    # The community build's shortcuts: Uncharted.exe --u1/--u2/--u3 (or --game u2) also starts that game
+    # without the window.
+    if '--play' not in args and any(arg.lstrip('/-').lower() in ('u1', 'u2', 'u3') for arg in args):
+        args = ['--play', *args]
+    if '--play' in args:
+        # --play u1|u2|u3 (front ends such as Playnite: one entry per game) for this start only;
+        # /u2, -u2 and --u2 work as well.
+        chosen = [arg.lstrip('/-').lower() for arg in args[args.index('--play') + 1:]]
+        game = next((arg for arg in chosen if arg in (key for key, *_rest in GAMES)), None)
+        if game:
+            settings['start'] = game
+    if '--play' in args and game_available(settings, settings['start']):
         sys.exit(play_without_window(settings))
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
@@ -3559,13 +3279,10 @@ def main():
         pass
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
-    try:
-        from tkinterdnd2 import TkinterDnD
-        root = TkinterDnD.Tk()
-    except (ImportError, tk.TclError):
-        root = tk.Tk()
-    Launcher(root, tk, ttk, filedialog, messagebox)
+    root = tk.Tk()
+    launcher = Launcher(root, tk, ttk, filedialog, messagebox)
     root.mainloop()
+    launcher.wait_for_game()
 
 
 if __name__ == '__main__':

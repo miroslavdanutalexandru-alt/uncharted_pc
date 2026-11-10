@@ -81,6 +81,24 @@ struct PreparedVertexInputs {
     bool valid;
 };
 
+/// bbport: a descriptor a worker read through a table pointer in user data (Info::ReadUdRegDirect: vertex attribute
+/// V#s, sharps outside the flattened user data), with the bytes it saw (the first 32).
+struct PreparedDirectRead {
+    VAddr address;
+    u32 size;
+    u32 pad;
+    u8 bytes[32];
+};
+
+/// Set by the rasterizer: true while a queued GPU write (a copy shader the recording thread has not run yet among
+/// them) overlaps the range, on the GPU thread.
+inline bool (*g_prepared_read_pending)(VAddr address, u64 size) = nullptr;
+
+/// Draw-preparation workers: records a descriptor read while a draw is prepared (true: recorded).
+bool CaptureDirectRead(VAddr address, u64 size);
+/// BB_PREP_DIRECT_CHECK=1 (diagnosis): the reads are recorded and checked again (PipelineCache::TryPreparedPipeline).
+bool PrepDirectCheck();
+
 struct PreparedDraw {
     enum : u32 { Pending = 0, Ready = 1, Unavailable = 2 };
     std::atomic<u32> state{Pending};
@@ -89,6 +107,9 @@ struct PreparedDraw {
     u32 num_stages{};
     std::array<PreparedStage, MaxShaderStages> stages{};
     PreparedVertexInputs vertex{};
+    /// Checked again before the draw is used (the flattened user data is compared; these were not).
+    const PreparedDirectRead* direct_reads{};
+    u32 num_direct_reads{};
 };
 
 class DrawPreparation {
@@ -123,13 +144,27 @@ public:
     /// GPU thread: counts whether a prepared draw was used; prints every 5 s (BB_FRAME_STATS).
     void Count(bool used);
 
+    /// Any thread: flattened user data chunks back to the pool (vk_draw_prep.cpp, FlatArena).
+    static void ReturnChunks(std::vector<std::unique_ptr<u32[]>>& chunks);
+    /// Any thread: a finished submission's prepared draw array and command copy back to the
+    /// pool Build takes them from (vk_draw_prep.cpp, perf10).
+    static void ReturnArrays(Submission& submission);
+    /// Any thread: the shared pointer's deleter of a recycled submission (vk_draw_prep.cpp).
+    static void RecycleSubmission(Submission* submission);
+
     struct Submission {
+        ~Submission() {
+            ReturnChunks(flat_chunks);
+            ReturnArrays(*this);
+        }
         u64 seq{};
         std::vector<u32> commands;
         std::unique_ptr<PreparedDraw[]> draws;
+        u32 draws_capacity{}; ///< elements in `draws` (a pooled array may be longer than num_draws)
         u32 num_draws{};
         u32 num_dispatches{};
-        std::vector<std::unique_ptr<u32[]>> flat_chunks; ///< from the claiming worker
+        std::vector<std::unique_ptr<u32[]>> flat_chunks; ///< from the claiming worker (pooled)
+        std::vector<std::unique_ptr<u32[]>> flat_large;  ///< arrays larger than a chunk
         u64 start_checksum{}, end_checksum{}; ///< set by the scanner
         AmdGpu::RegDelta delta;                ///< registers written, values at the end
         AmdGpu::ComputeProgram cs_start{}, cs_end{}; ///< compute program state, set by the scanner
@@ -139,6 +174,7 @@ public:
         /// Draws a helper already took for pipeline compilation (see WorkerLoop, assist).
         std::unique_ptr<std::atomic<bool>[]> draw_taken;
         std::unique_ptr<std::atomic<bool>[]> dispatch_taken; ///< likewise for dispatches
+        u32 draw_taken_capacity{}, dispatch_taken_capacity{}; ///< elements in the two above
     };
 
 private:
@@ -175,6 +211,47 @@ private:
     u32 current_draw = 0;
     u64 used = 0, unused = 0;
     u32 worker_count = 0; ///< fixed before the worker threads start
+    std::jthread scanner;
+    std::vector<std::jthread> workers;
+};
+
+/// bbport (BB_PREP_ASYNC_COMPUTE=1, feature/stutter): the async compute queues' pipelines built ahead. Draw preparation
+/// only scans the graphics queue, so a new compute program on an async queue (~90% of U3's dispatches) was built on the
+/// GPU thread when its dispatch was reached, one after another (a cold first run: bursts up to ~0.9 s). Here each
+/// submission's commands (and the indirect buffers they call) are copied on the game's submit thread; a scanner replays
+/// each queue's compute registers in order and hands every new program state to workers that build its pipeline
+/// (PipelineCache::PrepareComputePipeline) on idle cores.
+class ComputePreparation {
+public:
+    explicit ComputePreparation(PipelineCache& pipeline_cache);
+    ~ComputePreparation();
+
+    ComputePreparation(const ComputePreparation&) = delete;
+    ComputePreparation& operator=(const ComputePreparation&) = delete;
+
+    [[nodiscard]] bool Enabled() const noexcept {
+        return enabled;
+    }
+
+    /// Game submit thread: new commands of async compute queue `vqid` (before they are processed).
+    void Submit(u32 vqid, std::span<const u32> commands);
+
+private:
+    void ScanLoop(std::stop_token stop);
+    void WorkerLoop(std::stop_token stop, u32 index);
+
+    struct Batch {
+        u32 vqid;
+        std::vector<u32> commands;
+    };
+
+    PipelineCache& pipeline_cache;
+    bool enabled = false;
+    std::mutex mutex;
+    std::condition_variable_any batch_cv, job_cv;
+    std::deque<Batch> batches;              ///< guarded by `mutex`
+    std::deque<AmdGpu::ComputeProgram> jobs; ///< guarded by `mutex`
+    std::atomic<u64> prepared{0}, skipped{0};
     std::jthread scanner;
     std::vector<std::jthread> workers;
 };

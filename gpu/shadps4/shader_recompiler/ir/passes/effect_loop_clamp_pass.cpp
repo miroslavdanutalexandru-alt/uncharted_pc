@@ -20,7 +20,7 @@ namespace Shader::Optimization {
 // A count that is not a small influence count (stale or garbage data) runs the loop billions of
 // times: the GPU hangs and Windows resets it ("Device lost"). The loop's bound is clamped to
 // MaxEffectLoopCount, far above any real count. BB_EFFECT_LOOP_CLAMP=0: off (the shaders as
-// before; the shader cache version changes with it, see vk_pipeline_serialization.cpp).
+// before; their cache names change with it, see vk_pipeline_serialization.cpp BinaryName).
 //
 // Pixel shader 689d1af9 (all three games; a soft-shadow filter that samples a depth map along a
 // line of taps) has the same shape with a single u32 count: `for (i = 0; i < buffer0[10]; ++i)`.

@@ -38,6 +38,34 @@ bool Visible();
 void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent);
 /// Every presented frame (FPS readout; BB_FPS_LOG=1 prints the rate every 5 seconds).
 void NotePresent();
+/// Every new frame of the game's own (not generated, not shown again): the game's frame rate,
+/// lows and frame time graph of the FPS counter.
+void NoteGameFrame();
+
+/// Any thread: queues the notice of an earned trophy (grade 1 platinum .. 4 bronze, `png` the
+/// trophy's icon file or empty). Notices are shown at the top of the screen one after the other.
+void NotifyTrophy(int grade, std::string game, std::string name, std::vector<unsigned char> png);
+
+/// Any thread (bbport shader variant list): progress of the background shader preparation, shown in a corner
+/// while it runs; `phase` 0 = none, 1 = shaders (`done` of `total`), 2 = pipelines.
+void SetShaderPreparation(int phase, u32 done, u32 total);
+/// The scan of the game files for shaders (a release without a shipped index), MiB read of MiB; total 0: not
+/// scanning. Its own state: the pipeline warm-up may run beside it and sets the preparation phase meanwhile.
+void SetScanProgress(u32 done_mib, u32 total_mib);
+
+/// Any thread: the full-screen preparation page instead of the corner box. While it is on, the presenter shows blank
+/// frames with the page and holds the game's flips (the game waits at its first frames until preparation is done).
+void SetPreparationScreen(bool on);
+/// The page shown on a later launch: the graphics driver compiles the shaders again (its own cache was reset, e.g.
+/// after a driver update), so the page says why instead of "this happens once".
+void SetPreparationRebuild(bool on);
+bool PreparationScreenActive();
+
+/// Preparation without a window (BB_PREPARE_ONLY, the launcher's Prepare shaders button): the warm-up thread marks
+/// its end, and one thread prints the progress for the launcher's bar as "PREP <percent> <done> <total> <step>|<eta>".
+void SetPreparationFinished();
+bool PreparationFinished();
+void PrintPreparationProgress();
 
 /// Any thread: queues the notice of an earned trophy (grade 1 platinum .. 4 bronze, `png` the
 /// trophy's icon file or empty). Notices are shown at the top of the screen one after the other.

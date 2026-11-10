@@ -1,4 +1,4 @@
-"""BB_GAME_RES: the guest patch (tests/test_display.c), run.py's memory budget and the launcher's size choice."""
+"""BB_GAME_RES: the guest patch (tests/test_display.c), run.py's memory budget."""
 from paths import ROOT
 import importlib.util
 import os
@@ -54,30 +54,6 @@ class RunBudgetTests(unittest.TestCase):
         env = self.budget('3840x2160', BB_GAME_RT_MB='100', BB_GAME_RT2_MB='0', BB_GAME_FREE_MB='0')
         self.assertEqual((env['BB_GAME_RT_MB'], env['BB_GAME_RT2_MB'], env['BB_GAME_FREE_MB']), ('100', '0', '0'))
         self.assertEqual(env['BB_DMEM_MB'], '5156')
-
-
-class LauncherSizeTests(unittest.TestCase):
-    def setUp(self):
-        sys.path.insert(0, str(ROOT / 'launcher'))
-        self.launcher = load('uncharted_launcher_module', ROOT / 'launcher/uncharted_launcher.py')
-
-    def size(self, screen=(3440, 1440), **settings):
-        return self.launcher.game_resolution({**self.launcher.APP_DEFAULTS, **settings}, screen)
-
-    def test_own_size_is_empty(self):
-        self.assertEqual(self.size(), '')
-
-    def test_heights_and_shapes(self):
-        self.assertEqual(self.size(render_height='1440'), '2560x1440')
-        self.assertEqual(self.size(render_height='1440', aspect='21:9'), '3440x1440')
-        self.assertEqual(self.size(render_height='1080', aspect='21:9'), '2560x1080')
-        self.assertEqual(self.size(render_height='1440', aspect='window', fullscreen=True), '3440x1440')
-        self.assertEqual(self.size(render_height='1080', aspect='window', window_size='2560x1080'), '2560x1080')
-
-    def test_too_large_sizes_step_down_with_the_shape(self):
-        width, height = (int(v) for v in self.size(render_height='2160', aspect='32:9').split('x'))
-        self.assertLessEqual(width * height, self.launcher.MAX_RENDER_PIXELS)
-        self.assertGreater(width / height, 3.0)
 
 
 if __name__ == '__main__':

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <bit>
 #include <boost/container/small_vector.hpp>
 #include "bbport_toggles.h"
 #include "video_core/buffer_cache/buffer.h"
@@ -8,6 +9,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+#include "video_core/renderer_vulkan/vk_guest_sync_stats.h"
 #include "video_core/renderer_vulkan/vk_scene_resolution.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/blit_helper.h"
@@ -16,6 +18,8 @@
 #include <vulkan/vulkan_format_traits.hpp>
 
 namespace Vulkan {
+
+void BbGpuCheckpoint(vk::CommandBuffer cmd, const char* kind, u32 a, u32 b); // vk_rasterizer.cpp
 
 static vk::ImageType ConvertImageType(AmdGpu::ImageType type) noexcept {
     switch (type) {
@@ -141,6 +145,25 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
     if (needs_flush) {
         FlushBarriers();
     }
+    // bbport diagnosis: BB_COPY_BARRIER=1 — every buffer copy waits for all earlier commands
+    // (a read the barrier tracker missed before a copy overwrites it shows as gone).
+    static const bool copy_barrier = [] {
+        const char* env = std::getenv("BB_COPY_BARRIER");
+        return env && env[0] == '1';
+    }();
+    if (copy_barrier) {
+        scheduler.Record([](vk::CommandBuffer cmdbuf) {
+            const vk::MemoryBarrier2 barrier = {
+                .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .srcAccessMask =
+                    vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eMemoryRead,
+                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .dstAccessMask =
+                    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+            };
+            cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+        });
+    }
 
     scheduler.Record([src_handle = src->Handle(), dst_handle = dst->Handle(),
                       regions = scheduler.RecordData(copies)](vk::CommandBuffer cmdbuf) {
@@ -197,6 +220,11 @@ bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
                       std::optional<VideoCore::SubresourceRange> subres_range) {
     BeforeImageAccess();
     if (scene_targets) scene_targets->NativeAccess(*image, dst_access);
+    if (GuestSync::On() &&
+        (dst_access & (vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eShaderStorageWrite |
+                       vk::AccessFlagBits2::eTransferWrite))) {
+        GuestSync::NoteWrite();
+    }
     const size_t prev_num_barriers = static_cast<size_t>(image_barriers.size());
     image->GetBarriers(image_barriers, dst_layout, dst_access, dst_stage, subres_range);
     return image_barriers.size() != prev_num_barriers;
@@ -275,8 +303,11 @@ void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
         FlushBarriers();
     }
 
-    scheduler.Record([image = src->GetImage(), buffer = dst->Handle(),
+    // BB_GPU_CHECKPOINTS: the download is marked too (width, first region's buffer offset in 64 KiB).
+    scheduler.Record([image = src->GetImage(), buffer = dst->Handle(), width = src->info.size.width,
+                      offset64k = download_copies.empty() ? 0u : u32(download_copies[0].bufferOffset >> 16),
                       regions = scheduler.RecordData(download_copies)](vk::CommandBuffer cmdbuf) {
+        BbGpuCheckpoint(cmdbuf, "image download", width, offset64k);
         cmdbuf.copyImageToBuffer(image, vk::ImageLayout::eTransferSrcOptimal, buffer,
                                  regions.size(), regions.data());
     });
@@ -459,7 +490,12 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
     const auto src_dim = src->info.props.is_block ? 2 : 0;
     ASSERT(mip_block_w == (src->info.size.width >> src_dim));
     ASSERT(mip_block_h == (src->info.size.height >> src_dim));
-    ASSERT(mip_block_p == (src->info.pitch >> src_dim));
+    // bbport (BB_MIP_FIX): a single-level target taken as a mip may lack the pow2 padding of the
+    // mipmapped image (pitch 896 for 1024); the host copy only needs width and height.
+    ASSERT(mip_block_p == (src->info.pitch >> src_dim) ||
+           (VideoCore::ImageInfo::MipFixEnabled() &&
+            (std::bit_ceil(src->info.pitch >> src_dim) == mip_block_p ||
+             (src->info.pitch >> src_dim) >= mip_block_p)));
 
     const auto [src_layers, dst_layers] =
         SanitizeCopyLayers(src->info, dst->info, src->info.size.depth);
@@ -764,6 +800,9 @@ bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 
         .range_start = offset,
         .range_end = offset + size - 1,
     };
+    if (guest_dirty) {
+        return true; // BB_GUEST_BARRIERS: guest stores are not tracked by range
+    }
     bool has_access = barrier_tracker.FindRange(range, Access::Write);
     if (check_read_access && !has_access) {
         has_access |= barrier_tracker.FindRange(range, Access::Read);
@@ -818,6 +857,9 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
         memo = {range.resource, range.range_start, range.range_end, access_epoch, u32(access)};
     };
     if (src_access & WRITE_MASK) {
+        if (GuestSync::On()) {
+            GuestSync::NoteWrite();
+        }
         insert(Access::Write);
     }
     if (src_access & READ_MASK) {
@@ -835,11 +877,11 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
         return env ? u32(std::strtoul(env, nullptr, 10)) : 4096u;
     }();
     if (cap && tracked_inserts >= cap) {
-        FlushBarriers();
+        FlushBarriers(GuestSync::SiteCap);
     }
 }
 
-void Runtime::FlushBarriers() {
+void Runtime::FlushBarriers(u32 site) {
     BeforeImageAccess();
     vk::DependencyInfo dep_info{};
 
@@ -854,6 +896,10 @@ void Runtime::FlushBarriers() {
 
     if (!dep_info.memoryBarrierCount && !dep_info.imageMemoryBarrierCount) {
         return;
+    }
+    if (GuestSync::On()) {
+        GuestSync::NoteFlush(site, dep_info.memoryBarrierCount != 0,
+                             dep_info.imageMemoryBarrierCount);
     }
 
     scheduler.EndRendering();
@@ -873,6 +919,8 @@ void Runtime::FlushBarriers() {
     memory_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;
 
     image_barriers.clear();
+    guest_dirty = false;
+    guest_barrier_pending = false;
     barrier_tracker.Clear();
     tracked_inserts = 0;
     ++access_epoch;

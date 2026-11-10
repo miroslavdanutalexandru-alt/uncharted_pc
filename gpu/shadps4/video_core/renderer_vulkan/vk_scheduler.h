@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "bbport_causal.h"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -139,6 +141,14 @@ struct DynamicState {
         bool line_width : 1;
         bool feedback_loop_enabled : 1;
     } dirty_state{};
+
+public:
+    /// bbport diagnosis (BB_DRAW_BATCH_DIAG): the dirty flags as bits, in declaration order.
+    u32 DirtyBits() const {
+        u32 bits = 0;
+        std::memcpy(&bits, &dirty_state, std::min(sizeof(bits), sizeof(dirty_state)));
+        return bits;
+    }
 
     Viewports viewports{};
     Scissors scissors{};
@@ -624,6 +634,8 @@ public:
     void Execute(vk::CommandBuffer cmdbuf) {
         for (CommandBase* command = first; command;) {
             CommandBase* const next = command->next;
+            BbCausal::Spin(BbCausal::SlowRec());
+            BbCausal::Count(3);
             command->Execute(cmdbuf);
             command->~CommandBase();
             command = next;
@@ -673,6 +685,12 @@ private:
     CommandBase* first{};
     CommandBase* last{};
 };
+
+/// bbport diagnosis (BB_FRAME_STATS line): draws recorded in the open render pass, and draws by
+/// the length of the pass they were in (1, 2-3, 4-7, 8-15, 16-31, 32-63, 64+). Stage B only.
+inline u32 g_pass_draws = 0;
+inline std::array<u64, 7> g_pass_runs{};
+inline u64 g_pass_count = 0;
 
 class Scheduler {
 public:
@@ -730,7 +748,20 @@ public:
     /// recording this first waits until all commands passed to Record() are recorded, then
     /// records directly (Record() included, so callers may mix both) until the next
     /// KickRecording() or submission.
+    /// bbport (draw batching): while a run of batched draws is open, the next command recorded
+    /// by anyone first records the run (batch_flush), so the order of commands is kept.
+    bool batch_open = false;
+    void (*batch_flush)(void*) = nullptr;
+    void* batch_flush_context = nullptr;
+    void FlushOpenBatch() {
+        if (batch_open) [[unlikely]] {
+            batch_open = false;
+            batch_flush(batch_flush_context);
+        }
+    }
+
     [[gnu::noinline]] vk::CommandBuffer CommandBuffer() {
+        FlushOpenBatch();
         if (recording_threaded && !direct_mode) {
             SyncRecording();
             direct_mode = true;
@@ -743,10 +774,16 @@ public:
     /// BB_RECORDER_TRACE=1: prints the most frequent CommandBuffer() callers every 2000 calls.
     static void TraceDirectRecording(void* caller);
 
+    /// bbport diagnosis (BB_GPU_BUSY): a GPU timestamp where the guest queue of the recorded
+    /// work changes to `label`; GPU time is reported per label.
+    void MarkSegment(u32 label);
+    [[nodiscard]] bool SegmentsEnabled() const;
+
     /// Records `func(vk::CommandBuffer)` in order with other commands. The closure must own
     /// everything it uses (capture by value): it may run later on the recording thread.
     template <typename Func>
     void Record(Func&& func) {
+        FlushOpenBatch();
         if (!recording_threaded || direct_mode) {
             func(current_cmdbuf);
             return;
@@ -822,9 +859,28 @@ public:
         return {dst, data.size()};
     }
 
+    /// bbport (perf10): like RecordData() without a source: `bytes` of uninitialised storage that
+    /// lives until the command recorded next has run. Only while recording is deferred.
+    void* AllocateRecordData(size_t bytes, size_t align) {
+        ReserveRecordData(bytes + align);
+        if (RecordChunk::Capacity - record_chunk->Size() >= bytes + align + 1024) {
+            if (void* storage = record_chunk->Allocate(bytes, align)) {
+                return storage;
+            }
+        }
+        return record_chunk->AllocateOverflow(bytes);
+    }
+
     /// Hands recorded commands to the recording thread. Called at points where no caller holds
     /// the raw command buffer (end of draws and dispatches); small batches are kept.
     void KickRecording(bool force = false);
+    /// bbport: the forced kick a deferred fence left owed (BB_LAZY_FENCE_KICK), when the draw
+    /// recording thread runs out of packets.
+    void KickOwed() {
+        if (kick_owed) {
+            KickRecording(true);
+        }
+    }
 
     /// Waits until every recorded command is in the command buffer.
     void SyncRecording();
@@ -839,11 +895,16 @@ public:
     /// work anyway, so small copies cost no wakeup); WaitHostCopies() covers it.
     template <typename Func>
     void RecordHostCopy(Func&& copy) {
+        // bbport (draw batching): a host copy writes memory just reserved, which no open run of
+        // batched draws reads: it goes ahead of the run instead of ending it.
+        const bool open = batch_open;
+        batch_open = false;
         Record([copy = std::forward<Func>(copy), this,
                 seq = ++host_copies_issued](vk::CommandBuffer) {
             copy();
             host_copies_done.store(seq, std::memory_order_release);
         });
+        batch_open = open;
     }
 
     /// bbport: runs `signal` once the guest memory copies issued so far are done, without
@@ -851,16 +912,28 @@ public:
     /// it to the copy threads' completion (BbCopy::AfterCopies).
     /// `landing_seq`: the deferred raycaster copies up to it (landing_gate.h) land before the
     /// signal runs.
-    /// `off_recorder`: when deferred, `signal` runs on the landing thread, never on the
-    /// recording thread or a copy thread (LandingGate::Post): for the flip interrupt.
-    void SignalAfterHostCopies(std::function<void()> signal, u64 landing_seq = 0,
-                               bool off_recorder = false);
+    void SignalAfterHostCopies(std::function<void()> signal, u64 landing_seq = 0);
+
+    /// bbport (perf6, BB_RAW_FENCE=1: on; off by default, slow-CPU result open): SignalAfterHostCopies for a plain-data signal
+    /// (`fn(bytes)`, at most RawSignalBytes): recorded inline, and on the recording thread run at
+    /// once when no copy or landing is ahead of it, without building std::function callbacks.
+    /// U3 has ~300k compute fences/s in crowds, three heap allocations each before.
+    static constexpr u32 RawSignalBytes = 88;
+    using RawSignalFn = void (*)(const u8* bytes);
+    void SignalRawAfterHostCopies(RawSignalFn fn, const void* bytes, u32 size, u64 landing_seq);
+    static bool RawFencesOn();
 
     /// bbport: before a guest-visible write that is not deferred (WriteData, end-of-shader
     /// fences, flip): waits until every signal handed to SignalAfterHostCopies ran, so that
     /// the write cannot overtake an earlier fence. Otherwise the guest, seeing the later value,
     /// may free memory the earlier fence then writes into (corrupted heap, guest fault).
     void WaitDeferredSignals();
+
+    /// bbport: fences deferred to the Vulkan recording thread that have not been written yet.
+    [[nodiscard]] bool DeferredSignalsPending() const noexcept {
+        return deferred_signals_done->load(std::memory_order_acquire) <
+               deferred_signals_issued.load(std::memory_order_relaxed);
+    }
 
     /// Whether a render pass with exactly this state is open.
     [[nodiscard]] bool IsRenderingWith(const RenderState& state) const {
@@ -915,7 +988,10 @@ public:
     static std::mutex submit_mutex;
 
 private:
-    void AllocateWorkerCommandBuffers();
+    /// `invalidate_dynamic` false on the recording thread (the dynamic state is the caller's).
+    void AllocateWorkerCommandBuffers(bool invalidate_dynamic = true);
+    /// BB_ASYNC_SUBMIT=1: ends, submits and replaces the command buffer on the recording thread.
+    void SubmitOnRecorder(u64 signal_value);
 
     std::unique_ptr<RecordChunk> AcquireChunk();
 
@@ -925,6 +1001,36 @@ public:
     /// bbport: the calling thread is a scheduler's Vulkan recording thread (deferred fences and
     /// their interrupts run there; nothing it calls may wait for that thread to go idle).
     static bool OnRecorderThread();
+
+    /// bbport diagnosis (BB_GPU_BREADCRUMBS=1, any vendor): every dispatch and every render pass gets a number when
+    /// it is recorded (with its shader hashes, kept here); once the GPU has finished it, a fill writes the number into
+    /// a host-visible buffer (behind a barrier: slow). The GPU stall and crash reports print the last one finished
+    /// and the ones after it: the work the GPU hung in. No VK_NV_device_diagnostic_checkpoints needed.
+    static bool BreadcrumbsOn();
+    /// Stage B: a dispatch (kind 1) about to be recorded; the number to write after it (0: off).
+    u32 NoteBreadcrumb(u32 kind, u64 hash);
+    /// Stage B: a shader of a draw in the open render pass (listed with the pass's number at EndRendering).
+    void NotePassShader(u64 hash);
+    /// Recording thread, in a recorded closure: writes `id` once the work before it (in `after` stages) is done.
+    void WriteBreadcrumb(vk::CommandBuffer cmdbuf, u32 id, vk::PipelineStageFlags2 after) const;
+    /// Prints the last finished number and the ones recorded after it (stall and crash reports).
+    void ReportBreadcrumbs() const;
+
+private:
+    struct Crumb {
+        u32 kind = 0; ///< 1 dispatch, 2 render pass
+        u32 count = 0;
+        u64 hashes[6]{};
+    };
+    std::array<Crumb, 4096> crumbs{};
+    std::atomic<u32> crumb_count{0};
+    Crumb pass_crumb{};
+    vk::Buffer crumb_buffer{};
+    vk::DeviceMemory crumb_memory{};
+    volatile u32* crumb_mapped = nullptr;
+    void CreateBreadcrumbBuffer();
+
+public:
 
 private:
 
@@ -969,6 +1075,8 @@ private:
     u64 host_copies_issued = 0;
     std::atomic<u64> host_copies_done{0};
     std::atomic<u64> deferred_signals_issued{0}; ///< by the thread recording (A or B)
+    bool kick_owed = false; ///< BB_LAZY_FENCE_KICK: a fence's forced kick is still owed
+    u32 owed_fences = 0;
     std::shared_ptr<std::atomic<u64>> deferred_signals_done =
         std::make_shared<std::atomic<u64>>(0);
     // bbport: whether recorder_thread runs, read on every Record(). std::jthread::joinable()

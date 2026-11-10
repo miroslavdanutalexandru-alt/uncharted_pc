@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdlib>
+#include "bbport_causal.h"
 #include "bbport_threads.h"
 #include "bbport_wait.h"
 
@@ -20,12 +21,15 @@
 #include <chrono>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <thread>
+#include <vector>
 #include <x86intrin.h>
 
 #include "common/assert.h"
 #include "common/thread.h"
 #include "common/types.h"
+#include "common/unique_function.h"
 
 namespace Vulkan {
 
@@ -102,6 +106,20 @@ public:
     std::array<u64, NumReasons> drains_by_reason{};
     std::array<u64, NumReasons> cycles_by_reason{};
 
+    /// Any thread: `task` runs on stage B before its next packet (or as soon as it is idle),
+    /// ahead of the packets already queued (BB_FAULT_JUMP: guest write faults).
+    void RunNext(Common::UniqueFunction<void> task) {
+        {
+            std::scoped_lock lk{priority_mutex};
+            priority.push_back(std::move(task));
+            has_priority.store(true, std::memory_order_seq_cst);
+        }
+        if (sleeping.load(std::memory_order_seq_cst)) {
+            wake.fetch_add(1, std::memory_order_seq_cst);
+            BbWait::WakeOne(wake);
+        }
+    }
+
     /// Stage A: waits until stage B has run every committed packet.
     void Drain(u32 reason = ReasonRasterizer) {
         if (consumed.load(std::memory_order_acquire) == head) {
@@ -129,6 +147,10 @@ public:
     }
     [[nodiscard]] bool Reached(u64 position) const noexcept {
         return consumed.load(std::memory_order_acquire) >= position;
+    }
+    /// Stage A: every position up to this one is Reached.
+    [[nodiscard]] u64 Consumed() const noexcept {
+        return consumed.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] bool Idle() const noexcept {
@@ -159,10 +181,12 @@ private:
 
     void Run(std::stop_token stop) {
         Common::SetCurrentThreadName("bb:DrawRec");
+        BbThreads::MakeRenderThread();
         on_stage_b = true;
         stage_b_tid.store(static_cast<u32>(gettid()), std::memory_order_release);
         u64 at = 0;
         while (true) {
+            RunPriority();
             // Packets follow each other within microseconds while a frame is decoded: spin,
             // and sleep only after a longer pause (between frames).
             u64 available = published.load(std::memory_order_acquire);
@@ -180,11 +204,15 @@ private:
                     if (stop.stop_requested()) {
                         return;
                     }
+                    if (has_priority.load(std::memory_order_acquire)) {
+                        break;
+                    }
                     __builtin_ia32_pause();
                     if (!(spins & 255) && std::chrono::steady_clock::now() >= spin_until) {
                         const u32 seen = wake.load(std::memory_order_seq_cst);
                         sleeping.store(true, std::memory_order_seq_cst);
                         if (published.load(std::memory_order_seq_cst) == at &&
+                            !has_priority.load(std::memory_order_seq_cst) &&
                             !stop.stop_requested()) {
                             BbWait::Wait(wake, seen);
                         }
@@ -192,22 +220,57 @@ private:
                     }
                     available = published.load(std::memory_order_acquire);
                 }
+                if (available == at) {
+                    continue; // woken for a priority task
+                }
             }
+            BbThreads::SampleCore(BbThreads::CoreDrawRecording);
             const auto* header = reinterpret_cast<const Header*>(ring.get() + at % Capacity);
             if (header->size == 0) {
                 at += Capacity - at % Capacity;
                 consumed.store(at, std::memory_order_release);
                 continue;
             }
+            BbCausal::Spin(BbCausal::SlowB());
+            BbCausal::Count(2);
             const u64 start = __rdtsc();
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
+            // The last packet so far: work owed to other threads is paid before stage A can see
+            // the ring drained (it may record on this state right after).
+            if (on_idle && published.load(std::memory_order_acquire) == at + header->size) {
+                on_idle(idle_context);
+            }
             busy_cycles.fetch_add(__rdtsc() - start, std::memory_order_relaxed);
             at += header->size;
             consumed.store(at, std::memory_order_release);
         }
     }
 
+    void RunPriority() {
+        if (!has_priority.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::vector<Common::UniqueFunction<void>> tasks;
+        {
+            std::scoped_lock lk{priority_mutex};
+            tasks.swap(priority);
+            has_priority.store(false, std::memory_order_relaxed);
+        }
+        for (auto& task : tasks) {
+            task();
+        }
+    }
+
+public:
+    /// Stage B, when it runs out of packets (set before packets flow).
+    void (*on_idle)(void*) = nullptr;
+    void* idle_context = nullptr;
+
+private:
     static inline thread_local bool on_stage_b = false;
+    std::mutex priority_mutex;
+    std::vector<Common::UniqueFunction<void>> priority;
+    alignas(64) std::atomic<bool> has_priority{false};
     Handler handler;
     void* context;
     std::unique_ptr<u8[]> ring;

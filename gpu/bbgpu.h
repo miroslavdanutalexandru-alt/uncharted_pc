@@ -26,15 +26,20 @@ uintptr_t bbgpu_resolve(const char *scoped_nid);
 int bbgpu_handle_fault(void *ucontext, void *address);
 /* BB_WRITE_LOG=1: prints the logged GPU-side writes to guest memory near the fault. */
 void bbgpu_dump_guest_writes(void *ucontext);
-/* Prints the last draws and dispatches the CPU recorded (BB_GPU_CHECKPOINTS=1) and how far the
- * GPU got: for a fault where no Vulkan call reported a lost device (the driver crashed). */
-void bbgpu_dump_recent_checkpoints(void);
+/* U3's heap frees the block whose data this is (header at address-0x10): noted for the GPU's
+ * read-backs, which leave the heap's own bytes in free blocks alone. Lock-free, any thread. */
+void bbgpu_note_guest_free(uintptr_t address, uint64_t size);
 /* Keyboard text entry through the game window (IME dialog). begin returns 0 when
  * no window exists; poll returns 0 typing, 1 confirmed, 2 cancelled (UTF-8 text). */
 int bbgpu_text_input_begin(const char *initial_utf8, const char *prompt_utf8);
 int bbgpu_text_input_poll(char *out_utf8, uint64_t size);
 /* 1 while the in-game settings menu is open: the game's pad input is held neutral. */
 int bbgpu_overlay_captures_input(void);
+/* 1 while the full-screen shader preparation page shows (the game runs behind it). */
+int bbgpu_preparation_screen(void);
+/* The game reads the controller: the frame start of the low latency mode (NVIDIA Reflex / AMD
+ * Anti-Lag 2, BB_LOW_LATENCY), which may sleep there until the GPU is ready for the next frame. */
+void bbgpu_input_sample(void);
 /* The shader cache's last writes, before the process ends without destructors (runtime_quit). */
 void bbgpu_prepare_exit(void);
 /* Button prompts (button_prompts.cpp), the device used last: 0 keyboard or mouse (pictures of the
@@ -88,8 +93,20 @@ int bbgpu_share_take(void);
 /* In-game trophy notice (the overlay draws it for a few seconds, one at a time): grade 1 platinum,
  * 2 gold, 3 silver, 4 bronze; png is the trophy's icon (a PNG file) or empty. */
 void bbgpu_trophy_notify(int grade, const char *game, const char *name, const void *png, uint64_t png_size);
+/* The game window is in front (Windows; 1 without a window): the controller is read only then. */
+int bbgpu_window_foreground(void);
+/* 1 while the Enter of an Alt+Enter (window <-> fullscreen) is still held: the game must not see it. */
+int bbgpu_window_enter_swallowed(void);
+/* The mouse movement over the last window_s seconds, in pixels per second, from the event times (paced cameras). */
+void bbgpu_mouse_rate(double window_s, float *rate_x, float *rate_y);
+/* The player is aiming (called while the aiming camera runs): BB_DOF=aim leaves out the game's
+ * depth of field until shortly after the last call. */
+void bbgpu_note_aiming(void);
 /* Number of symbols registered by the vendored libraries (diagnostics). */
 unsigned bbgpu_symbol_count(void);
+/* Set by the host before bbgpu_init: prints every thread's stack (the GPU stall report calls it
+ * once, so a deadlock between the port's threads shows where each one waits). */
+extern void (*bbgpu_thread_stack_dump)(const char *reason);
 #ifdef __cplusplus
 }
 #endif

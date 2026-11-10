@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <span>
 #include <vector>
 #include <boost/container/static_vector.hpp>
@@ -84,6 +85,26 @@ struct InfoPersistent {
         : hw_stage{hw_stage_}, sw_stage{sw_stage_}, pgm_hash{pgm_hash_} {}
 };
 
+/// bbport (shader variant list): one read a translation made through a user-data table pointer (ReadUdReg:
+/// vertex fetch V#s, tessellation constants). Recorded while a variant is translated and stored with its meta,
+/// so the variant can be translated again from the shader code alone (no game memory needed).
+struct UdRead {
+    u32 ptr_index;
+    u32 dword_offset;
+    u32 size;
+    std::array<u32, 8> data;
+};
+/// bbport: replaying a recorded translation: the flattened user-data tables and the reads it made.
+struct TranslationReplay {
+    const std::vector<u32>* flat;
+    const std::vector<UdRead>* reads;
+    /// the parsed fetch shader (a std::optional<Gcn::FetchShaderData>), stored with the variant: the fetch shader
+    /// code itself is in game memory
+    const void* fetch;
+};
+inline thread_local std::vector<UdRead>* t_translation_record = nullptr;
+inline thread_local const TranslationReplay* t_translation_replay = nullptr;
+
 struct Info : InfoPersistent {
     struct AttributeFlags {
         bool Get(IR::Attribute attrib, u32 comp = 0) const {
@@ -154,9 +175,6 @@ struct Info : InfoPersistent {
     bool stores_tess_level_outer{};
     bool stores_tess_level_inner{};
     bool translation_failed{};
-    /// bbport: non-zero when the compute program's 1024-thread CTA runs with this many threads
-    /// per group (vk_shader_util.cpp, BB_CS_SPLIT_1024); the dispatch scales the group count.
-    u32 split_workgroup{};
 
     std::array<Interpolation, IR::NumParams> fs_interpolation{};
 
@@ -177,8 +195,10 @@ struct Info : InfoPersistent {
         VAddr pgm_base;
     };
     static constexpr u32 MaxUdSnapshots = 6;
-    static inline thread_local UdSnapshot ud_snapshots[MaxUdSnapshots];
-    static inline thread_local u32 num_ud_snapshots = 0;
+    // constinit (perf7): constant-initialized, so no thread-local init routine is needed; with
+    // LTO on MinGW, the one referenced from other units was dropped (undefined symbol at link).
+    static inline constinit thread_local UdSnapshot ud_snapshots[MaxUdSnapshots]{};
+    static inline constinit thread_local u32 num_ud_snapshots = 0;
 
     const UdSnapshot* Snapshot() const noexcept {
         for (u32 i = 0; i < num_ud_snapshots; ++i) {
@@ -228,14 +248,46 @@ struct Info : InfoPersistent {
         T data;
         const auto ud = UserData();
         const u32* base = ud.data();
+        // bbport (shader variant list): during a replay the reads through a table pointer come from the record
+        // of the original translation, not from game memory (TranslationReplay).
+        if (ptr_index != IR::NumScalarRegs && t_translation_replay) {
+            static_assert(sizeof(T) <= sizeof(UdRead::data));
+            for (const auto& read : *t_translation_replay->reads) {
+                if (read.ptr_index == ptr_index && read.dword_offset == dword_offset &&
+                    read.size == sizeof(T)) {
+                    std::memcpy(&data, read.data.data(), sizeof(T));
+                    return data;
+                }
+            }
+            return T{};
+        }
+        if (ptr_index != IR::NumScalarRegs && t_translation_record) {
+            const T value = ReadUdRegDirect<T>(ptr_index, dword_offset);
+            UdRead read{ptr_index, dword_offset, static_cast<u32>(sizeof(T)), {}};
+            std::memcpy(read.data.data(), &value, sizeof(T));
+            t_translation_record->push_back(read);
+            return value;
+        }
+        return ReadUdRegDirect<T>(ptr_index, dword_offset);
+    }
+
+    template <typename T>
+    T ReadUdRegDirect(u32 ptr_index, u32 dword_offset) const noexcept {
+        T data;
+        const auto ud = UserData();
+        const u32* base = ud.data();
         if (ptr_index != IR::NumScalarRegs) {
             std::memcpy(&base, &ud[ptr_index], sizeof(base));
             base = reinterpret_cast<const u32*>(VAddr(base) & 0xFFFFFFFFFFFFULL);
             // bbport: some draws leave the table pointer null (the SRT walker meets the same
             // loads at 0x0..0xc first). The GPU reads nothing there; here it crashed the game.
-            // A zero descriptor is a null buffer, which the callers skip.
+            // A zero descriptor is a null buffer, which the callers skip. From SuperMedo's
+            // 15a31fb7, via drakolordx7's community fork.
             if (VAddr(base) < 0x10000) {
                 return T{};
+            }
+            if (g_ud_table_read) {
+                g_ud_table_read(VAddr(base + dword_offset), sizeof(T));
             }
         }
         std::memcpy(&data, base + dword_offset, sizeof(T));
@@ -260,10 +312,30 @@ struct Info : InfoPersistent {
     }
 
     void RefreshFlatBuf() {
+        // bbport (shader variant list): a replay takes the flattened tables of the original translation.
+        if (t_translation_replay && t_translation_replay->flat) {
+            flattened_ud_buf = *t_translation_replay->flat;
+            flattened_ud_buf.resize(srt_info.flattened_bufsize_dw);
+            return;
+        }
         flattened_ud_buf.resize(srt_info.flattened_bufsize_dw);
         ASSERT(user_data.size() <= NUM_USER_DATA_REGS);
         std::memcpy(flattened_ud_buf.data(), user_data.data(), user_data.size_bytes());
-        if (srt_info.walker_func) {
+        if (!srt_info.walker_func) {
+            return;
+        }
+        if (!g_srt_read_check) {
+            srt_info.walker_func(user_data.data(), flattened_ud_buf.data());
+            return;
+        }
+        // bbport: the tables it read, for the GPU-written data check (SrtReadLog). The log
+        // stays valid if a fault jumps out of the walker.
+        static thread_local SrtReadLog log;
+        log.count = 0;
+        SrtReadLog* previous = SwapSrtReadLog(&log);
+        srt_info.walker_func(user_data.data(), flattened_ud_buf.data());
+        SwapSrtReadLog(previous);
+        if (log.count && g_srt_read_check(log)) {
             srt_info.walker_func(user_data.data(), flattened_ud_buf.data());
         }
     }

@@ -63,14 +63,16 @@ def parse_plain_elf(data):
             if p['type'] in (1, 2, 0x61000000, 0x61000010):
                 raise ValueError(f"required segment {i} is unavailable") from None
             missing.append(i)
-    return elf, header, ph, [], missing
+    segments = [dict(flags=hex(p['flags']), offset=p['offset'], size=p['filesz'])
+                for p in ph if p['type'] in (1, 2, 7, 0x61000000, 0x61000010)]
+    return elf, header, ph, segments, missing
 
 
 def parse_self(data):
     if span(data, 0, 4) == b'ELF':
         return parse_plain_elf(data)
     if span(data, 0, 4) != b'O=':
-        raise ValueError("expected PS4 SELF or ELF64")
+        raise ValueError("expected PS4 SELF or a decrypted ELF64")
     count, = unpack('<H', data, 24)
     base = 32 + count * 32
     header, ph = parse_elf_headers(data, base)

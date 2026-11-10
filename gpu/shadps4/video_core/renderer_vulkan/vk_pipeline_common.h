@@ -63,10 +63,29 @@ public:
     }
 
     using DescriptorWrites = std::vector<vk::WriteDescriptorSet>;
-    void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data) const;
+    /// `set1_first`: with a split layout (BB_GPL), the first write of descriptor set 1 (the pre-raster stages);
+    /// the writes before it are set 0 (the fragment stage).
+    void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data,
+                       size_t set1_first = ~size_t{0}) const;
+
+    bool SplitSets() const {
+        return split_sets;
+    }
 
 protected:
     [[nodiscard]] std::string GetDebugString() const;
+
+    /// bbport (perf10): set 0 pushed through a descriptor update template (one per write layout:
+    /// bindings, counts, types), its descriptors packed in binding order straight into the
+    /// recording chunk. False when the writes don't fit one (the caller pushes the writes).
+    bool PushWithTemplate(vk::PipelineLayout layout, const DescriptorWrites& set_writes) const;
+
+    struct PushTemplate {
+        std::vector<u64> keys; ///< per write: binding, array element, count, type
+        vk::DescriptorUpdateTemplate handle;
+        u32 slots;
+    };
+    mutable std::vector<PushTemplate> push_templates;
 
     const Instance& instance;
     Scheduler& scheduler;
@@ -75,8 +94,10 @@ protected:
     vk::UniquePipeline pipeline;
     vk::UniquePipelineLayout pipeline_layout;
     vk::UniqueDescriptorSetLayout desc_layout;
+    vk::UniqueDescriptorSetLayout pre_raster_layout; ///< bbport (BB_GPL): set 1 of a split layout
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
     bool uses_push_descriptors{};
+    bool split_sets{}; ///< bbport (BB_GPL): fragment set 0 (desc_layout) + pre-raster set 1 (pre_raster_layout)
     bool is_compute;
 };
 

@@ -35,6 +35,7 @@ sys.path.insert(0, str(PORT_DIR / 'scripts'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import trophies  # noqa: E402  (scripts/trophies.py: the games' trophy lists)
 import uncharted_i18n
+import uncharted_saves  # noqa: E402  (the Saves page: backups and the save editor)
 
 DATA_DIR = Path(os.environ.get('BB_DATA_DIR', PORT_DIR))
 # expanduser, not Path.home(): started without USERPROFILE or HOME, the launcher still opens.
@@ -47,7 +48,9 @@ VERSION = '0.3.6.50'  # fork: upstream 0.3.6 + this fork's changes
 # Fork: updates come from this fork's own releases (the latest one; -pre tags are published as normal releases).
 RELEASES_API = 'https://api.github.com/repos/Mevlock/uncharted_pc-dev/releases/latest'
 RELEASES_PAGE = 'https://github.com/Mevlock/uncharted_pc-dev/releases/latest'
-UPDATES = True
+# This custom build (Mevlock's dev merged into drakolordx7's community build with local fixes) never updates
+# itself or offers an update: a release would replace it. True brings the update check and offer back.
+UPDATES = False
 UPDATE_DIR = Path(tempfile.gettempdir()) / 'uncharted-update'
 # Never copied over an installation by an update (the package does not hold them either).
 USER_FILES = ('user', 'out', 'art', 'bbport.ini', 'input.ini', 'last_run.log')
@@ -105,11 +108,13 @@ RENDER_RESOLUTIONS = [('1080', "1920 × 1080 (the game's own)"),
                       ('quality', 'Quality: upscaled from 67%'),
                       ('balanced', 'Balanced: upscaled from 58%'),
                       ('performance', 'Performance: upscaled from 50%'),
+                      ('ultra-performance', 'Ultra Performance: upscaled from 33%'),
                       ('3840x2160', '3840 × 2160 (4K, experimental)'),
                       ('3840x1600', '3840 × 1600 (21:9 4K, experimental)'),
                       ('4k-quality', '4K output, Quality: from 67% (experimental)'),
                       ('4k-balanced', '4K output, Balanced: from 58% (experimental)'),
                       ('4k-performance', '4K output, Performance: from 50% (experimental)'),
+                      ('4k-ultra-performance', '4K output, Ultra Performance: from 33% (experimental)'),
                       ('ss-quality', 'Supersampled 2.25x: from native (experimental)'),
                       ('ss-performance', 'Supersampled 2.25x, faster: from 75% (experimental)')]
 # The 4K choices draw at that size whatever the window (scaled to it when presented); only they
@@ -118,13 +123,15 @@ RENDER_4K = {'3840x2160', '3840x1600'}
 # The 4K output choices: the scaled modes with a 4K output instead of the window's size (3840 x 1600 on
 # screens wider than 2:1, else 3840 x 2160), which the presenter then scales to the window: the upscaler's
 # 4K picture supersampled to the screen, like NVIDIA's DLDSR. The render size stays that fraction of 4K.
-RENDER_4K_UPSCALED = {'4k-quality': 1.5, '4k-balanced': 1.7, '4k-performance': 2.0}
+RENDER_4K_UPSCALED = {'4k-quality': 1.5, '4k-balanced': 1.7, '4k-performance': 2.0, '4k-ultra-performance': 3.0}
 # The supersampled choices (like NVIDIA's DLDSR 2.25x): rendered at the output size (or 75% of it), upscaled by the
 # anti-aliasing to 1.5 times it per axis and filtered back down by the presenter (post_process.frag, Lanczos).
 # The upscaled size stays within SUPERSAMPLED_PIXELS_MAX (a 3440 x 1440 screen's 1.5x); larger screens get less.
 SUPERSAMPLED = {'ss-quality': 1.0, 'ss-performance': 0.75}
 SUPERSAMPLED_PIXELS_MAX = 5160 * 2160
-RENDER_SCALES = {'native': 1.0, 'quality': 1.5, 'balanced': 1.7, 'performance': 2.0}
+# Ultra Performance (3x, this build's user's choice, as DLSS's own mode): the runtime needs a height of 360 or
+# more, so below a 1080p output's third it renders 384 rows (2.8x).
+RENDER_SCALES = {'native': 1.0, 'quality': 1.5, 'balanced': 1.7, 'performance': 2.0, 'ultra-performance': 3.0}
 RENDER_PIXELS_MAX = 3440 * 1440
 RENDER_PIXELS_MAX_BIG = 3840 * 2160  # the 4K choices
 # Wider than 16:9 (BB_ULTRAWIDE): the games' view is widened to the window, or the screen in
@@ -233,6 +240,44 @@ AIM_ASSIST_CHOICES = [('on', "On (the game's own)"), ('off', 'Off')]
 RESERVED_KEYS = {'Insert': 'Insert opens the in-game settings menu.',
                  'Alt_L': 'Left Alt frees the mouse cursor while held.'}
 
+# Fixes page (drakolordx7's community build): fixes that cost speed, so they run only where they help unless the
+# player picks. key -> (title, hint, {choice: {variable: value}}); 'auto' sets nothing (run.py's and the
+# runtime's per-game defaults). The idle job threads are on the Game page (job_threads).
+FIXES = {
+    'fix_u2_mesh': (
+        'Checkpoint crash fix',
+        'Fixes "iSubMesh < m_numSubMeshInstances" crashes in Uncharted 1 and 2 after checkpoints and cutscenes. '
+        'Costs a lot of FPS in Uncharted 3. Automatic: on in Uncharted 1 and 2, off in Uncharted 3.',
+        {'on': {'BB_SCALAR_COPY64_SYNC': '2', 'BB_SCALAR_COPY64_DEFER': '1'},
+         'off': {'BB_SCALAR_COPY64_SYNC': '0', 'BB_SCALAR_COPY64_DEFER': '0'}}),
+    'fix_tiny_readback': (
+        'Aim and turret focus',
+        'Keeps the picture sharp while you aim or use a turret (the focus distance the game reads from the GPU). '
+        'No measurable FPS cost. Automatic: on in all three games.',
+        {'on': {'BB_READBACK_SMALL': '1'}, 'off': {'BB_READBACK_SMALL': '0'}}),
+    'fix_small_buffers': (
+        'Brightness flicker fix',
+        'Fixes black weapons and brightness that flickers or gets stuck. Automatic: on in Uncharted 2 and 3.',
+        {'on': {'BB_READBACK_SMALL_BUFFERS': '1'}, 'off': {'BB_READBACK_SMALL_BUFFERS': '0'}}),
+    'fix_small_gate': (
+        'Sinking characters fix',
+        'Stops characters sinking into the ground, floating or twitching by waiting for the GPU results the game '
+        'reads. Costs FPS in heavy scenes. Automatic: on in Uncharted 3 only.',
+        {'on': {'BB_READBACK_SMALL_GATE': '1', 'BB_COPY64_EOP_READBACK': '1'},
+         'off': {'BB_READBACK_SMALL_GATE': '0', 'BB_COPY64_EOP_READBACK': '0'}}),
+    'fix_vram': (
+        'Small video memory mode',
+        'Aims to keep the game within the video memory of 4 to 8 GB cards. Automatic: on for cards up to 8 GB.',
+        {'on': {'BB_VRAM_LEGACY': '0'}, 'off': {'BB_VRAM_LEGACY': '1'}}),
+    'fix_thread_prio': (
+        'PS4 thread priorities',
+        'Gives the game threads their PS4 priorities. Can stall Uncharted 1. Automatic: off.',
+        {'on': {'BB_THREAD_PRIO': '1'}, 'off': {'BB_THREAD_PRIO': '0'}}),
+}
+FIX_CHOICES = [('auto', 'Automatic'), ('on', 'On'), ('off', 'Off')]
+# Saves page: how many automatic backups (taken before a game starts) stay.
+BACKUP_KEEP = [(n, n) for n in ('3', '5', '10', '20', '50')]
+
 APP_DEFAULTS = {'game_dir': '', 'game_dir_u1': '', 'game_dir_u2': '', 'game_dir_u3': '', 'user_dir': '', 'start': 'u1', 'language': '1', 'ui_language': '', 'player_name': '',
                 'fullscreen': False, 'present_mode': 'Mailbox', 'frame_rate': '60', 'fps_limit': '0', 'show_fps': False, 'bloom': True, 'depth_of_field': '1', 'skip_intro': False, 'job_threads': 'auto', 'unlock_chapters': False, 'unlock_rewards': False, 'prep_unknown_versions': False, 'skip_friends_notice': True, 'anisotropy': '0',
                 'window_size': '1920x1080', 'render_resolution': '1080', 'ultrawide': 'auto', 'fov': '100', 'scaler': 'fsr1', 'sharpening': '500',
@@ -243,6 +288,7 @@ APP_DEFAULTS = {'game_dir': '', 'game_dir_u1': '', 'game_dir_u2': '', 'game_dir_
                 'mouse_aim_sensitivity': '1.0', 'mouse_vertical': '1.0',
                 'free_view_smoothing': False, 'key_icons': False, 'aim_assist': 'on',
                 'pad_invert_y': False, 'pad_background': False, 'pad_vibration': True, 'pad_vibration_strength': '100', 'walk_speed': '65', 'button_prompts': 'auto', 'key_bindings': {}, 'pad_bindings': {}, 'check_updates': True, 'notes_hide_after_update': False,
+                'auto_backup': True, 'backup_keep': '10', **{key: 'auto' for key in FIXES},
                 'trophy_game': 'u1', 'art_banner': '', 'art_u1': '', 'art_u2': '', 'art_u3': '', 'art_crops': {},
                 **{f'{game}_infinite_{cheat}': False for game, _t, _s, _e in GAMES for cheat in ('health', 'ammo')},
                 **{f'{game}_devmode': False for game, _t, _s, _e in GAMES},
@@ -365,6 +411,49 @@ def set_ini(key, value):
     if not found:
         out.append(f'{key}={value}')
     write_atomic(path, '\n'.join(out) + '\n')
+
+
+def saves_user_dir(s):
+    """The folder the game keeps its saves in (Game page, else user/ beside the launcher)."""
+    return Path(str(s.get('user_dir') or '').strip() or DATA_DIR / 'user')
+
+
+def backup_keep(s):
+    try:
+        return max(1, min(100, int(str(s.get('backup_keep') or '10'))))
+    except ValueError:
+        return 10
+
+
+def backup_before_launch(s):
+    """The automatic backup of every save (the in-game save slots included) before a game starts (Saves page),
+    so a crash that damages a save can be undone; None when it is off, there are no saves or nothing changed."""
+    if not s.get('auto_backup', True):
+        return None
+    return uncharted_saves.auto_backup(saves_user_dir(s), backup_keep(s), game=game_info(game_folder(s, s['start'])))
+
+
+_SAVE_EDITOR = []
+
+
+def load_save_editor():
+    """scripts/save_editor.py (BB_SAVE_EDITOR names another copy), or None. The launcher uses
+    describe(save_dir) -> str or dict for the Saves list and open_editor(save_dir, game=, parent=)
+    for the Edit button."""
+    if not _SAVE_EDITOR:
+        module = None
+        for path in (os.environ.get('BB_SAVE_EDITOR'), PORT_DIR / 'scripts' / 'save_editor.py'):
+            if path and Path(path).is_file():
+                try:
+                    import importlib.util
+                    spec = importlib.util.spec_from_file_location('save_editor', str(path))
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    break
+                except Exception:  # a broken editor must not break the launcher
+                    module = None
+        _SAVE_EDITOR.append(module)
+    return _SAVE_EDITOR[0]
 
 
 def game_info(folder):
@@ -726,6 +815,8 @@ def render_sizes(s, start=None):
     if width * height > limit:
         shrink = (limit / (width * height)) ** 0.5
         width, height = width * shrink, height * shrink
+    if height < 368 and RENDER_SCALES.get(choice, RENDER_4K_UPSCALED.get(choice, 1.0)) >= 3.0:
+        width, height = width * 384 / height, 384
     # The game asserts width % 16 == 0; its bloom chain needs a height that halves cleanly
     # (2016x848: its bloom downsample chain turned treasure glints into big white diamonds,
     # 2016x864 was fine): nearest multiple of 32.
@@ -936,6 +1027,8 @@ def game_environment(s, start=None):
             env['BB_PREP_SCREEN'] = '0'
         elif str(s.get('preparation_speed') or 'all') == 'half':
             env['BB_SHIP_THREADS'] = str(max(1, (os.cpu_count() or 2) // 2))
+    for key, (_title, _hint, choices) in FIXES.items():
+        env.update(choices.get(str(s.get(key) or 'auto'), {}))
     for item in str(s['extra_env']).split():
         if '=' in item:
             key, value = item.split('=', 1)
@@ -963,7 +1056,8 @@ COLORS = {'surface': SURFACE, 'card': CARD, 'card_hi': CARD_HI, 'line': LINE, 't
           'button': '#2a2117', 'button_hi': '#36291c'}
 # Sidebar icons (Segoe Fluent Icons on Windows 11, Segoe MDL2 Assets on Windows 10).
 NAV_ICONS = {'play': '\ue768', 'game': '\ue7fc', 'display': '\ue7f4', 'controls': '\ue765',
-             'cheats': '\ue945', 'trophies': '\ue734', 'advanced': '\ue713', 'log': '\ue8a5'}
+             'cheats': '\ue945', 'fixes': '\ue90f', 'trophies': '\ue734', 'saves': '\ue74e',
+             'advanced': '\ue713', 'log': '\ue8a5'}
 # Trophy grades as the console colours them (the platinum cool white-blue, the rest metal).
 TROPHY_COLORS = {'P': '#9fd0f5', 'G': GOLD, 'S': '#cfd3da', 'B': '#cf8548'}
 RUST, RUST_HI = GOLD, GOLD_HI
@@ -1341,8 +1435,8 @@ class Launcher:
         tk.Frame(side, bg=LINE, height=1).pack(fill='x', padx=18, pady=(16, 14))
         self.nav, self.nav_pills, self.nav_icons, self.nav_marks, self.current_page = {}, {}, {}, {}, None
         for name, title in (('play', _('Play')), ('game', _('Game')), ('cheats', _('Cheats')), ('display', _('Display')),
-                            ('controls', _('Controls')), ('trophies', _('Trophies')), ('advanced', _('Advanced')),
-                            ('log', _('Log'))):
+                            ('controls', _('Controls')), ('fixes', _('Fixes')), ('trophies', _('Trophies')),
+                            ('saves', _('Saves')), ('advanced', _('Advanced')), ('log', _('Log'))):
             row = tk.Frame(side, bg=BG, cursor='hand2')
             row.pack(fill='x', padx=(0, 12), pady=2)
             mark = tk.Frame(row, bg=BG, width=self.px(3))
@@ -1400,7 +1494,9 @@ class Launcher:
         self.build_game()
         self.build_display()
         self.build_controls()
+        self.build_fixes()
         self.build_trophies()
+        self.build_saves()
         self.build_cheats()
         self.build_advanced()
         self.build_log()
@@ -1440,6 +1536,8 @@ class Launcher:
             self._nav_style(n, active=(n == name))
         if name == 'play':
             self.refresh()
+        elif name == 'saves':
+            self.render_saves()
         elif name == 'trophies':
             self.trophy_info.clear()  # the game folder or the language may have changed
             self.trophy_state = None
@@ -2144,6 +2242,13 @@ class Launcher:
         for action, var in self.pad_vars.items():
             var.set(DEFAULT_PAD[action])
 
+    # ---- fixes -------------------------------------------------------------------------------
+    def build_fixes(self):
+        f = self.page('fixes', _('Fixes'), _('Leave these on Automatic unless you see the problem a fix is for.'))
+        for key, (title, hint, _choices) in FIXES.items():
+            self.row(f, _(title), self.choice(f, key, FIX_CHOICES, 16), _(hint))
+        self.note(f, _('Changes apply when the game starts.'))
+
     # ---- trophies ----------------------------------------------------------------------------
     def build_trophies(self):
         tk = self.tk
@@ -2303,6 +2408,219 @@ class Launcher:
             except Exception:
                 pass
         self.root.after(1500, self.poll_trophies)
+
+    # ---- saves ---------------------------------------------------------------------------------
+    def build_saves(self):
+        f = self.page('saves', _('Saves'), _('Your saves, the save editor and backups.'))
+        self.save_details = {}
+        self.save_card = self.new_card(f, _('Your saves'))
+        self.save_body = self.tk.Frame(self.save_card.inner, bg=CARD)
+        self.save_body.grid(row=1, column=0, columnspan=4, sticky='we')
+        self.save_body.columnconfigure(0, weight=1)
+        self.note(f, _('The save slots, the story save and the checkpoints are in the in-game menu (Insert). '
+                       'A backup of a game holds its in-game save slots too.'), top=10)
+        self.section(f, _('Backups'))
+        self.check(f, 'auto_backup', _('Back up the saves before every game start'),
+                   _('Skipped if nothing changed.'))
+        self.row(f, _('Automatic backups to keep'), self.choice(f, 'backup_keep', BACKUP_KEEP, width=8))
+        inner = self.target(f)
+        holder = self.tk.Frame(inner, bg=CARD)
+        holder.grid(row=self.next_row(inner), column=0, columnspan=2, sticky='w', pady=(14, 4))
+        self.pill(holder, _('Back up all'), lambda: self.backup_saves('all'), kind='primary').pack(side='left')
+        self.pill(holder, _('Import backup…'), self.import_save_backup).pack(side='left', padx=(8, 0))
+        self.pill(holder, _('Open the backups folder'), self.open_backups).pack(side='left', padx=(8, 0))
+        self.backup_card = self.page_cards[f]
+        self.backup_body = self.tk.Frame(inner, bg=CARD)
+        self.backup_body.grid(row=self.next_row(inner), column=0, columnspan=4, sticky='we', pady=(8, 0))
+        self.backup_body.columnconfigure(0, weight=1)
+
+    def save_game_name(self, key):
+        names = {k: f'{t} · {s}' for k, t, s, _e in GAMES}
+        names.update(shared=_('Shared collection profile'), all=_('All games'))
+        return names.get(key, key or '?')
+
+    def save_running(self):
+        return bool(self.process) or uncharted_saves.game_process_running()
+
+    def render_saves(self):
+        tk = self.tk
+        user = saves_user_dir(self.current())
+        describe = getattr(load_save_editor(), 'describe', None)
+        for child in self.save_body.winfo_children():
+            child.destroy()
+        try:
+            found = uncharted_saves.list_saves(user)
+        except OSError:
+            found = []
+        row = 0
+        for key in ('u1', 'u2', 'u3', 'shared', None):
+            group = [s for s in found if s['game'] == key]
+            if not group:
+                continue
+            head = tk.Frame(self.save_body, bg=CARD)
+            head.grid(row=row, column=0, sticky='we', pady=(14 if row else 2, 6))
+            tk.Label(head, text=self.save_game_name(key) if key else _('Other saves'), bg=CARD, fg=TEXT,
+                     font=self.font_ui_md, anchor='w').pack(side='left')
+            if key:
+                self.pill(head, _('Back up'), lambda k=key: self.backup_saves(k), padding=(14, 6)).pack(side='right')
+            row += 1
+            for save in group:
+                line = tk.Frame(self.save_body, bg=CARD_HI)
+                line.grid(row=row, column=0, sticky='we', pady=(0, 4))
+                row += 1
+                text = tk.Frame(line, bg=CARD_HI)
+                text.pack(side='left', fill='x', expand=True, padx=12, pady=6)
+                tk.Label(text, text=save['subtitle'] or save['dir'], bg=CARD_HI, fg=TEXT, font=self.font_ui,
+                         anchor='w').pack(anchor='w')
+                when = time.strftime('%d %b %Y %H:%M', time.localtime(save['modified'])) if save['modified'] else '?'
+                extra = ' · '.join(x for x in (save['detail'].replace('\n', ' · ').strip(' ·'), save['dir'],
+                                               _('Modified {}').format(when)) if x)
+                details = self.save_describe(describe, save)
+                if details:
+                    extra += '\n' + details
+                tk.Label(text, text=extra, bg=CARD_HI, fg=MUTED, font=self.font_ui_sm, anchor='w', justify='left',
+                         wraplength=self.px(560)).pack(anchor='w')
+                if key in ('u1', 'u2', 'u3'):
+                    self.pill(line, _('Edit'), lambda s=save: self.edit_save(s), background=CARD_HI,
+                              padding=(14, 6)).pack(side='right', padx=10)
+        if not row:
+            tk.Label(self.save_body, text=_('No saves yet. They appear here once a game has saved.'), bg=CARD,
+                     fg=MUTED, font=self.font_ui, anchor='w').grid(row=0, column=0, sticky='w', pady=(4, 0))
+        self.save_card.refit()
+        self.render_backups()
+
+    def save_describe(self, describe, save):
+        """save_editor.describe() of a save as one line (cached per save and modification time)."""
+        if not describe:
+            return ''
+        key = (str(save['path']), save['modified'])
+        if key not in self.save_details:
+            try:
+                value = describe(str(save['path']))
+            except Exception:  # the editor cannot read this save: show the time only
+                value = None
+            if isinstance(value, dict):
+                value = ' · '.join(f'{k}: {v}' for k, v in value.items() if v not in (None, ''))
+            self.save_details[key] = str(value)[:200] if value else ''
+        return self.save_details[key]
+
+    def render_backups(self):
+        tk = self.tk
+        for child in self.backup_body.winfo_children():
+            child.destroy()
+        backups = uncharted_saves.list_backups(uncharted_saves.backup_dir(saves_user_dir(self.current())))
+        kinds = {'manual': _('manual'), 'auto': _('automatic'), 'before-restore': _('before a restore'),
+                 'before-edit': _('before editing'), 'imported': _('imported')}
+        if not backups:
+            tk.Label(self.backup_body, text=_('No backups yet.'), bg=CARD, fg=MUTED, font=self.font_ui,
+                     anchor='w').grid(row=0, column=0, sticky='w')
+        for row, backup in enumerate(backups[:40]):
+            line = tk.Frame(self.backup_body, bg=CARD_HI)
+            line.grid(row=row, column=0, sticky='we', pady=(0, 4))
+            text = tk.Frame(line, bg=CARD_HI)
+            text.pack(side='left', fill='x', expand=True, padx=12, pady=6)
+            usable = backup['manifest'] is not None
+            tk.Label(text, text=self.save_game_name(backup['game']) if usable else backup['name'], bg=CARD_HI,
+                     fg=TEXT if usable else MUTED, font=self.font_ui, anchor='w').pack(anchor='w')
+            when = backup['created'].replace('T', ' ')[:16] or \
+                time.strftime('%Y-%m-%d %H:%M', time.localtime(backup['mtime']))
+            tk.Label(text, text=f"{when} · {kinds.get(backup['kind'], backup['kind'])} · "
+                                f"{max(1, backup['size'] // 1024)} KB · {backup['name']}",
+                     bg=CARD_HI, fg=MUTED, font=self.font_ui_sm, anchor='w').pack(anchor='w')
+            self.pill(line, _('Delete'), lambda b=backup: self.delete_save_backup(b), background=CARD_HI,
+                      padding=(14, 6)).pack(side='right', padx=(4, 10))
+            if usable:
+                self.pill(line, _('Restore'), lambda b=backup: self.restore_save_backup(b['path']),
+                          background=CARD_HI, padding=(14, 6)).pack(side='right')
+        self.backup_card.refit()
+
+    def backup_saves(self, key):
+        s = self.current()
+        try:
+            made = uncharted_saves.create_backup(saves_user_dir(s), key, game=game_info(game_folder(s, s['start'])))
+        except (OSError, uncharted_saves.SaveError) as error:
+            self.messagebox.showerror(NAME, _('Could not create the backup: {}').format(error))
+            return
+        if not made:
+            self.messagebox.showinfo(NAME, _('No saves yet. They appear here once a game has saved.'))
+            return
+        self.status.configure(text=_('Backup created: {}').format(made.name), fg=MUTED)
+        self.render_backups()
+
+    def restore_save_backup(self, path):
+        if self.save_running():
+            self.messagebox.showerror(NAME, _('Close the game first.'))
+            return
+        manifest = uncharted_saves.read_manifest(path) or {}
+        game = self.save_game_name('all' if manifest.get('format') == uncharted_saves.OLD_FORMAT
+                                   else manifest.get('game'))
+        created = str(manifest.get('created', '')).replace('T', ' ')
+        if not self.messagebox.askyesno(NAME, _('Restore {}? The current saves of this game are backed up first.')
+                                        .format(f'{game} ({created})')):
+            return
+        s = self.current()
+        user = saves_user_dir(s)
+        info = game_info(game_folder(s, s['start']))
+        expected = set(uncharted_saves.title_ids(user)) or ({info['id']} if info else set())
+        try:
+            _done, before = uncharted_saves.restore_backup(
+                user, path, backup_keep(s), self.save_running, expected or None, info)
+        except (OSError, uncharted_saves.SaveError) as error:
+            self.messagebox.showerror(NAME, _('Could not restore the backup: {}').format(error))
+            return
+        self.save_details.clear()
+        self.render_saves()
+        self.messagebox.showinfo(NAME, _('Saves restored. The previous saves are in {}.').format(before.name)
+                                 if before else _('Saves restored.'))
+
+    def delete_save_backup(self, backup):
+        if not self.messagebox.askyesno(NAME, _('Delete the backup {}? This cannot be undone.').format(backup['name'])):
+            return
+        try:
+            uncharted_saves.delete_backup(backup['path'], backup['path'].parent)
+        except (OSError, uncharted_saves.SaveError) as error:
+            self.messagebox.showerror(NAME, _('Could not delete the backup: {}').format(error))
+        self.render_backups()
+
+    def import_save_backup(self):
+        source = self.filedialog.askopenfilename(title=_('Import a save backup'),
+                                                 filetypes=[(_('Save backup'), '*.zip')])
+        if not source:
+            return
+        try:
+            made = uncharted_saves.import_backup(source, uncharted_saves.backup_dir(saves_user_dir(self.current())))
+        except (OSError, uncharted_saves.SaveError) as error:
+            self.messagebox.showerror(NAME, _('Could not import the backup: {}').format(error))
+            return
+        self.status.configure(text=_('Backup imported: {}').format(made.name), fg=MUTED)
+        self.render_backups()
+
+    def open_backups(self):
+        folder = uncharted_saves.backup_dir(saves_user_dir(self.current()))
+        folder.mkdir(parents=True, exist_ok=True)
+        self.open_path(folder)
+
+    def edit_save(self, save):
+        """The Edit button: save_editor.open_editor(save_dir, game='u1'|'u2'|'u3', parent=<Tk root>) from
+        scripts/save_editor.py, after a backup of that game; only while no game runs."""
+        editor = load_save_editor()
+        if not editor or not callable(getattr(editor, 'open_editor', None)):
+            self.messagebox.showinfo(NAME, _('The save editor is not part of this build yet.'))
+            return
+        if self.save_running():
+            self.messagebox.showerror(NAME, _('Close the game first.'))
+            return
+        s = self.current()
+        user = saves_user_dir(s)
+        try:
+            uncharted_saves.create_backup(user, save['game'], kind='before-edit',
+                                          game=game_info(game_folder(s, s['start'])))
+            uncharted_saves.prune(uncharted_saves.backup_dir(user), backup_keep(s), kind='before-edit')
+            editor.open_editor(str(save['path']), game=save['game'], parent=self.root)
+        except Exception as error:  # the editor is a separate tool: report, keep the launcher running
+            self.messagebox.showerror(NAME, _('Could not open the save editor: {}').format(error))
+        self.save_details.clear()
+        self.render_saves()
 
     def build_cheats(self):
         f = self.page('cheats', _('Cheats'), _('Each cheat only affects its own game; changes apply when the game starts.'))
@@ -2623,6 +2941,13 @@ class Launcher:
             self.messagebox.showerror(NAME, _('This game is not in the chosen folder.'))
             return
         self.set_log('')
+        if not prepare:
+            try:
+                made = backup_before_launch(self.app)
+                if made:
+                    self.append(_('Automatic backup: {}').format(made.name) + '\n')
+            except (OSError, uncharted_saves.SaveError) as error:
+                self.append(_('Automatic backup failed: {}').format(error) + '\n')
         env = game_environment(self.app)
         if prepare:
             # No window and no game (BB_PREPARE_ONLY): the progress comes back as PREP lines for the bar.
@@ -3237,6 +3562,12 @@ def play_without_window(settings):
     log_dir = Path(settings.get('user_dir') or DATA_DIR / 'user')
     with open_run_log(log_dir) as log:
         log.write(log_header(settings))
+        try:
+            made = backup_before_launch(settings)
+            if made:
+                log.write(f'Automatic backup: {made.name}\n')
+        except (OSError, uncharted_saves.SaveError) as error:
+            log.write(f'Automatic backup failed: {error}\n')
         process = subprocess.Popen(run_command(), cwd=PORT_DIR, env=game_environment(settings),
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, creationflags=NO_WINDOW)

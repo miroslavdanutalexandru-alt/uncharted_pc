@@ -79,13 +79,14 @@ class LauncherTranslationTests(unittest.TestCase):
                  if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == '_'
                  and node.args and not isinstance(node.args[0], ast.Constant)}
         # A new _(variable) needs its source list added to variable_texts() (and here).
-        self.assertEqual(sites, {'t', 'title', 'subtitle', "subtitle.split(' · ')[0]", 'RESERVED_KEYS[sym]', 'SWITCH_CHEAT_TITLES[cheat]',
+        self.assertEqual(sites, {'t', 'title', 'hint', 'subtitle', "subtitle.split(' · ')[0]", 'RESERVED_KEYS[sym]', 'SWITCH_CHEAT_TITLES[cheat]',
                                  'trophies.GRADE_NAMES[g]', "trophies.GRADE_NAMES.get(grade, 'Bronze')"})
         texts = variable_texts()
         self.assertIn('Cross ✕', texts)
         self.assertIn('Look left', texts)
         self.assertIn('Platinum', texts)
         self.assertIn('One-Hit Kills', texts)
+        self.assertIn('Sinking characters fix', texts)
         self.assert_translated(texts)
 
     def assert_translated(self, labels):
@@ -129,6 +130,7 @@ def variable_texts():
         texts |= {title, subtitle, subtitle.split(' · ')[0]}
     texts |= set(launcher['RESERVED_KEYS'].values()) | set(trophies['GRADE_NAMES'].values())
     texts |= set(launcher['SWITCH_CHEAT_TITLES'].values())
+    texts |= {text for title, hint, _choices in launcher['FIXES'].values() for text in (title, hint)}
     return texts
 
 

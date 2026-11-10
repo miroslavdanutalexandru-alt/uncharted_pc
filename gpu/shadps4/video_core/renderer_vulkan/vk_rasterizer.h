@@ -181,7 +181,15 @@ public:
     /// bbport: U3's auto-exposure value, a 16-byte buffer its compute shaders write and its CPU
     /// code reads. The dispatch notes it and the next end-of-pipe event copies it to guest memory
     /// without waiting (see SmallReadBackMode; BB_READBACK_SMALL_BUFFERS=0: off).
-    void NoteSmallWrittenBuffers(const Shader::Info& stage);
+    /// BB_READBACK_SMALL_GATE=1 (drakolordx7's full gate; run.py: on in Uncharted 3): every small
+    /// buffer a dispatch writes is noted and the next end-of-pipe label waits for its landing.
+    /// True when the dispatch noted a gated range (it is then submitted at once).
+    bool NoteSmallWrittenBuffers(const Shader::Info& stage);
+    /// bbport (BB_COPY64_EOP_READBACK=1, from drakolordx7's community build; run.py: on in
+    /// Uncharted 3): the dwords a dispatch of the 64-dword copy shader (6a6422a9) writes, when they
+    /// total 64 KiB or less, are read back at the next end-of-pipe event, and that event's label
+    /// waits for them. True when the dispatch noted such a range (it is then submitted at once).
+    bool NoteCopy64Readback(const Shader::Info& stage);
     void ReadBackSmallWrittenBuffers();
     /// Before a guest-visible write: fences deferred earlier are written first.
     /// bbport: fences deferred to the Vulkan recording thread not written yet.
@@ -478,6 +486,7 @@ private:
     VideoCore::TextureCache texture_cache;
     std::mutex small_written_mutex;
     std::vector<std::pair<VAddr, u32>> small_written_buffers;
+    std::vector<std::pair<VAddr, u32>> copy64_readbacks; ///< NoteCopy64Readback; small_written_mutex
     AmdGpu::Liverpool* liverpool;
     Core::MemoryManager* memory;
     boost::icl::interval_set<VAddr> mapped_ranges;

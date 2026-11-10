@@ -140,6 +140,42 @@ class SaveManagerTests(unittest.TestCase):
         leftovers = [p.name for p in self.user.iterdir() if p.name.startswith('.restore')]
         self.assertEqual(leftovers, [])
 
+    def test_backup_holds_the_in_game_save_slots_of_its_game(self):
+        slots = self.user / 'savedata/1' / f'{TITLE}{saves.INGAME_SLOTS}'
+        for path, data in (('u1/slot1/SAVEDATA010/USR-DATA', b'u1-slot-v1'), ('u3/slot1/x', b'u3-slot'),
+                           ('auto/SAVEDATA010/USR-DATA', b'auto-repair')):
+            (slots / path).parent.mkdir(parents=True, exist_ok=True)
+            (slots / path).write_bytes(data)
+        backup = saves.create_backup(self.user, 'u1')
+        manifest = saves.validate_backup(backup)
+        self.assertEqual(manifest['title_ids'], [TITLE])
+        names = {f['path'] for f in manifest['files']}
+        self.assertIn(f'savedata/1/{TITLE}.backups/u1/slot1/SAVEDATA010/USR-DATA', names)
+        self.assertFalse([n for n in names if '/u3/' in n or '/auto/' in n], names)
+        self.assertIn(f'savedata/1/{TITLE}.backups/u3/slot1/x',
+                      {f['path'] for f in saves.validate_backup(saves.create_backup(self.user, 'all'))['files']})
+        (slots / 'u1/slot1/SAVEDATA010/USR-DATA').write_bytes(b'u1-slot-v2')
+        saves.restore_backup(self.user, backup)
+        self.assertEqual((slots / 'u1/slot1/SAVEDATA010/USR-DATA').read_bytes(), b'u1-slot-v1')
+        self.assertEqual((slots / 'u3/slot1/x').read_bytes(), b'u3-slot')
+        self.assertEqual((slots / 'auto/SAVEDATA010/USR-DATA').read_bytes(), b'auto-repair')
+
+    def test_restore_of_a_backup_without_in_game_slots_keeps_them(self):
+        backup = saves.create_backup(self.user, 'u1')
+        slot = self.user / 'savedata/1' / f'{TITLE}{saves.INGAME_SLOTS}' / 'u1/slot1/USR-DATA'
+        slot.parent.mkdir(parents=True)
+        slot.write_bytes(b'newer slot')
+        saves.restore_backup(self.user, backup)
+        self.assertEqual(slot.read_bytes(), b'newer slot')
+
+    def test_rejects_another_games_in_game_slots(self):
+        name = f'savedata/1/{TITLE}.backups/u3/slot1/x'
+        path = Path(self.temp.name) / 'slots.zip'
+        craft_zip(path, {name: b'x'}, {'format': saves.FORMAT, 'game': 'u1', 'files': [
+            {'path': name, 'size': 1, 'sha256': '2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881'}]})
+        with self.assertRaises(saves.SaveError):
+            saves.validate_backup(path)
+
     def test_restore_rolls_back_when_a_rename_fails(self):
         backup = saves.create_backup(self.user, 'u1')
         make_save(self.user, 'SAVEDATA010', b'u1-game-v2')

@@ -23,10 +23,11 @@ if [[ ! -x out/pyenv/Scripts/python.exe ]]; then
     "$python" -m venv out/pyenv
 fi
 out/pyenv/Scripts/python.exe -m pip install -q --disable-pip-version-check pyinstaller pillow iced-x86
-# The scripts run inside Uncharted.exe (--script): the standard modules they import come along.
+# The scripts run inside Uncharted.exe (--script): the standard modules they import come along
+# (datetime and hmac for scripts/save_editor.py, which the Saves page loads from the folder).
 hidden=()
-for module in argparse base64 collections hashlib json re shutil struct tempfile zlib ctypes.wintypes cheats \
-              uncharted_art uncharted_fonts uncharted_i18n uncharted_widgets bbport_steam PIL.ImageTk iced_x86; do
+for module in argparse base64 collections datetime hashlib hmac json re shutil struct tempfile zlib ctypes.wintypes \
+              cheats uncharted_saves uncharted_art uncharted_fonts uncharted_i18n uncharted_widgets bbport_steam PIL.ImageTk iced_x86; do
     hidden+=(--hidden-import "$module")
 done
 out/pyenv/Scripts/python.exe -m PyInstaller --noconfirm --clean --log-level WARN --windowed \
@@ -57,6 +58,7 @@ ldd "$dest/bin/bb-probe.exe" "$dest/bin/bb-gpu-capabilities.exe" |
     done
 # Only what run.py runs to prepare a game (Bloodborne's patch and mod tools stay out).
 cp scripts/prepare.py scripts/link_modules.py scripts/link_libc.py scripts/content_profile.py scripts/trophies.py scripts/isa_rewrite.py "$dest/scripts/"
+cp scripts/save_editor.py "$dest/scripts/"  # the Saves page's Edit button (launcher: load_save_editor)
 cp patches/redzone.json "$dest/patches/"  # red-zone-safe guest stores (link_modules.py)
 cp run.py LICENSE "$dest/"
 # Shader preparation: the variant lists, pipeline keys and shader location indexes per release.

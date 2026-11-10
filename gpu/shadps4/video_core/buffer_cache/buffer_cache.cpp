@@ -1522,12 +1522,13 @@ void BufferCache::DrainSharedLandings() {
     }
 }
 
-bool BufferCache::DeferGuestCopy(VAddr src, VAddr dst, u64 size) {
+bool BufferCache::DeferGuestCopy(VAddr src, VAddr dst, u64 size, bool guest_part) {
     static const bool enabled = [] {
         const char* env = std::getenv("BB_SCALAR_COPY64_DEFER");
         return !(env && env[0] == '0');
     }();
-    if (!enabled || !side_queue || land_stopping.load(std::memory_order_acquire) || size == 0 ||
+    if ((guest_part && !enabled) || !side_queue || land_stopping.load(std::memory_order_acquire) ||
+        size == 0 ||
         size > SideQueue::StagingSize / 2 || !memory->IsValidGpuMapping(src, size) ||
         !memory->IsValidGpuMapping(dst, size)) {
         return false;
@@ -1570,7 +1571,10 @@ bool BufferCache::DeferGuestCopy(VAddr src, VAddr dst, u64 size) {
     }
     landing->tick = tick;
     // The guest part of the copy now; the GPU-written bytes follow when they have landed.
-    memory->TryWriteBacking(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(src), size);
+    if (guest_part) {
+        memory->TryWriteBacking(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(src),
+                                size);
+    }
     {
         std::scoped_lock lk{landing_mutex};
         if (landing_stop) {

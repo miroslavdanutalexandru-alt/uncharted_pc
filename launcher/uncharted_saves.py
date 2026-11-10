@@ -41,6 +41,11 @@ NAME_RE = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,63}$')
 MAX_TOTAL = 1 << 30          # uncompressed bytes a backup may hold (saves are a few MB)
 MAX_FILES = 20000
 STAMP = '%Y%m%d-%H%M%S'
+# The in-game save slots (gpu/shim/bbport_saves.cpp): savedata/<user>/<title>.backups/u<game>/ holds a game's
+# five slots, its story save, the save from before the last load and the practice copy. A backup of a game
+# holds that folder too; the auto-repair copies (<title>.backups/auto) and the one-time backup are left out.
+INGAME_SLOTS = '.backups'
+INGAME_GAMES = ('u1', 'u2', 'u3')
 DELETE_BACKUPS_KEEP = 50     # backups made before deleting a slot: the only copy of that slot, so many
 log = logging.getLogger('uncharted.saves')
 
@@ -78,7 +83,7 @@ def _title_dirs(user_dir):
         if not user.is_dir() or user.name.startswith('.'):
             continue
         for title in sorted(user.iterdir()):
-            if title.is_dir() and not title.name.startswith('.') and not title.name.endswith('.memory'):
+            if title.is_dir() and not title.name.startswith('.') and not title.name.endswith(('.memory', INGAME_SLOTS)):
                 yield user, title
 
 
@@ -99,6 +104,9 @@ def units(user_dir, scope, titles=None):
                 continue
             if scope == 'all' or unit_game(entry.name) == scope:
                 found.append(f'savedata/{pair}/{entry.name}')
+        for game in INGAME_GAMES if scope == 'all' else ((scope,) if scope in INGAME_GAMES else ()):
+            if (user / f'{title.name}{INGAME_SLOTS}' / game).is_dir():
+                found.append(f'savedata/{user.name}/{title.name}{INGAME_SLOTS}/{game}')
         memory = user / f'{title.name}.memory'
         if scope == 'all' and memory.is_dir():
             found.append(f'savedata/{user.name}/{memory.name}')
@@ -225,7 +233,7 @@ def create_backup(user_dir, scope, dest=None, kind='manual', game=None, now=None
     files = []
     for rel, path in _files_of(user_dir, found):
         files.append({'path': rel, 'size': path.stat().st_size, 'sha256': _sha256(path)})
-    titles = sorted({u.split('/')[2] for u in found if u.startswith('savedata/') and len(u.split('/')) > 3})
+    titles = sorted({_title_of(u.split('/')[2]) for u in found if u.startswith('savedata/') and len(u.split('/')) > 3})
     manifest = {'format': FORMAT, 'created': time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now)),
                 'game': scope, 'kind': kind, 'title_ids': titles,
                 'game_id': (game or {}).get('id', ''), 'game_version': (game or {}).get('version', ''),
@@ -334,9 +342,17 @@ def _unit_of(parts):
         return None
     if parts[2].endswith('.memory') and TITLE_RE.match(parts[2][:-len('.memory')]):
         return parts[:3]
+    if (parts[2].endswith(INGAME_SLOTS) and TITLE_RE.match(parts[2][:-len(INGAME_SLOTS)])
+            and parts[3] in INGAME_GAMES):
+        return parts[:4]
     if TITLE_RE.match(parts[2]) and NAME_RE.match(parts[3]) and len(parts) >= 5:
         return parts[:4]
     return None
+
+
+def _title_of(name):
+    """The title (or user/title pair) an in-game slots folder (<title>.backups) belongs to."""
+    return name[:-len(INGAME_SLOTS)] if name.endswith(INGAME_SLOTS) else name
 
 
 def validate_backup(zip_path, expected_titles=None):
@@ -380,7 +396,10 @@ def validate_backup(zip_path, expected_titles=None):
                 if old and parts[0] == 'trophy':
                     continue  # Canneli's backups may hold other trophy files: not restored
                 raise SaveError(f'the backup contains a file outside the save folders: {info.filename}')
-            if unit[0] == 'savedata' and len(unit) == 4 and scope != 'all' and unit_game(unit[3]) != scope:
+            ingame = unit[0] == 'savedata' and unit[2].endswith(INGAME_SLOTS)
+            if ingame and scope not in ('all', unit[3]):
+                raise SaveError(f'the backup of {scope} contains another game\'s save slots: {info.filename}')
+            if unit[0] == 'savedata' and len(unit) == 4 and not ingame and scope != 'all' and unit_game(unit[3]) != scope:
                 raise SaveError(f'the backup of {scope} contains another game\'s save: {info.filename}')
             if unit[0] == 'save_slots' and scope not in ('all', unit[1]):
                 raise SaveError(f'the backup of {scope} contains another game\'s slot: {info.filename}')
@@ -413,7 +432,8 @@ def validate_backup(zip_path, expected_titles=None):
                         digest.update(block)
                 if digest.hexdigest() != item.get('sha256'):
                     raise SaveError(f'damaged file in the backup: {item["path"]}')
-        titles = sorted({u.split('/')[2] for u in unit_set if u.startswith('savedata/') and len(u.split('/')) == 4})
+        titles = sorted({_title_of(u.split('/')[2]) for u in unit_set
+                         if u.startswith('savedata/') and len(u.split('/')) == 4})
         if expected_titles and titles and not set(titles) <= set(expected_titles):
             raise SaveError('the backup is for {} but these saves are for {}'.format(
                 ', '.join(titles), ', '.join(sorted(expected_titles))))
@@ -496,8 +516,10 @@ def restore_backup(user_dir, zip_path, keep=10, game_running=None, expected_titl
     saves = [u for u in manifest['units'] if u.startswith('savedata/')]
     trophies = [u for u in manifest['units'] if u.startswith('trophy/')]
     slots = [u for u in manifest['units'] if u.startswith('save_slots/')]
-    pairs = {'/'.join(u.split('/')[1:3]) for u in saves if len(u.split('/')) == 4}
-    current = [u for u in units(user_dir, scope, titles=pairs)]
+    pairs = {_title_of('/'.join(u.split('/')[1:3])) for u in saves if len(u.split('/')) == 4}
+    # The in-game save slots are replaced only by a backup that holds them (older backups do not).
+    current = [u for u in units(user_dir, scope, titles=pairs)
+               if not u.split('/')[2].endswith(INGAME_SLOTS) or u in saves]
     if scope == 'all':  # .memory folders of the backup's users
         current += [u for u in saves if len(u.split('/')) == 3 and (user_dir / u).exists() and u not in current]
     before = create_backup(user_dir, scope, kind='before-restore', game=game, now=now) if current else None

@@ -353,6 +353,8 @@ def main():
     player_walk = env.get('BB_WALK_MIN')
     player_small = env.get('BB_READBACK_SMALL_BUFFERS')
     player_copy = env.get('BB_SCALAR_COPY64_SYNC')
+    player_gate = env.get('BB_READBACK_SMALL_GATE')
+    player_copy_eop = env.get('BB_COPY64_EOP_READBACK')
     all_cheats = env.setdefault('BB_CHEATS_ALL', env.get('BB_CHEATS', ''))
     while True:
         # PS4 thread priorities: off for all three games by the runtime default since 0.3.11 (the job wait
@@ -377,6 +379,20 @@ def main():
             copy_on = exe in (EXECUTABLES['u1'], EXECUTABLES['u2'])
             env['BB_SCALAR_COPY64_SYNC'] = '2' if copy_on else '0'
             env['BB_SCALAR_COPY64_DEFER'] = '1' if copy_on else '0'
+        # Sinking characters in U3 (drakolordx7's community build; fork #4/#25, #622, #692, #751): with the
+        # raycaster copies left on the GPU, the records the game reads stay stale. The 64-dword copy shader's
+        # small results are read back before the next end-of-pipe fence (BB_COPY64_EOP_READBACK) and every
+        # small compute result is gated on that fence (BB_READBACK_SMALL_GATE=1). U3 only.
+        if player_gate is None:
+            if exe == EXECUTABLES['u3']:
+                env['BB_READBACK_SMALL_GATE'] = '1'
+            else:
+                env.pop('BB_READBACK_SMALL_GATE', None)
+        if player_copy_eop is None:
+            if exe == EXECUTABLES['u3']:
+                env['BB_COPY64_EOP_READBACK'] = '1'
+            else:
+                env.pop('BB_COPY64_EOP_READBACK', None)
         # Chained end-of-shader labels (toggle2 8) and met display-label waits without a drain
         # (toggle2 16) were measured in U2 only: off for U1 and U3 until they are.
         if exe in (EXECUTABLES['u1'], EXECUTABLES['u3']):

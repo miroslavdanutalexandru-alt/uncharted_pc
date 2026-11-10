@@ -5267,16 +5267,35 @@ static int SmallReadBackMode() {
     return mode;
 }
 
-void Rasterizer::NoteSmallWrittenBuffers(const Shader::Info& stage) {
+// BB_READBACK_SMALL_GATE=1 (drakolordx7's community build; run.py: on in Uncharted 3, where the
+// selective readback still let characters sink: fork #4, #622, #692): every small buffer (up to 64
+// bytes) a compute shader writes lands in guest memory before the next end-of-pipe label shows,
+// on the landing thread (landing_gate.h). U3 pub: 46 of 60 FPS. Unset or 0: the default above.
+static bool SmallGateAll() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_READBACK_SMALL_GATE");
+        const bool enabled = env && env[0] == '1' && SmallReadBackMode() != 0;
+        if (enabled) {
+            std::printf("SMALLGATE: on (BB_READBACK_SMALL_GATE=1): every small result a compute "
+                        "shader writes lands before the next end-of-pipe label\n");
+        }
+        return enabled;
+    }();
+    return on;
+}
+
+bool Rasterizer::NoteSmallWrittenBuffers(const Shader::Info& stage) {
     const int mode = SmallReadBackMode();
     const u32 hash = static_cast<u32>(stage.pgm_hash);
     static const bool log = [] {
         const char* env = std::getenv("BB_READBACK_SMALL_LOG");
         return env && env[0] == '1';
     }();
-    if (!mode || (mode == 1 && !log && hash != 0x7095d6c2u && hash != 0x04f81a8fu)) {
-        return;
+    const bool gate_all = SmallGateAll();
+    if (!mode || (mode == 1 && !gate_all && !log && hash != 0x7095d6c2u && hash != 0x04f81a8fu)) {
+        return false;
     }
+    bool noted = false;
     for (const auto& desc : stage.buffers) {
         if (desc.IsSpecial() || !desc.is_written) {
             continue;
@@ -5294,17 +5313,87 @@ void Rasterizer::NoteSmallWrittenBuffers(const Shader::Info& stage) {
                 std::printf("Small written buffer: cs %08x writes %u bytes at %#llx\n", hash, size,
                             static_cast<unsigned long long>(sharp.base_address));
             }
-            if (mode == 1 && hash != 0x7095d6c2u && hash != 0x04f81a8fu) {
+            if (mode == 1 && !gate_all && hash != 0x7095d6c2u && hash != 0x04f81a8fu) {
                 continue;
             }
         }
         std::scoped_lock lk{small_written_mutex};
         const std::pair<VAddr, u32> range{sharp.base_address, size};
-        if (small_written_buffers.size() < 16 &&
-            std::ranges::find(small_written_buffers, range) == small_written_buffers.end()) {
+        if (std::ranges::find(small_written_buffers, range) != small_written_buffers.end()) {
+            noted = true;
+        } else if (small_written_buffers.size() < 16) {
             small_written_buffers.push_back(range);
+            noted = true;
         }
     }
+    return noted && gate_all;
+}
+
+namespace {
+/// BB_COPY64_EOP_READBACK=1 (run.py: on in Uncharted 3), from drakolordx7's community build, based
+/// on BilalReloaded's GOW3_COPY64_EOP_READBACK. The 64-dword copy shader 6a6422a9 (the scalar copy
+/// HLE, vk_shader_hle.cpp) moves the mesh raycaster results into the record arrays the game's CPU
+/// code reads. Where its source holds GPU-written bytes it runs on the GPU only unless
+/// BB_SCALAR_COPY64_SYNC asks for a guest copy (off in U3: 94 -> 54 FPS), so the guest read stale
+/// records: U3 characters sank into the ground, NPCs floated and legs twitched (#727, #745, #751).
+/// With this on, only the dwords such a dispatch writes (i < min(groups * 64, user data 6,
+/// records)) are read back, and only copies of 64 KiB or less (the game reads values in 0.5-1 KiB
+/// blocks; its two large copies a frame are never read): they land on the landing thread and the
+/// next end-of-pipe label waits for them.
+constexpr u64 Copy64ShaderHash = 0x6a6422a9;
+constexpr u64 Copy64ReadbackMax = 64_KB;
+constexpr size_t Copy64ReadbackRanges = 256; ///< per end-of-pipe event
+
+bool Copy64EopReadback() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_COPY64_EOP_READBACK");
+        const bool enabled = env && env[0] == '1';
+        if (enabled) {
+            std::printf("COPY64EOP: on (BB_COPY64_EOP_READBACK=1): what copy shader 6a6422a9 "
+                        "writes, up to 64 KiB a dispatch, lands before the next end-of-pipe "
+                        "label\n");
+            std::fflush(stdout);
+        }
+        return enabled;
+    }();
+    return on;
+}
+} // namespace
+
+bool Rasterizer::NoteCopy64Readback(const Shader::Info& stage) {
+    if (stage.pgm_hash != Copy64ShaderHash || !Copy64EopReadback() || stage.buffers.size() != 2) {
+        return false;
+    }
+    const auto ud = stage.UserData();
+    if (ud.size() <= 6) {
+        return false;
+    }
+    // dst[i] = src[i] for i < min(groups * 64, ud[6]); writes past dst's records are dropped.
+    const auto dst = stage.buffers[1].GetSharp(stage);
+    if (dst.GetStride() != 4 || !dst.base_address) {
+        return false;
+    }
+    const u64 count =
+        std::min<u64>({u64(CsRegs().dim_x) * 64, u64(ud[6]), u64(dst.num_records)});
+    const u64 size = count * 4;
+    if (size == 0 || size > Copy64ReadbackMax) {
+        return false;
+    }
+    std::scoped_lock lk{small_written_mutex};
+    const std::pair<VAddr, u32> range{dst.base_address, static_cast<u32>(size)};
+    if (std::ranges::find(copy64_readbacks, range) != copy64_readbacks.end()) {
+        return true;
+    }
+    if (copy64_readbacks.size() >= Copy64ReadbackRanges) {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true, std::memory_order_relaxed)) {
+            std::printf("COPY64EOP: more than %zu copies before an end-of-pipe event, the rest "
+                        "not read back\n", Copy64ReadbackRanges);
+        }
+        return false;
+    }
+    copy64_readbacks.push_back(range);
+    return true;
 }
 
 void Rasterizer::ReadBackSmallWrittenBuffers() {
@@ -5313,16 +5402,34 @@ void Rasterizer::ReadBackSmallWrittenBuffers() {
         buffer_cache.CompleteReadBacks();
     }
     std::vector<std::pair<VAddr, u32>> ranges;
+    std::vector<std::pair<VAddr, u32>> copy64;
     {
         std::scoped_lock lk{small_written_mutex};
         ranges.swap(small_written_buffers);
+        copy64.swap(copy64_readbacks);
     }
+    // Gated (BB_READBACK_SMALL_GATE=1, BB_COPY64_EOP_READBACK=1): the GPU-written bytes land on
+    // the landing thread and the end-of-pipe label after this waits for them (RunEventWriteEop).
+    const auto land_gated = [this](VAddr address, u32 size) {
+        if (!buffer_cache.IsRangeGpuWritten(address, size)) {
+            return; // nothing GPU-written there: the guest copy is current
+        }
+        if (!buffer_cache.DeferGuestCopy(address, address, size, false)) {
+            buffer_cache.ReadMemory(address, size, false, true);
+        }
+    };
+    const bool gate_all = SmallGateAll();
     for (const auto& [address, size] : ranges) {
-        if (mode == 1) {
+        if (gate_all) {
+            land_gated(address, size);
+        } else if (mode == 1) {
             buffer_cache.ReadBackLater(address, size);
         } else {
             buffer_cache.ReadMemory(address, size, false, true);
         }
+    }
+    for (const auto& [address, size] : copy64) {
+        land_gated(address, size);
     }
 }
 
@@ -5588,7 +5695,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     if (!BindResources(pipeline)) {
         return;
     }
-    NoteSmallWrittenBuffers(cs);
+    // Both are noted (no short-circuit): either one makes the dispatch submit at once.
+    const bool gated_small_result = NoteSmallWrittenBuffers(cs) | NoteCopy64Readback(cs);
     if (StaleCheckEnabled()) {
         VAddr slot = ~VAddr{0};
         u64 slot_size = 0;
@@ -5794,6 +5902,16 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
 
     ResetBindings(true);
     scheduler.KickRecording();
+    // A gated small result (ReadBackSmallWrittenBuffers): submitted now, so the landing at the
+    // next end-of-pipe label waits for the GPU to get this far only, not through the work
+    // recorded after it. BB_READBACK_SMALL_GATE_FLUSH=0: left in the open command buffer.
+    static const bool flush_gated = [] {
+        const char* env = std::getenv("BB_READBACK_SMALL_GATE_FLUSH");
+        return !(env && env[0] == '0');
+    }();
+    if (gated_small_result && flush_gated) {
+        scheduler.Flush();
+    }
     dispatch_timer.Section(3);
 }
 

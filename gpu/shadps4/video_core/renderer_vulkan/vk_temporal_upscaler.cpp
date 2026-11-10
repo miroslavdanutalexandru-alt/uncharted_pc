@@ -2551,6 +2551,11 @@ bool TemporalUpscaler::RecordFsr4(vk::CommandBuffer cmdbuf, Fsr4Upscaler::Image 
     // Same jitter convention as FSR 3; the menu (or toggle 1 << 26) flips it for tests.
     const float sign =
         BbToggle::Disabled(1u << 26) != settings.fsr4_invert_jitter.load() ? -1.0f : 1.0f;
+    // A launcher-scaled session (BB_RENDER_RES) has no menu preset: its Ultra Performance choice
+    // (2.6x and more, 2.8x at a 1080p output) takes FSR 4's Ultra Performance model.
+    const int preset = scaled_session && applied_preset == 0 && u64(ow) * 10 >= u64(w) * 26
+                           ? int(BbSettings::UltraPerformance)
+                           : applied_preset;
     const bool ok = fsr4->Record({
         .cmdbuf = cmdbuf,
         .color = color,
@@ -2559,7 +2564,7 @@ bool TemporalUpscaler::RecordFsr4(vk::CommandBuffer cmdbuf, Fsr4Upscaler::Image 
         .output = {vk::Image(output_image), *output_view, ow, oh},
         .render_width = w,
         .render_height = h,
-        .preset = applied_preset,
+        .preset = preset,
         .jitter = {sign * jitter[0], sign * jitter[1]},
         .frame_ms = frame_ms,
         .near_plane = camera_motion.Near(),

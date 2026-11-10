@@ -634,7 +634,8 @@ const char* RenderSizeText() {
     return text.c_str();
 }
 
-/// The counter's render size: "2288x960 Q" (Balanced B, Performance P), "3440x1440".
+/// The counter's render size: "2288x960 Q" (Balanced B, Performance P, Ultra Performance UP),
+/// "3440x1440".
 const char* ShortRenderText() {
     static const std::string text = [] {
         const char* render = std::getenv("BB_RENDER_RES");
@@ -647,7 +648,10 @@ const char* ShortRenderText() {
         }
         const float render_w = float(std::atoi(render)), output_w = float(std::atoi(output));
         const float scale = render_w > 0.0f ? output_w / render_w : 1.0f;
-        return std::string(render) + (scale < 1.6f ? " Q" : scale < 1.85f ? " B" : " P");
+        return std::string(render) + (scale < 1.6f    ? " Q"
+                                      : scale < 1.85f ? " B"
+                                      : scale < 2.6f  ? " P"
+                                                      : " UP");
     }();
     return text.c_str();
 }

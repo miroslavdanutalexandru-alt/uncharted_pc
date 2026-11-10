@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "bbport_keyicons.h"
@@ -1228,7 +1229,7 @@ void TextureCache::PatchKeyIcons(Image& image) {
         return;
     }
     // What this costs, for the games that stall: every candidate texture is hashed, the few that
-    // match are read back, repainted and uploaded (the GPU is waited for twice). Reported when it
+    // match are repainted and uploaded (read back the first time only: one GPU wait). Reported when it
     // adds up (BB_KEY_ICONS_TIMING=1 reports every call).
     struct CostReport {
         std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
@@ -1296,16 +1297,31 @@ void TextureCache::PatchKeyIcons(Image& image) {
     if (data_size == 0) {
         return;
     }
-    const auto download = runtime.GetStagingPool().Request(data_size, MemoryType::HostCached, 16);
-    auto download_copies = copies;
-    for (auto& copy : download_copies) {
-        copy.bufferOffset += download.offset;
+    // The game's pictures, as detiled, by their content: read back (a GPU wait) only the first time a
+    // texture is seen; the halo blinks, menu fades, device switches and the texture streaming in again
+    // repaint from here without stalling the frame.
+    static std::mutex originals_mutex;
+    static std::unordered_map<u64, std::vector<u8>> originals;
+    std::vector<u8> data;
+    {
+        std::scoped_lock lock{originals_mutex};
+        if (const auto it = originals.find(hash); it != originals.end() && it->second.size() == data_size) {
+            data = it->second;
+        }
     }
-    runtime.DownloadImage(&image, download.buffer, download_copies);
-    scheduler.Finish();
-    download.Invalidate();
-
-    std::vector<u8> data(download.mapped, download.mapped + data_size);
+    if (data.empty()) {
+        const auto download = runtime.GetStagingPool().Request(data_size, MemoryType::HostCached, 16);
+        auto download_copies = copies;
+        for (auto& copy : download_copies) {
+            copy.bufferOffset += download.offset;
+        }
+        runtime.DownloadImage(&image, download.buffer, download_copies);
+        scheduler.Finish();
+        download.Invalidate();
+        data.assign(download.mapped, download.mapped + data_size);
+        std::scoped_lock lock{originals_mutex};
+        originals[hash] = data;
+    }
     const bool u3_atlas = is_atlas && (hash == BbKeyIcons::U3AtlasHash || hash == BbKeyIcons::U3AtlasShapesHash);
     const bool changed = u3_atlas ? BbKeyIcons::PatchU3Atlas(hash, data.data(), info.size.width, info.size.height)
                          : is_atlas ? BbKeyIcons::PatchU1Atlas(data.data(), info.size.width, info.size.height)
@@ -1320,8 +1336,7 @@ void TextureCache::PatchKeyIcons(Image& image) {
     for (auto& copy : copies) {
         copy.bufferOffset += upload.offset;
     }
-    runtime.UploadImage(&image, upload.buffer, copies);
-    scheduler.Finish();
+    runtime.UploadImage(&image, upload.buffer, copies); // (ordered before the draws that follow, as any upload)
 }
 
 namespace {

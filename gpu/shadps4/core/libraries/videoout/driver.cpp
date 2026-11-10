@@ -426,7 +426,10 @@ int VideoOutDriver::ChangeBufferAttribute(VideoOutPort* port, s32 attributeIndex
     return 0;
 }
 
+extern "C" void bbgpu_mouse_latch(void);
+
 void VideoOutDriver::Flip(const Request& req) {
+    bbgpu_mouse_latch(); // bbport: the mouse motion up to this shown frame is what the next game frame turns by (gpu/shim/window.cpp)
     // Update HDR status before presenting, then present the frame (bbport: on the swap thread).
     if (ClockLogEnabled()) {
         ClockNoteFlip();

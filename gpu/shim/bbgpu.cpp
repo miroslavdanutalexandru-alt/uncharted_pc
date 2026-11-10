@@ -246,7 +246,7 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
         }
         g_window_cv.notify_all();
         while (window->PollEvents()) {
-            SDL_Delay(2);
+            SDL_WaitEventTimeout(nullptr, 2); // (wakes at once on an event: mouse motion arrives without a delay)
         }
         std::printf("Window closed (close button, Alt+F4 or system quit request)\n");
         std::fflush(stdout);

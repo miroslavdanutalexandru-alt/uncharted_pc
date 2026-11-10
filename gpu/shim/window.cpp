@@ -1,6 +1,7 @@
 // bbport: SDL3 window for the Vulkan swapchain (X11 or Wayland).
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -21,7 +22,6 @@ namespace {
 // bbport: mouse input for runtime_pad.c (keyboard and mouse controls). The window thread adds
 // the motion, buttons and wheel of its events; the pad sampling takes them (bbgpu_mouse_sample).
 std::mutex mouse_mutex;
-float mouse_dx{}, mouse_dy{};
 int mouse_wheel{};
 u32 mouse_buttons{};
 std::atomic<bool> mouse_look{false}, mouse_captured{false};
@@ -334,13 +334,129 @@ extern "C" void bbgpu_menu_alt(int shown) {
     BbKeyIcons::SetMenuAlt(shown != 0);
 }
 
+// bbport: the game's camera updates start unevenly within the frame (measured in U1: one per shown frame, but 5-10 ms or 15-25 ms
+// apart) while frames are shown at an even pace. All the motion up to the moment of sampling made the turn of each shown frame
+// uneven (a judder while turning, worse where the camera also moves: running, near walls). Latching the motion at each flip did
+// not fix it: an update just before or just after a flip got nothing, then two frames' worth (measured: 0 then 96 counts). And a
+// mouse reports at its own rate (125 Hz: 2 or 3 reports in a 60 FPS frame). So each sampling gets the motion of an even slice of
+// time: the slice ends one flip interval after the previous one, drawn slowly towards "now less the mouse's delay" (one report
+// interval plus how late its events arrive), and the motion at that end is taken between the two reports around it (their time
+// stamps). After a pause (menus, loading, no sampling for 100 ms) everything so far goes at once. BB_MOUSE_LATCH=0: all the
+// motion up to the sampling, as before.
+struct MouseReport {
+    u64 ns;
+    double x, y; // the motion so far, this report's included
+};
+constexpr size_t kMouseReports = 256;
+MouseReport mouse_reports[kMouseReports];
+size_t mouse_report_count{}, mouse_report_next{};
+double mouse_total_x{}, mouse_total_y{}; // all motion while captured
+double mouse_given_x{}, mouse_given_y{}; // what the pad sampling has taken
+u64 given_end_ns{};                      // the time the given motion is of
+u64 arrival_ns{};                        // how late recent events arrived (a decaying maximum)
+std::atomic<u64> flip_last_ns{}, flip_period_ns{16'666'667ull};
+static bool bb_mouse_debug() {
+    static const bool on = [] { const char* e = std::getenv("BB_MOUSE_DEBUG"); return e && e[0] == '1'; }();
+    return on;
+}
+static bool MouseLatchOn() {
+    static const bool on = [] { const char* e = std::getenv("BB_MOUSE_LATCH"); return !(e && e[0] == '0'); }();
+    return on;
+}
+// (mouse_mutex held) everything so far counts as taken: on capture changes
+static void MouseForget() {
+    given_end_ns = 0;
+    mouse_given_x = mouse_total_x;
+    mouse_given_y = mouse_total_y;
+    mouse_report_count = 0;
+}
+// (mouse_mutex held) a motion event of the window thread
+static void MouseReportAdd(u64 ns, float dx, float dy) {
+    const u64 now = SDL_GetTicksNS();
+    if (ns == 0 || ns > now) ns = now;
+    arrival_ns = std::max<u64>(now - ns, arrival_ns - arrival_ns / 64);
+    mouse_total_x += dx;
+    mouse_total_y += dy;
+    mouse_reports[mouse_report_next] = {ns, mouse_total_x, mouse_total_y};
+    mouse_report_next = (mouse_report_next + 1) % kMouseReports;
+    if (mouse_report_count < kMouseReports) ++mouse_report_count;
+}
+static const MouseReport& MouseReportAt(size_t back) { // 0 = the newest
+    return mouse_reports[(mouse_report_next + kMouseReports - 1 - back) % kMouseReports];
+}
+// (mouse_mutex held) the motion so far at time ns, between the reports around it
+static void MouseMotionAt(u64 ns, double* x, double* y) {
+    *x = mouse_total_x;
+    *y = mouse_total_y;
+    if (!mouse_report_count || MouseReportAt(0).ns <= ns) return;
+    size_t i = 0; // the oldest report after ns
+    while (i + 1 < mouse_report_count && MouseReportAt(i + 1).ns > ns) ++i;
+    const MouseReport& after = MouseReportAt(i);
+    if (i + 1 >= mouse_report_count) { // all reports are after ns: what was there before the oldest
+        *x = mouse_given_x;
+        *y = mouse_given_y;
+        return;
+    }
+    const MouseReport& before = MouseReportAt(i + 1);
+    // a report after a rest moved during at most 20 ms before it
+    const u64 from = std::max(before.ns, after.ns > 20'000'000ull ? after.ns - 20'000'000ull : 0ull);
+    const double f = ns <= from ? 0.0 : double(ns - from) / double(after.ns - from);
+    *x = before.x + (after.x - before.x) * f;
+    *y = before.y + (after.y - before.y) * f;
+}
+// (mouse_mutex held) one report interval (the median of the recent ones while moving), 0.5 to 10 ms
+static u64 MouseReportInterval() {
+    u64 gaps[16];
+    size_t n = 0;
+    for (size_t i = 0; i + 1 < mouse_report_count && n < 16; ++i) {
+        const u64 g = MouseReportAt(i).ns - MouseReportAt(i + 1).ns;
+        if (g > 0 && g < 20'000'000ull) gaps[n++] = g;
+    }
+    if (n < 4) return 1'000'000ull;
+    std::sort(gaps, gaps + n);
+    return std::clamp<u64>(gaps[n / 2], 500'000ull, 10'000'000ull);
+}
+// every flip (VideoOutDriver::Flip): the pace of the shown frames
+extern "C" void bbgpu_mouse_latch(void) {
+    const u64 now = SDL_GetTicksNS();
+    const u64 last = flip_last_ns.exchange(now);
+    if (last && now - last > 4'000'000ull && now - last < 50'000'000ull) {
+        const u64 p = flip_period_ns.load();
+        flip_period_ns.store(p + (s64(now - last) - s64(p)) / 16);
+    }
+}
+
 extern "C" int bbgpu_mouse_sample(float* dx, float* dy, uint32_t* buttons, int* wheel) {
     std::scoped_lock lock{mouse_mutex};
-    *dx = mouse_dx;
-    *dy = mouse_dy;
+    const u64 now = SDL_GetTicksNS();
+    double to_x = mouse_total_x, to_y = mouse_total_y;
+    const u64 flip = flip_last_ns.load();
+    if (MouseLatchOn() && given_end_ns && flip && now - flip < 50'000'000ull && now - given_end_ns < 100'000'000ull) {
+        const u64 interval = MouseReportInterval();
+        const s64 lag = s64(std::min<u64>(interval + std::min<u64>(arrival_ns, 8'000'000ull) + 500'000ull, 16'000'000ull));
+        const s64 next = s64(given_end_ns + flip_period_ns.load());
+        const s64 ideal = s64(now) - lag;
+        s64 end = next + (ideal - next) / 5;
+        // never more than a frame behind the ideal, never ahead of now nor back in time
+        end = std::clamp<s64>(end, ideal - s64(flip_period_ns.load()), s64(now));
+        end = std::max<s64>(end, s64(given_end_ns));
+        MouseMotionAt(u64(end), &to_x, &to_y);
+        given_end_ns = u64(end);
+        static u64 said_ns;
+        if (bb_mouse_debug() && now - said_ns > 5'000'000'000ull) {
+            said_ns = now;
+            std::printf("Mouse: pace report interval %.2f ms, arrival %.2f ms, lag %.2f ms, flip %.2f ms\n", interval * 1e-6,
+                        arrival_ns * 1e-6, lag * 1e-6, flip_period_ns.load() * 1e-6);
+        }
+    } else {
+        given_end_ns = now;
+    }
+    *dx = float(to_x - mouse_given_x);
+    *dy = float(to_y - mouse_given_y);
+    mouse_given_x = to_x;
+    mouse_given_y = to_y;
     *buttons = mouse_buttons;
     *wheel = mouse_wheel;
-    mouse_dx = mouse_dy = 0.0f;
     mouse_wheel = 0;
     return (mouse_captured || menu_drag) ? 1 : 0;
 }
@@ -490,7 +606,7 @@ bool WindowSDL::PollEvents() {
             if (!want && game_menu && drag_was) SDL_WarpMouseInWindow(window, drag_x, drag_y);
             mouse_captured = want;
             std::scoped_lock lock{mouse_mutex};
-            mouse_dx = mouse_dy = 0.0f;
+            MouseForget();
             if (!(want ? menu_drag.load() : (game_menu.load() && drag_was))) mouse_buttons = 0;   // (turning a menu's model: the button is still held, and stays so)
         }
         drag_was = menu_drag;
@@ -617,8 +733,7 @@ bool WindowSDL::PollEvents() {
             }
             if (mouse_captured || menu_drag) {
                 std::scoped_lock lock{mouse_mutex};
-                mouse_dx += event.motion.xrel;
-                mouse_dy += event.motion.yrel;
+                MouseReportAdd(event.motion.timestamp, event.motion.xrel, event.motion.yrel);
             }
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:

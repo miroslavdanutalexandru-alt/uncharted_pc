@@ -55,6 +55,7 @@ static int host_clock(uint32_t id,clockid_t *out) {
     default: return 0;
     }
 }
+static void time_caller(const char *what, void *ret);
 static int clock_read(uint32_t id,GuestTimespec *ts) {
     clockid_t host;
     if (!ts || !host_clock(id,&host)) return EINVAL;
@@ -64,9 +65,11 @@ static int clock_read(uint32_t id,GuestTimespec *ts) {
     ts->sec=t.tv_sec; ts->nsec=t.tv_nsec; return 0;
 }
 static ABI int32_t kernel_clock_gettime(uint32_t id,GuestTimespec *ts) {
+    time_caller("kcg",__builtin_return_address(0));
     int e=clock_read(id,ts); return e ? ERR(runtime_guest_errno(e)) : 0;
 }
 static ABI int32_t posix_clock_gettime(uint32_t id,GuestTimespec *ts) {
+    time_caller("cg",__builtin_return_address(0));
     int e=clock_read(id,ts); return e ? fail_posix(e) : 0;
 }
 static ABI int32_t posix_clock_getres(uint32_t id,GuestTimespec *ts) {
@@ -76,16 +79,33 @@ static ABI int32_t posix_clock_getres(uint32_t id,GuestTimespec *ts) {
     if (ts) { ts->sec=t.tv_sec; ts->nsec=t.tv_nsec; }
     return 0;
 }
+/* (diagnostic, BB_TIME_CALLERS=1) who reads the clock: image offsets of the callers, counted, every 5 s */
+static void time_caller(const char *what, void *ret) {
+    static int on=-1; if (on<0) { const char *e=getenv("BB_TIME_CALLERS"); on=e && *e=='1'; }
+    if (!on) return;
+    static struct { const char *w; uint64_t at; unsigned n; } tab[64]; static unsigned used; static uint64_t last; static volatile long lock;
+    while (__sync_lock_test_and_set(&lock,1)) {}
+    const uint64_t at=(uint64_t)(uintptr_t)ret-runtime_image_base();
+    unsigned i=0; for (;i<used;++i) if (tab[i].at==at && tab[i].w==what) break;
+    if (i==used && used<64) { tab[used].w=what; tab[used].at=at; tab[used].n=0; ++used; }
+    if (i<used) ++tab[i].n;
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
+    const uint64_t now=(uint64_t)t.tv_sec*1000+(uint64_t)t.tv_nsec/1000000;
+    if (now-last>5000) { last=now; printf("TimeCallers:"); for (unsigned k=0;k<used;++k) { printf(" %s@%llx=%u",tab[k].w,(unsigned long long)tab[k].at,tab[k].n); tab[k].n=0; } printf("\n"); fflush(stdout); }
+    __sync_lock_release(&lock);
+}
 static ABI uint64_t process_time(void) {
+    time_caller("pt",__builtin_return_address(0));
     struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
     return (uint64_t)(t.tv_sec-process_start.tv_sec)*1000000+(uint64_t)((t.tv_nsec-process_start.tv_nsec)/1000);
 }
 static ABI uint64_t process_time_counter(void) {
+    time_caller("ptc",__builtin_return_address(0));
     struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
     return (uint64_t)(t.tv_sec-process_start.tv_sec)*1000000000+(uint64_t)(t.tv_nsec-process_start.tv_nsec);
 }
 static ABI uint64_t process_time_frequency(void) { return 1000000000; }
-static ABI uint64_t read_tsc(void) { return __rdtsc(); }
+static ABI uint64_t read_tsc(void) { time_caller("tsc",__builtin_return_address(0)); return __rdtsc(); }
 static uint64_t tsc_hz;
 static ABI uint64_t tsc_frequency(void) {
     if (!tsc_hz) {

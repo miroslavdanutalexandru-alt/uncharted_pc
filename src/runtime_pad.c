@@ -492,6 +492,7 @@ static volatile float follow_push;        /* the right stick while the direction
 static volatile int follow_has_arc;       /* the follow camera's vertical arc is known */
 static float follow_applied;              /* degrees the last follow_camera() call turned the direction by (0 if it did not) */
 static int follow_arc_moved;              /* the last follow_camera() call changed the vertical arc *//* arc_degrees: the camera pitch one unit of arc covers (U1 61; measured in U2 about 135, in U3 about 105, steeper upwards) */
+static float follow_debug_dt;             /* (diagnostic) the game's frame time at the last follow_camera() call (U1) */
 static uint32_t follow_gap_us;            /* time between the last two follow_camera() calls: long after an animation held the picture */
 static float follow_arc_max=1.0f;         /* the highest vertical arc the mouse may reach (U3: 0.76, where the game's own stick stops) */
 static void follow_camera(uint64_t camera, uint32_t dir_offset, uint32_t arc_offset, float arc_degrees, int stopped, uint32_t resync_gap_us) {
@@ -640,8 +641,8 @@ static void follow_camera(uint64_t camera, uint32_t dir_offset, uint32_t arc_off
     follow_push=total>0.05f ? 0.3f : total<-0.05f ? -0.3f : 0.0f;
     if (mouse_debug()) {
         float ry=0.0f; double ra=0.0; const int have=bbgpu_camera_yaw(&ry,&ra);   /* (diagnostic) the heading rendered, to tell a frozen picture from a frozen write */
-        printf("Mouse: follow t=%.4f dx=%.1f heading=%.2f shown=%.2f target=%.2f turn=%.2f corr=%.2f%s total=%.2f cam=%llx rend=%.2f%s\n",
-               now*1e-6,dx,heading,shown,follow_target,turn,correction,
+        printf("Mouse: follow t=%.4f gdt=%.5f dx=%.1f heading=%.2f shown=%.2f target=%.2f turn=%.2f corr=%.2f%s total=%.2f cam=%llx rend=%.2f%s\n",
+               now*1e-6,(double)follow_debug_dt,dx,heading,shown,follow_target,turn,correction,
                (correction>8.0f || correction<-8.0f) ? " CATCHUP" : "",total,(unsigned long long)camera,(double)ry,have ? "" : "?");
     }
     if (total!=0.0f) {
@@ -706,10 +707,12 @@ static void u1b_free_view_spring(uint64_t camera, uint64_t image) {
     static int parts=-1;   /* BB_SPRING_PARTS (test): 1 = the two global constants, 2 = the camera shape's speed; default 3 = both */
     if (parts<0) { const char *e=getenv("BB_SPRING_PARTS"); parts=e ? atoi(e) : 0; }
     /* Lag-free turning while the mouse is in use. Raising the spring's speed made the camera beat by +-0.4 m to and from the player against a wall
-     * (measured with BB_U1_WALKPROBE); putting the whole state on the target removed the smoothing of the wall's pushes too. BB_SPRING_RIGID=0 turns it off. */
+     * (measured with BB_U1_WALKPROBE); putting the whole state on the target removed the smoothing of the wall's pushes too. BB_SPRING_RIGID=1 turns it on:
+     * off by default, as U3's (BB_U3_RIGID): near a wall it still snapped the picture (up to 28 degrees in a frame, measured 2026-11-07), a jitter
+     * that went away without it; the quicker spring below keeps the turns responsive. */
     {
         static int rigid=-1;
-        if (rigid<0) { const char *e=getenv("BB_SPRING_RIGID"); rigid=!(e && atoi(e)==0); }
+        if (rigid<0) { const char *e=getenv("BB_SPRING_RIGID"); rigid=e && atoi(e)==1; }
         /* only while the mouse moves (0.15 s after): longer, the player's small moves against a wall showed unsmoothed after the mouse had stopped */
         /* each axis on its own: the heading is made up while the mouse turns, the height while it tilts. Making up the height during a turn too
          * passed the wall's small up and down pushes to the picture (the tremble came back). */
@@ -727,9 +730,9 @@ static void u1b_free_view_spring(uint64_t camera, uint64_t image) {
                 for (int i=0;i<3;++i) ok&=(t[i]>-5000.0f && t[i]<5000.0f && s[i]>-5000.0f && s[i]<5000.0f && p[i]>-5000.0f && p[i]<5000.0f && v[i]>-500.0f && v[i]<500.0f);
                 const float tx=t[0]-p[0], ty=t[1]-p[1], tz=t[2]-p[2], sx=s[0]-p[0], sy=s[1]-p[1], sz=s[2]-p[2];
                 const float tr2=tx*tx+ty*ty+tz*tz, sr2=sx*sx+sy*sy+sz*sz;
+                const float tl=SDL_sqrtf(tr2), sl=SDL_sqrtf(sr2);
                 if (ok && tr2>0.09f && tr2<400.0f && sr2>0.09f && sr2<400.0f) {   /* beyond ~20 m or under 0.3 m it is a cut: left alone */
                     /* the state takes the wanted position's heading (while turning) and elevation (while tilting) about the player's point, and keeps its own distance */
-                    const float tl=SDL_sqrtf(tr2), sl=SDL_sqrtf(sr2);
                     const float th=SDL_sqrtf(tx*tx+tz*tz), sh=SDL_sqrtf(sx*sx+sz*sz);
                     float saz=SDL_atan2f(sz,sx), taz=SDL_atan2f(tz,tx);
                     const float sel=SDL_atan2f(sy,sh), tel=SDL_atan2f(ty,th);
@@ -769,10 +772,145 @@ static void u1b_free_view_spring(uint64_t camera, uint64_t image) {
         if (mouse_debug()) printf("Mouse: free view spring back to %.2f\n",original);
     }
 }
+/* (diagnostic, BB_DT_WATCH=1) hardware write watch on the current clock's dt: who writes it (rip, caller) */
+#include <tlhelp32.h>
+static uint64_t dtw_addr, dtw_image;
+static struct { uint64_t rip, caller; unsigned n; float v; } dtw_tab[16];
+static volatile long dtw_lock;
+static LONG CALLBACK dtw_handler(EXCEPTION_POINTERS *e) {
+    if (e->ExceptionRecord->ExceptionCode!=EXCEPTION_SINGLE_STEP || !(e->ContextRecord->Dr6&1)) return EXCEPTION_CONTINUE_SEARCH;
+    CONTEXT *c=e->ContextRecord; c->Dr6=0;
+    uint64_t rip=c->Rip-dtw_image, caller=0; safe_read(&caller,c->Rbp+8,8); caller-=dtw_image;
+    float v=0; safe_read(&v,dtw_addr,4);
+    while (InterlockedExchange(&dtw_lock,1)) {}
+    unsigned i=0; for (;i<16;++i) if (!dtw_tab[i].n || (dtw_tab[i].rip==rip && dtw_tab[i].caller==caller)) break;
+    if (i<16) { dtw_tab[i].rip=rip; dtw_tab[i].caller=caller; dtw_tab[i].n++; dtw_tab[i].v=v; }
+    InterlockedExchange(&dtw_lock,0);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static DWORD WINAPI dtw_arm(void *arg) {
+    (void)arg;
+    HANDLE snap=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0); THREADENTRY32 te={.dwSize=sizeof te}; int armed=0;
+    for (BOOL ok=Thread32First(snap,&te); ok; ok=Thread32Next(snap,&te)) {
+        if (te.th32OwnerProcessID!=GetCurrentProcessId() || te.th32ThreadID==GetCurrentThreadId()) continue;
+        HANDLE t=OpenThread(THREAD_ALL_ACCESS,FALSE,te.th32ThreadID); if (!t) continue;
+        if (SuspendThread(t)!=(DWORD)-1) {
+            CONTEXT c={.ContextFlags=CONTEXT_DEBUG_REGISTERS};
+            if (GetThreadContext(t,&c)) { c.Dr0=dtw_addr; c.Dr7=(c.Dr7&~0xF0003ull)|0xD0001ull; if (SetThreadContext(t,&c)) ++armed; }
+            ResumeThread(t);
+        }
+        CloseHandle(t);
+    }
+    CloseHandle(snap);
+    printf("DtWatch: armed %d threads on %#llx\n",armed,(unsigned long long)dtw_addr); fflush(stdout);
+    return 0;
+}
+static void dt_watch(uint64_t image) {
+    static int on=-1; static uint64_t last;
+    if (on<0) { const char *e=getenv("BB_DT_WATCH"); on=e && *e=='1'; }
+    if (!on) return;
+    const uint64_t now=now_us();
+    if (!dtw_addr) {
+        const char *ao=getenv("BB_DT_WATCH_ABS");   /* (hex) watch image+offset */
+        if (ao && *ao) {
+            dtw_image=image; dtw_addr=image+strtoull(ao,NULL,16); last=now;
+            AddVectoredExceptionHandler(1,dtw_handler);
+            CloseHandle(CreateThread(NULL,0,dtw_arm,NULL,0,NULL));
+            return;
+        }
+        const char *pp=getenv("BB_DT_WATCH_PTR");   /* "slot:offset" (hex): watch [image+slot]+offset */
+        if (pp && *pp) {
+            char *colon=NULL; const uint64_t slot=strtoull(pp,&colon,16), off=colon && *colon==':' ? strtoull(colon+1,NULL,16) : 0;
+            uint64_t p=0; if (!safe_read(&p,image+slot,8) || p<0x10000) return;
+            dtw_image=image; dtw_addr=p+off; last=now;
+            AddVectoredExceptionHandler(1,dtw_handler);
+            CloseHandle(CreateThread(NULL,0,dtw_arm,NULL,0,NULL));
+            return;
+        }
+        const char *h=getenv("BB_DT_WATCH_HOLDER");
+        if (h && *h) {   /* U2/U3: [[image+holder]+0x70]+0x14 */
+            uint64_t holder=0, clock=0; const char *po=getenv("BB_DT_WATCH_PROC"); const uint64_t proc_off=po && *po ? strtoull(po,NULL,16) : 0x70;
+            if (!safe_read(&holder,image+strtoull(h,NULL,16),8) || holder<0x10000 || !safe_read(&clock,holder+proc_off,8) || clock<0x10000) return;
+            uint32_t f[16]; if (safe_read(f,clock,sizeof f)) { printf("DtWatch: clock %#llx:",(unsigned long long)clock); for (int k=0;k<16;++k) printf(" %08x",f[k]); printf("\n"); }
+            dtw_image=image; dtw_addr=clock+0x14; last=now;
+            AddVectoredExceptionHandler(1,dtw_handler);
+            CloseHandle(CreateThread(NULL,0,dtw_arm,NULL,0,NULL));
+            return;
+        }
+        uint64_t clock=0; if (!safe_read(&clock,image+U1B_CAMERA_DT-8,8) || !clock) return;
+        uint32_t f[24]; if (safe_read(f,clock,sizeof f)) { printf("DtWatch: clock %#llx:",(unsigned long long)clock); for (int k=0;k<24;++k) printf(" %08x",f[k]); printf("\n"); }
+        dtw_image=image; dtw_addr=clock+0x10; last=now;
+        { const char *o=getenv("BB_DT_WATCH_OFF"); if (o && *o) dtw_addr=image+strtoull(o,NULL,16); }
+        AddVectoredExceptionHandler(1,dtw_handler);
+        CloseHandle(CreateThread(NULL,0,dtw_arm,NULL,0,NULL));
+        return;
+    }
+    if (now-last<5000000) return;
+    last=now;
+    while (InterlockedExchange(&dtw_lock,1)) {}
+    printf("DtWatch:"); for (unsigned i=0;i<16 && dtw_tab[i].n;++i) { printf(" %llx<-%llx=%u(%.4f)",(unsigned long long)dtw_tab[i].rip,(unsigned long long)dtw_tab[i].caller,dtw_tab[i].n,(double)dtw_tab[i].v); dtw_tab[i].n=0; }
+    printf("\n"); fflush(stdout);
+    InterlockedExchange(&dtw_lock,0);
+}
+/* Frame clock, U1, U2 and U3 1.02. The game times a frame from frame start to frame start (rdtsc); here those starts wander
+ * (15-22 ms at 60 fps) while the flips are even, so the camera, the player and everything else step unevenly. The time is
+ * smoothed where it is made: "vdivss xmm0, xmm0, xmm2; vaddss xmm0, xmm1, xmm0" (whole seconds xmm1 + rest xmm0 / frequency xmm2),
+ * just before it is stored in a global that the master frame update and others (effects, scripted cameras) read:
+ * U1 image+0x9d4a9 (-> 0xa472f0), U2 image+0x3fb8f7 (-> 0x147eb00), U3 image+0x56f1de (-> 0x1b5e7f8). Smoothing only the master
+ * update's copy left U2's scripted cameras trembling. The time handed on is the running average plus a slow pull toward real time
+ * (no drift); hitches over 50 ms pass through. BB_FRAME_SMOOTH=0: off. */
+static const unsigned char u1b_frame_clock_code[]={0xc5,0xfa,0x5e,0xc2,0xc5,0xf2,0x58,0xc0,0x48,0x8d,0x05,0x38,0x9e,0x9a,0x00,0xc5};
+static const unsigned char u2_frame_clock_code[]={0xc5,0xfa,0x5e,0xc2,0xc5,0xf2,0x58,0xc0,0xc5,0xfa,0x11,0x05,0xf9,0x31,0x08,0x01};
+static const unsigned char u3_frame_clock_code[]={0xc5,0xfa,0x5e,0xc2,0xc5,0xf2,0x58,0xc0,0xc5,0xfa,0x11,0x05,0x0a,0xf6,0x5e,0x01};
+static int frame_smooth_on(void) {
+    static int on=-1; if (on<0) { const char *e=getenv("BB_FRAME_SMOOTH"); on=!(e && *e=='0'); }
+    return on;
+}
+/* the thunk keeps xmm<n> at (its rsp after the pushes, 16-aligned) - 0xb0 + 0x30 + 16n */
+static float *frame_clock_xmm(const RuntimeGuestRegs *regs, int n) {
+    return (float *)(uintptr_t)((((uintptr_t)regs)&~(uintptr_t)15)-0xb0+0x30+16*n);
+}
+static double frame_smooth(double raw) {
+    static double avg, owed; static int warm;
+    double out=raw;
+    if (!(raw>0.0005 && raw<0.25)) { warm=0; owed=0; }
+    else if (!warm || fabs(owed+raw-avg)>0.05) { avg=raw; owed=0; warm=1; }   /* start, or a hitch: real time */
+    else {
+        avg+=(raw-avg)*0.05;
+        owed+=raw;
+        out=avg+(owed-avg)*0.1;
+        if (out<avg*0.5) out=avg*0.5; else if (out>avg*2.0) out=avg*2.0;
+        owed-=out;
+    }
+    if (mouse_debug()) {
+        static double sr,sr2,so,so2; static int n; static uint64_t last;
+        sr+=raw; sr2+=raw*raw; so+=out; so2+=out*out; ++n;
+        const uint64_t now=now_us();
+        if (now-last>5000000 && n>1) {
+            const double mr=sr/n, mo=so/n;
+            printf("FrameClock: %d frames raw %.2f+-%.2f ms smooth %.2f+-%.2f ms owed %.2f ms\n",n,mr*1e3,sqrt(fmax(sr2/n-mr*mr,0))*1e3,
+                   mo*1e3,sqrt(fmax(so2/n-mo*mo,0))*1e3,owed*1e3);
+            sr=sr2=so=so2=0; n=0; last=now;
+        }
+    }
+    return out;
+}
+/* the hook runs before the moved vdivss / vaddss: the result is set up so that those two give the smoothed time */
+static void __attribute__((ms_abi)) frame_clock(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14, const RuntimeGuestRegs *regs) {
+    (void)rdi; (void)rsi; (void)image; (void)r14;
+    if (!frame_smooth_on()) return;
+    float *x0=frame_clock_xmm(regs,0), *x1=frame_clock_xmm(regs,1), *x2=frame_clock_xmm(regs,2);
+    if (!(*x2>0.0f)) return;
+    const double out=frame_smooth((double)*x1+(double)*x0/(double)*x2);
+    *x1=0.0f;
+    *x0=(float)(out*(double)*x2);
+}
 static void __attribute__((ms_abi)) u1b_follow_camera(uint64_t camera, uint64_t unused, uint64_t image, uint64_t r14) {
     (void)unused; (void)r14;
+    dt_watch(image);
     u1b_free_view_spring(camera,image);
     u1_camera_dt_offset=U1B_CAMERA_DT;
+    if (mouse_debug()) safe_read(&follow_debug_dt,image+U1B_CAMERA_DT,4);
     follow_camera(camera,0x1310,0x12bc,61.0f,camera_stopped(image,U1B_CAMERA_DT),0);
 }
 static void __attribute__((ms_abi)) u2_follow_camera(uint64_t camera, uint64_t unused, uint64_t image, uint64_t r14) {
@@ -971,17 +1109,27 @@ static void u2_chase_camera(uint64_t camera, uint64_t image) {
         }
     }
     float *off=(float *)(uintptr_t)(camera+0x188);
-    static uint64_t sess_us, sess_camera; static float target_yaw, target_pitch;
+    static uint64_t sess_us, sess_camera; static float target_yaw, target_pitch; static int mouse_owned;
     const uint64_t now=now_us();
     float step, step_pitch;
     if (!u2_mouse_turn(&u2_chase_turn,2,camera,u2_frame_dt(image),input.mouse_aim_sensitivity,-1.0f,&step,&step_pitch)) return;
     if (!(off[0]>-60.0f && off[0]<60.0f && off[1]>-60.0f && off[1]<60.0f)) return;   /* (a camera not set yet) */
-    if (camera!=sess_camera || now-sess_us>300000) { sess_camera=camera; target_yaw=off[0]; target_pitch=off[1]; step=step_pitch=0.0f; }
+    if (camera!=sess_camera || now-sess_us>300000) { sess_camera=camera; target_yaw=off[0]; target_pitch=off[1]; step=step_pitch=0.0f; mouse_owned=0; }
+    /* the update takes back exactly what was written above (1.7 %): anything else is the game turning the look itself (the intro sewer's pipe
+     * shows the player where to jump this way). The game then has the look until the mouse moves again; holding ours (clamped to 15 degrees)
+     * made the picture tremble there. */
+    else if (!mouse_owned || SDL_fabsf(off[0]-target_yaw)>0.05f || SDL_fabsf(off[1]-target_pitch)>0.05f) { target_yaw=off[0]; target_pitch=off[1]; mouse_owned=0; }
     sess_us=now;
     u2_native_us=now;
+    if (step!=0.0f || step_pitch!=0.0f) mouse_owned=1;
+    if (!mouse_owned) return;
+    const float yaw_before=target_yaw, pitch_before=target_pitch;
     target_yaw-=step/0.88f; target_pitch+=step_pitch/0.88f;
-    target_yaw=target_yaw<-15.0f ? -15.0f : target_yaw>15.0f ? 15.0f : target_yaw;
-    target_pitch=target_pitch<-13.0f ? -13.0f : target_pitch>13.0f ? 13.0f : target_pitch;
+    /* the mouse's range is about the stick's (15 and 13 degrees); a look the game put beyond it is not pulled back, only not pushed further */
+    if (target_yaw>15.0f && target_yaw>yaw_before) target_yaw=yaw_before>15.0f ? yaw_before : 15.0f;
+    if (target_yaw<-15.0f && target_yaw<yaw_before) target_yaw=yaw_before<-15.0f ? yaw_before : -15.0f;
+    if (target_pitch>13.0f && target_pitch>pitch_before) target_pitch=pitch_before>13.0f ? pitch_before : 13.0f;
+    if (target_pitch<-13.0f && target_pitch<pitch_before) target_pitch=pitch_before<-13.0f ? pitch_before : -13.0f;
     off[0]=target_yaw/0.983f; off[1]=target_pitch/0.983f;
     if (mouse_debug()) { static unsigned n; if ((n++&15)==0) printf("Mouse: u2 chase %#llx offsets yaw %.3f pitch %.3f (step %.3f %.3f)\n",(unsigned long long)camera,target_yaw,target_pitch,step,step_pitch); }
 }/* Zoom camera (aiming with L2, the grenade with L1; update image+0x452c50): the stick turns its aim direction (x y z, unit vector
@@ -1353,17 +1501,22 @@ static void __attribute__((ms_abi)) u2b_camera_hook(uint64_t unused0, uint64_t u
     {   /* After the chapter 5 window the walking camera comes back as a new stack entry whose weight (float at entry+0x34) takes about 0.9 s to rise from 0
          * while the chase camera, frozen by the game, still holds most of the picture: the mouse shows only w times. As with the cover, the weight is
          * brought up linearly in 0.3 s (written at the entry of the update). BB_U2_WINBLEND=0 turns it off. */
-        static int mode=-1; static uint64_t chase_seen_us, ramp_entry, ramp_start_us, ramp_seen_us;
+        static int mode=-1; static uint64_t chase_seen_us, chase_start_us, ramp_entry, ramp_start_us, ramp_seen_us;
         if (mode<0) { const char *e=getenv("BB_U2_WINBLEND"); mode=!(e && atoi(e)==0); }
         const uint64_t now=now_us();
-        if (update-image==0x4496b0) chase_seen_us=now;
+        if (update-image==0x4496b0) { if (!chase_seen_us || now-chase_seen_us>1000000) chase_start_us=now; chase_seen_us=now; }
         else if (mode && update-image==U2B_UPDATE_FOLLOW) {
             const uint64_t entry=saved_register(11);
             float w=1.0f;
             if (entry>0x10000 && safe_read(&w,entry+0x34,4) && w>=0.0f && w<0.999f) {
                 if (entry!=ramp_entry || now-ramp_seen_us>300000) {
                     ramp_entry=entry; ramp_start_us=0;
-                    if (w<0.05f && chase_seen_us && now-chase_seen_us<600000) ramp_start_us=now;
+                    if (w<0.05f && chase_seen_us && now-chase_seen_us<600000) {
+                        /* only after a long chase (the chapter 5 truck chase runs for minutes): the intro sewer's pipe uses the same camera for
+                         * about 10 s and its hand-back was made a jump by the quick blend; the game's own 0.9 s blend is left alone there */
+                        if (now-chase_start_us>=30000000) ramp_start_us=now;
+                        else if (mouse_debug()) printf("Mouse: u2 winblend skipped (chase camera ran %.1f s) t=%.4f\n",(now-chase_start_us)*1e-6,now*1e-6);
+                    }
                 }
                 ramp_seen_us=now;
                 if (ramp_start_us) {
@@ -5274,6 +5427,9 @@ static const RuntimeGuestCallback guest_callbacks[]={
     AT("U1 pad update (mouse, 1.02)",0x117350,u1b_pad_update_code,sizeof(u1b_pad_update_code),6,u1_pad_update,NULL),
     AT("U1 joypad sticks (mouse, 1.02)",0x11799e,u1_joypad_sticks_code,sizeof(u1_joypad_sticks_code),5,u1_joypad_sticks,NULL),
     AT("U1 aiming camera (mouse, 1.02)",0xb62a7,u1b_aim_camera_code,sizeof(u1b_aim_camera_code),9,u1b_aim_camera,NULL),
+    AT("U1 frame clock (1.02)",0x9d4a9,u1b_frame_clock_code,sizeof(u1b_frame_clock_code),8,frame_clock,NULL),
+    AT("U2 frame clock (1.02)",0x3fb8f7,u2_frame_clock_code,sizeof(u2_frame_clock_code),8,frame_clock,NULL),
+    AT("U3 frame clock (1.02)",0x56f1de,u3_frame_clock_code,sizeof(u3_frame_clock_code),8,frame_clock,NULL),
     AT("U1 zoom camera entry (mouse, 1.02)",0xc43b0,u1b_zoom_entry_code,sizeof(u1b_zoom_entry_code),6,u1b_zoom_entry,NULL),
     AT("U1 look-around camera (mouse, 1.02)",0xb3930,u1b_look_camera_code,sizeof(u1b_look_camera_code),6,u1b_look_camera,NULL),
     AT("U1 cover camera (mouse, 1.02)",0xa3f40,u1b_cover_camera_code,sizeof(u1b_cover_camera_code),6,u1b_cover_camera,NULL),
@@ -8334,6 +8490,7 @@ static ABI int32_t pad_read_state(int32_t handle, PadData *data) {
     pthread_mutex_lock(&lock);
     sample(data); ++reads;
     pthread_mutex_unlock(&lock);
+    { static int w=-1; if (w<0) { const char *e=getenv("BB_DT_WATCH_HOLDER"), *p=getenv("BB_DT_WATCH_PTR"), *a=getenv("BB_DT_WATCH_ABS"); w=(e && *e) || (p && *p) || (a && *a); } if (w) dt_watch(runtime_image_base()); }
     return 0;
 }
 /* Buffered read: the port samples once per call, so one entry is returned. */

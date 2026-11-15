@@ -3189,15 +3189,6 @@ void NotifyTrophy(int grade, std::string game, std::string name, std::vector<uns
     }
 }
 
-void OpenControls() {
-    std::scoped_lock lock{imgui_mutex};
-    if (!initialized) {
-        return;
-    }
-    controls_tab_request = true;
-    SetOpen(true);
-}
-
 bool DrawsCursor() {
     return initialized && (menu_open || choice_active);
 }

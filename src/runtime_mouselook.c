@@ -1166,7 +1166,8 @@ CB(u3_aim_102) { UNUSED; (void)rsi; (void)regs; if (u3==&u3_codes[0]) u3_aim_cam
 CB(u3_aim_100) { UNUSED; (void)rsi; (void)regs; if (u3==&u3_codes[1]) u3_aim_camera_input((unsigned char *)rdi); }
 CB(u3_cover_102) { UNUSED; (void)rsi; (void)regs; if (u3==&u3_codes[0]) u3_cover_camera_input((unsigned char *)rdi); }
 CB(u3_cover_100) { UNUSED; (void)rsi; (void)regs; if (u3==&u3_codes[1]) u3_cover_camera_input((unsigned char *)rdi); }
-#define SITE(name,at,sig,cb) {name,at,sig,sizeof(sig),6,cb,NULL}
+/* (custom build: the community build's RuntimeGuestCallback layout, see runtime.h; flat_regs 1: Mevlock's register block) */
+#define SITE(name,at,sig,cb) {name,NULL,0,6,(RuntimeGuestFn)(void (*)(void))(cb),NULL,at,sig,sizeof(sig),1}
 static const RuntimeGuestCallback sites[]={
     SITE("U1 1.02 follow camera (mouse look)",0xaff80,sig_u1_follow,u1_follow_102),
     SITE("U1 1.02 follow camera stick step (mouse look)",0xaac90,sig_u1_step,u1_step_102),

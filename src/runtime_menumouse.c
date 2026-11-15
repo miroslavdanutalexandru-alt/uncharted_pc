@@ -2239,7 +2239,8 @@ CB(u1_credits_102) { if (u1m==&u1_menu_codes[0]) u1_credits_tick(rdi,rsi,base,r1
 CB(u1_credits_100) { if (u1m==&u1_menu_codes[1]) u1_credits_tick(rdi,rsi,base,r14,regs); }
 CB(u3_text_cb) { (void)rdi; (void)rsi; (void)r14; if (u3m || u2m) u3_text(regs); if (u2m) u2_jump(base); }
 CB(u3_page_cb) { (void)rsi; (void)r14; (void)regs; if (u3m) u3_page(rdi,base); }
-#define SITE(name,at,sig,moved,cb) {name,at,sig,sizeof(sig),moved,cb,NULL}
+/* (custom build: the community build's RuntimeGuestCallback layout, see runtime.h; flat_regs 1: Mevlock's register block) */
+#define SITE(name,at,sig,moved,cb) {name,NULL,0,moved,(RuntimeGuestFn)(void (*)(void))(cb),NULL,at,sig,sizeof(sig),1}
 static const RuntimeGuestCallback u1_sites[]={
     SITE("U1 1.02 menu item draw (1) (menu mouse)",0x133fbc,u1_menu_item_begin_code,9,u1_item_begin_102),
     SITE("U1 1.02 menu item draw end (1) (menu mouse)",0x133fc8,u1_menu_item_end1_code,7,u1_item_end_102),
@@ -2360,7 +2361,7 @@ static const unsigned char u3_compare_100_patch[]={0x81,0xff,0xff,0xff,0xff,0xff
 static const unsigned char u3_bar_flags_102_code[]={0x44,0x89,0xca,0x83,0xe2,0x01,0x0f,0x94,0xc3,0x44,0x89,0xc9};   /* mov edx, r9d; and edx, 1; sete bl */
 static const unsigned char u3_bar_flags_100_code[]={0x8b,0xbd,0x50,0xfd,0xff,0xff,0xc4,0xe3,0x79,0x21,0x05};   /* mov edi, [rbp-0x2b0]; vinsertps */
 static const unsigned char u3_bar_100_frame[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0xe8,0x02,0x00,0x00};   /* 0x1c6c30: the frame the 1.00 hook relies on */
-#define PATCH(name,at,sig,p) {name,at,sig,sizeof(sig),sizeof(p),NULL,p}
+#define PATCH(name,at,sig,p) {name,NULL,0,sizeof(p),NULL,p,at,sig,sizeof(sig),1}
 /* U1 Options > Game: the photo mode row (text 0xa3da9f13) is made by three blocks of the options builder (one per menu that holds it);
  * each ends with the add-to-menu call (1.02 0x132f00, 1.00 0x132d70), with BB_PHOTO_ROW=0 made a 5-byte nop: the row is built and
  * never added. By default the row stays (photo mode works; see runtime_exit_menu.c). */
@@ -2661,16 +2662,16 @@ const RuntimeGuestCallback *runtime_menumouse_callbacks(size_t *count) {
     const int drop_photo=photo && photo[0]=='0';
     for (size_t i=0;i<nb && n<64;++i) {
         if (!drop_photo && b[i].name && strstr(b[i].name,"photo mode row")) continue; /* the U1 row stays */
-        if (b[i].callback==u3_bar_flags_100_cb && !code_is(0x1c6c30,u3_bar_100_frame,sizeof(u3_bar_100_frame))) {
+        if (b[i].callback==(RuntimeGuestFn)(void (*)(void))u3_bar_flags_100_cb && !code_is(0x1c6c30,u3_bar_100_frame,sizeof(u3_bar_100_frame))) {
             puts("Menu mouse: U3 1.00 prompt bar frame differs: its SELECT stays");
             continue;
         }
-        if (b[i].callback==u2_text_lookup_cb && u3m && !runtime_kbm_row_on()) continue;   /* (U3 has it only for the row's label) */
-        if (b[i].callback==u2_text_lookup_cb && !code_is(b[i].offset,b[i].signature,b[i].signature_size)) {
+        if (b[i].callback==(RuntimeGuestFn)(void (*)(void))u2_text_lookup_cb && u3m && !runtime_kbm_row_on()) continue;   /* (U3 has it only for the row's label) */
+        if (b[i].callback==(RuntimeGuestFn)(void (*)(void))u2_text_lookup_cb && !code_is(b[i].offset,b[i].signature,b[i].signature_size)) {
             printf("Menu mouse: %s: the code differs: no Keyboard / Mouse row\n",b[i].name);
             continue;
         }
-        if (b[i].callback==u2_text_lookup_cb) kbm_label_hook=1;
+        if (b[i].callback==(RuntimeGuestFn)(void (*)(void))u2_text_lookup_cb) kbm_label_hook=1;
         mm_sites[n++]=b[i];
     }
     *count=n;

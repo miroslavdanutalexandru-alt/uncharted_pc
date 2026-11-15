@@ -325,14 +325,159 @@ enum { SAVE_LIST=1, SAVE_USER_MSG=2, SAVE_SYSTEM_MSG=3, SAVE_ERROR_CODE=4, SAVE_
 #define SAVE_PARAM_SIZE 1328 /* OrbisSaveDataParam */
 static struct { uint32_t mode; int waits, pick; void *user_data; char dir[32]; unsigned char param[SAVE_PARAM_SIZE]; } save_dialog;
 /* List mode: SaveDialogItems {userId, pad, titleId*, dirName*, dirNameNum, pad, newItem*,
- * focusPos, pad, focusPosDirName*, ...}; dispType 1 save, 2 load, 3 delete. The entry the
- * dialog focuses is taken, as when the player confirms at once: focusPos 0 list head (the new
+ * focusPos, pad, focusPosDirName*, ...}; dispType 1 save, 2 load, 3 delete. focusPos 0 list head (the new
  * save entry comes first), 1 list tail, 2 first slot, 3 last slot, 4 latest, 5 oldest, 6 named.
- * pick: 1 existing slot, 0 the new save entry (empty name: the game names it), -1 cancelled. */
+ * pick: 1 existing slot, 0 the new save entry (empty name: the game names it), -1 cancelled.
+ * The save list (ported from BilalReloaded's port, PR #349 by the-best-is-best; GPL-2.0-or-later): the overlay
+ * shows the list (New save first when offered, then the saves that exist, with their pictures) and the dialog
+ * runs until the player picks one, cancels, or deletes one (moved to savedata-deleted; the list shows again).
+ * BB_SAVE_LIST=0, scripted runs (BB_PAD_FILE, unless BB_SAVE_LIST=1) or no window: the entry the dialog focuses
+ * is taken at once, as when the player confirms at once (the port's behaviour before). */
+#define SAVE_LIST_MAX 32
+/* The overlay's save slots (gpu/shim/bbport_saves.cpp) join a load list that offers the game's campaign save
+ * (SAVEDATA0<game>0, the save Continue loads): the list is then that save, slots 1-5 and "Undo last load".
+ * Picking a slot puts it back as the campaign save before the game opens it (the save it replaces becomes the
+ * undo), so the game loads it with no restart. Index as in BbSaves (0-4 slots, 5 before
+ * the last load, 6 story save). */
+#define SAVE_LIST_SLOTS 20
+#define SAVE_UNDO 200                /* the game kept before it was saved over (bbport_saves.cpp) */
+int bbport_saves_keep_before_overwrite(const char *dir);
+void bbport_saves_fresh_start(const char *dir);
+int bbport_saves_undo_name(char *out, size_t size);
+int bbport_saves_game(void);
+void bbport_saves_active_name(char *out, size_t size);
+int bbport_saves_campaign_digit(const char *dir);
+int bbport_saves_list_entry(int index, char *label, size_t label_size, char *picture, size_t picture_size);
+int bbport_saves_list_pick(int index);
+void bbport_saves_list_cancel(void);
+int bbport_saves_trash_undo(void);
+/* runtime_exit_menu.c: the pause menu's Save Game was just picked (taken once). */
+int runtime_exit_menu_take_save_request(void);
+static struct {
+    /* saving: Pause > Save game (the playthrough in play and slots 1-5 for a copy); choosing_game: where the game
+     * goes on (Chapter Select, New Game): its playthroughs and New save, as on the console. */
+    int choosing, offer_new, count, user, with_slots, saving, choosing_game, slot_count, slots[SAVE_LIST_SLOTS];
+    const char *heading;
+    char title[16], campaign[16], dirs[SAVE_LIST_MAX][32];
+} save_choice;
+static char save_choice_labels[SAVE_LIST_MAX+SAVE_LIST_SLOTS+1][800],
+            save_choice_icons[SAVE_LIST_MAX+SAVE_LIST_SLOTS+1][720];
+static int save_list_enabled(void) {
+    static int on=-1;
+    if (on<0) {
+        const char *env=getenv("BB_SAVE_LIST"), *pad=getenv("BB_PAD_FILE");
+        on=env && *env ? env[0]!='0' : !(pad && *pad);
+        printf("Runtime: save list %s\n",on ? "on: the game's save dialog is shown in the overlay"
+                                           : "off: the save dialog takes the focused entry (BB_SAVE_LIST=0 or a scripted run)");
+    }
+    return on;
+}
+static void save_choice_finish(int entry) {
+    save_choice.choosing=0;
+    memset(save_dialog.dir,0,sizeof(save_dialog.dir));
+    const int dir=entry-save_choice.offer_new, slot=dir-save_choice.count;
+    const char (*one)[32]=NULL;
+    if (entry<0) save_dialog.pick=-1;
+    else if (dir<0) {
+        save_dialog.pick=0;
+        if (save_choice.saving) bbgpu_thumbnail_by_hand();   /* New save from the pause menu: saved by hand */
+    }
+    else if (slot>=0) {
+        /* Undo: put back when the game opens that save next (bbport_saves_before_mount), so a load the game does not
+         * go on with changes nothing. */
+        static char undo_dir[32];
+        memset(undo_dir,0,sizeof(undo_dir));
+        if (slot<save_choice.slot_count && save_choice.slots[slot]==SAVE_UNDO &&
+            bbport_saves_undo_name(undo_dir,sizeof(undo_dir)) && bbport_saves_list_pick(SAVE_UNDO)) {
+            one=(const char (*)[32])undo_dir;
+            printf("Runtime: SaveDataDialog list: Undo picked: %.32s put back when the game opens it\n",undo_dir);
+        } else {
+            printf("Runtime: SaveDataDialog list: nothing to undo: cancelled\n");
+            save_dialog.pick=-1;
+        }
+    } else {
+        one=(const char (*)[32])save_choice.dirs[dir];
+        /* Saved by hand (the pause menu's Save game): the save gets a picture of the play (bbport_thumbnail.cpp). */
+        if (save_choice.saving) bbgpu_thumbnail_by_hand();
+        /* Saving over one of the games (Chapter Select, New Game, or Save game onto another than the one in play):
+         * a copy first, for Undo. */
+        if ((save_choice.saving || save_choice.choosing_game) && !runtime_checkpoint_practice() &&
+            (!save_choice.saving || strncmp(save_choice.dirs[dir],save_choice.campaign,32)))
+            bbport_saves_keep_before_overwrite(save_choice.dirs[dir]);
+        /* Chapter Select or New Game over a game: it starts afresh, so it shows the game's icon until it is saved by
+         * hand (its old picture stays with its Undo copy). Its first save is written as the title screen or the menu
+         * is still shown, and that picture went on it. */
+        if (save_choice.choosing_game && !runtime_checkpoint_practice())
+            bbport_saves_fresh_start(save_choice.dirs[dir]);
+    }
+    if (one) {
+        save_dialog.pick=runtime_savedata_pick(save_choice.user,save_choice.title,one,1,0,NULL,save_dialog.dir,
+                                               save_dialog.param);
+        if (save_dialog.pick<0 && save_choice.offer_new) save_dialog.pick=0;
+    }
+    printf("Runtime: SaveDataDialog list: %s%.32s\n",save_dialog.pick<0 ? "cancelled" : save_dialog.pick ? "chose " : "new save data",
+           save_dialog.pick>0 ? save_dialog.dir : "");
+    dialogs[2].status=3;
+}
+/* Shows the list with `focus` (an entry); 0 when there is nothing to show or no window. */
+static int save_choice_show(int focus) {
+    const char *labels[SAVE_LIST_MAX+SAVE_LIST_SLOTS+1], *icons[SAVE_LIST_MAX+SAVE_LIST_SLOTS+1],
+               *sections[SAVE_LIST_MAX+SAVE_LIST_SLOTS+1]={0};
+    int n=0;
+    if (save_choice.offer_new) {
+        snprintf(save_choice_labels[n],sizeof(save_choice_labels[n]),"New save");
+        labels[n]=save_choice_labels[n]; icons[n]=NULL; ++n;
+    }
+    for (int i=0;i<save_choice.count;++i) {
+        char *label=save_choice_labels[n];
+        runtime_savedata_label(save_choice.user,save_choice.title,save_choice.dirs[i],label,sizeof(save_choice_labels[n]));
+        if (save_choice.with_slots || save_choice.choosing_game) {
+            /* A playthrough (a campaign save): "Game N", the one in play marked; the game's title (its first line)
+             * is the same on every entry and goes. */
+            char details[sizeof(save_choice_labels[0])];
+            const char *rest=strchr(label,'\n');
+            snprintf(details,sizeof(details),"%s",rest ? rest+1 : "");
+            const int digit=bbport_saves_campaign_digit(save_choice.dirs[i]);
+            const int playing=!strncmp(save_choice.dirs[i],save_choice.campaign,32);
+            snprintf(label,sizeof(save_choice_labels[n]),"Game %d%s\n%s",digit+1,
+                     playing ? " - the one you are playing" : "",details);
+        }
+        labels[n]=label;
+        icons[n]=runtime_savedata_icon(save_choice.user,save_choice.title,save_choice.dirs[i],save_choice_icons[n],
+                                       sizeof(save_choice_icons[n])) ? NULL : save_choice_icons[n];
+        ++n;
+    }
+    /* Load game: Undo, when a game was kept before it was saved over (re-read each time the list shows). */
+    save_choice.slot_count=0;
+    if (save_choice.with_slots && !save_choice.saving && !save_choice.choosing_game && !runtime_checkpoint_practice() &&
+        bbport_saves_list_entry(SAVE_UNDO,save_choice_labels[n],sizeof(save_choice_labels[n]),save_choice_icons[n],
+                                sizeof(save_choice_icons[n]))) {
+        labels[n]=save_choice_labels[n];
+        icons[n]=save_choice_icons[n][0] ? save_choice_icons[n] : NULL;
+        sections[n]="Undo";
+        save_choice.slots[save_choice.slot_count++]=SAVE_UNDO;
+        ++n;
+    }
+    if (!n) return 0;
+    if (focus>=n) focus=n-1;
+    if (focus<0) focus=0;
+    /* The games can be deleted here, as on the console (Triangle twice; moved to savedata-deleted, not erased), and
+     * the Undo copy: not the game in play, which is listed first (save_list) and not deletable. */
+    const int first_game=save_choice.offer_new;
+    const int playing_first=save_choice.count && !strncmp(save_choice.dirs[0],save_choice.campaign,32);
+    const int deletable=first_game+playing_first<n ? first_game+playing_first : -1;
+    if (!bbgpu_choice_begin(save_choice.heading,labels,icons,sections,n,focus,deletable))
+        return 0;
+    printf("Runtime: SaveDataDialog list (%s): %d entries shown (%d save slots)\n",save_choice.heading,n,
+           save_choice.slot_count);
+    save_choice.choosing=1;
+    return 1;
+}
 static void save_list(const unsigned char *param) {
     uint32_t type; const unsigned char *items;
     memcpy(&type,param+56,4); memcpy(&items,param+72,8);
     save_dialog.pick=-1;
+    save_choice.choosing=0;
     memset(save_dialog.dir,0,sizeof(save_dialog.dir));
     if (!items || type==3) return;
     int32_t user; const char *title, *focus; const char (*names)[32]; uint32_t count, focus_pos;
@@ -347,11 +492,93 @@ static void save_list(const unsigned char *param) {
                                                 focus,save_dialog.dir,save_dialog.param);
     if (save_dialog.pick<0 && offer_new) save_dialog.pick=0;
     printf("Runtime: SaveDataDialog list (%s, %u slots, focus %u): %s%.32s\n",type==1 ? "save" : "load",count,focus_pos,
-           save_dialog.pick<0 ? "nothing to choose, cancelled" : save_dialog.pick ? "chose " : "new save data",
+           save_dialog.pick<0 ? "nothing to choose, cancelled" : save_dialog.pick ? "focused " : "new save data",
            save_dialog.pick>0 ? save_dialog.dir : "");
+    if (!save_list_enabled()) return;
+    /* Saves as on the console: each campaign save (SAVEDATA0<game>0 to 9) is a game of its own.
+     *   Save game, Chapter Select, New Game ("where to save"): your games and New save. Saving over a game other
+     *     than the one in play (and from Chapter Select or New Game, any) keeps a copy of it first, for Undo.
+     *   Load game: your games, and Undo when a game was kept before it was saved over.
+     * Practice mode (after a checkpoint jump): the same lists (the game saves to and loads its practice copies), no
+     * Undo copies. No game yet: the entry the game focuses is taken, no list. */
+    const int game_now=bbport_saves_game();
+    const int from_pause=type==1 && runtime_exit_menu_take_save_request();
+    char playing[16];
+    bbport_saves_active_name(playing,sizeof(playing));
+    int campaigns=0;
+    for (uint32_t i=0;game_now && names && i<count;++i) {
+        char name[33]; memcpy(name,names[i],32); name[32]=0;
+        if (bbport_saves_campaign_digit(name)>=0 && runtime_savedata_exists(user,title,name)) ++campaigns;
+    }
+    if (!game_now) return;
+    if (type==1 && !campaigns) return;        /* a first game: New save, as focused */
+    /* The list, the focused entry selected. */
+    memset(&save_choice,0,sizeof(save_choice));
+    bbport_saves_list_cancel();   /* an Undo picked in an earlier list the game did not go on with */
+    save_choice.saving=from_pause;
+    save_choice.choosing_game=type==1 && !from_pause;
+    save_choice.user=user;
+    snprintf(save_choice.title,sizeof(save_choice.title),"%.9s",title ? title : "");
+    save_choice.offer_new=offer_new;
+    /* "Save game" only for the pause menu's: its save gets the picture from before the pause (bbgpu.cpp); a
+     * Chapter Select or New Game save gets the new chapter's first picture of play instead. */
+    save_choice.heading=type==1 ? (from_pause ? "Save game" : "Where to save") : "Load game";
+    snprintf(save_choice.campaign,sizeof(save_choice.campaign),"%s",playing);
+    save_choice.with_slots=campaigns>0;
+    /* The games' entries: their campaign saves. The game's other saves (its profile) are no choice of the player's. */
+    int focus_entry=0;
+    for (uint32_t i=0;names && i<count && save_choice.count<SAVE_LIST_MAX;++i) {
+        char name[33]; memcpy(name,names[i],32); name[32]=0;
+        if (bbport_saves_campaign_digit(name)<0) continue;
+        if (!name[0] || !runtime_savedata_exists(user,save_choice.title,name)) continue;
+        memcpy(save_choice.dirs[save_choice.count++],name,32);
+    }
+    /* The game in play first (it cannot be deleted: save_choice_show), the others in the game's order. */
+    for (int i=1;i<save_choice.count;++i) {
+        if (strncmp(save_choice.dirs[i],save_choice.campaign,32)) continue;
+        char in_play[32];
+        memcpy(in_play,save_choice.dirs[i],32);
+        memmove(save_choice.dirs[1],save_choice.dirs[0],(size_t)i*32);
+        memcpy(save_choice.dirs[0],in_play,32);
+        break;
+    }
+    for (int i=0;i<save_choice.count;++i)
+        if (save_dialog.pick>0 && !strncmp(save_choice.dirs[i],save_dialog.dir,32)) focus_entry=i+offer_new;
+    if (!save_choice_show(focus_entry)) {
+        printf("Runtime: SaveDataDialog list: %s; the focused entry is taken\n",
+               save_choice.count || offer_new ? "no window" : "no saves");
+        save_choice.choosing=0;
+    }
+}
+/* Game thread (the dialog's status): the player's answer, once there is one. */
+static void save_choice_update(void) {
+    if (!save_choice.choosing) return;
+    const int choice=bbgpu_choice_poll();
+    if (choice==-1) return;
+    if (choice<=-3) {
+        /* Deleted from the list: a game moves to savedata-deleted, the Undo copy to the backups' deleted folder (never
+         * erased); the game in play is not deleted (the list offers no Delete on it). The list shows again. */
+        const int entry=-3-choice, dir=entry-save_choice.offer_new, slot=dir-save_choice.count;
+        if (dir>=0 && dir<save_choice.count && !strncmp(save_choice.dirs[dir],save_choice.campaign,32)) {
+            printf("Runtime: SaveDataDialog list: the game in play is not deleted\n");
+        } else if (dir>=0 && dir<save_choice.count &&
+                   !runtime_savedata_trash(save_choice.user,save_choice.title,save_choice.dirs[dir])) {
+            memmove(save_choice.dirs[dir],save_choice.dirs[dir+1],(size_t)(save_choice.count-dir-1)*32);
+            --save_choice.count;
+        } else if (slot>=0 && slot<save_choice.slot_count && save_choice.slots[slot]==SAVE_UNDO) {
+            bbport_saves_trash_undo();
+        }
+        save_choice.choosing=0;
+        if (!save_choice_show(entry)) save_choice_finish(-1);
+        return;
+    }
+    save_choice_finish(choice<0 ? -1 : choice);
 }
 static ABI int32_t save_init(void) { return dialog_init(2); }
-static ABI int32_t save_term(void) { return dialog_term(2); }
+static ABI int32_t save_term(void) {
+    if (save_choice.choosing) { bbgpu_choice_cancel(); save_choice_finish(-1); }
+    return dialog_term(2);
+}
 static ABI int32_t save_open(const unsigned char *param) {
     if (!dialogs[2].initialized) return DIALOG_NOT_INITIALIZED;
     if (!param) return (int32_t)0x80B80006; /* ARG_NULL */
@@ -371,6 +598,7 @@ static ABI int32_t save_open(const unsigned char *param) {
     return 0;
 }
 static ABI int32_t save_status(void) {
+    if (save_choice.choosing) { save_choice_update(); return dialogs[2].status; }   /* RUNNING until the player answers */
     if (dialogs[2].status==2 && !save_dialog.waits) dialogs[2].status=3;
     return dialogs[2].status;
 }
@@ -396,6 +624,7 @@ static ABI int32_t save_ready(void) { return 1; }
 static ABI int32_t save_progress(int32_t target,uint32_t rate) { (void)target; (void)rate; return 0; }
 static ABI int32_t save_close(const void *param) {
     (void)param;
+    if (save_choice.choosing) { bbgpu_choice_cancel(); save_choice_finish(-1); }   /* the game closed the list */
     if (dialogs[2].status==2) dialogs[2].status=3;
     return 0;
 }
@@ -488,7 +717,11 @@ static ABI int32_t playgo_init(const void *params) {
     (void)params;
     int fd=(int)runtime_file_open("/app0/sce_sys/playgo-chunk.dat",0,0);
     unsigned char header[12];
-    playgo_chunks=1;
+    /* Without the package's chunk table (some dumps leave sce_sys/playgo-chunk.dat out), the count
+       the Uncharted package lists: 100 (the US, Russian and Spanish tables). A count of 1 reads to the
+       games as a stub package ("stub pkg installed with 1 chunks"): U2 then never mounts its art
+       gallery's uiextra.psarc and the gallery shows no pictures. */
+    playgo_chunks=100;
     if (fd>=0) {
         if (runtime_file_read(fd,header,sizeof(header))==sizeof(header)) playgo_chunks=header[10]|header[11]<<8;
         runtime_file_close(fd);

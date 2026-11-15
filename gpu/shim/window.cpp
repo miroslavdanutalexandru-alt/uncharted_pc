@@ -9,6 +9,7 @@
 #include <vector>
 #include <cstring>
 #include <string>
+#include <vector>
 #include <SDL3/SDL.h>
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -32,13 +33,26 @@ struct MouseMark {
 std::array<MouseMark, 512> mouse_marks{};
 size_t mouse_mark_next = 0, mouse_mark_count = 0;
 double mouse_cum_x = 0.0, mouse_cum_y = 0.0;
+// The mouse's movement for the camera hooks (src/runtime_mouselook.c, after BilalReloaded's port): a
+// second sum of the same motion that a camera hook takes when the game updates its camera
+// (bbgpu_mouse_take_look), independent of the pad read; look_taken_ns: the last take.
+float look_dx{}, look_dy{};
+u64 look_taken_ns = 0;
 int mouse_wheel{};
 u32 mouse_buttons{};
 std::atomic<bool> mouse_look{false}, mouse_captured{false};
 std::atomic<bool> menu_drag{false}; // the mouse turns the 3D model of a menu (left button held on it): the free cursor's motion counts
 std::atomic<bool> game_menu{false}; // a game menu is open: the cursor is free
 std::atomic<bool> menu_cursor_hidden{false}; // menu keys on but no menu drawn (loading, cutscene): no cursor
+// A game menu is on screen (bbgpu_menu_cursor, the menu mouse by antikmewzik): the cursor is free and shown;
+// cursor_state: its look (0 arrow, 1 hand, 2 pressed), applied by the window thread.
+std::atomic<bool> menu_cursor{false};
 bool window_focused{true};
+// Without mouse look (controller play) the cursor was left showing over the game: it hides after
+// two seconds without mouse movement and comes back when the mouse moves (the menu shows it too).
+constexpr u64 CursorIdleNs = 2'000'000'000ull;
+u64 cursor_moved_ns = 0;
+bool cursor_hidden = false;
 // The game window is in front (Windows' own answer, set each event poll): the controller is read
 // only then (runtime_pad.c, bbgpu_window_foreground). SDL's keyboard focus can be lost while the
 // window stays in front, and with it SDL dropped the gamepad events (from BilalReloaded's port).
@@ -291,6 +305,84 @@ void ApplyDisplayMode(SDL_Window* window, int mode) {
 }
 
 std::atomic<int> requested_mode{-1};
+// The golden arrow of the game menus, by antikmewzik (his window.cpp BuildMenuCursors / UpdateMenuCursor, branch
+// u2-mkb-qol; GPL-2.0-or-later, as this port): one 96x96 master picture per state (0 normal, 1 over something that
+// answers a click, 2 pressed), box-filtered to about 26 px high at 1080p (16..128) and made SDL colour cursors, built
+// again when the window's height changes. Shown while a game menu is on screen and the overlay does not have the input
+// (its own cursor is ImGui's); the system arrow and hand when they cannot be made. BB_MENU_CURSOR=0: the system ones.
+SDL_Cursor* golden_cursors[3]{};
+int golden_size = 0;
+bool golden_failed = false;
+
+bool GoldenCursorsOn() {
+    static const bool on = [] {
+        const char* e = std::getenv("BB_MENU_CURSOR");
+        return !(e && e[0] == '0');
+    }();
+    return on && !golden_failed;
+}
+
+void FreeGoldenCursors() {
+    for (SDL_Cursor*& c : golden_cursors) {
+        if (c) {
+            SDL_DestroyCursor(c);
+            c = nullptr;
+        }
+    }
+}
+
+// Every state built at `size` px, or none (false).
+bool BuildGoldenCursors(int size) {
+    FreeGoldenCursors();
+    golden_size = size;
+    constexpr int master = CursorMasterSize;
+    std::vector<unsigned char> pixels(static_cast<size_t>(size) * size * 4);
+    for (int s = 0; s < 3; ++s) {
+        // box filter on premultiplied colours (the picture is larger than the cursor)
+        for (int y = 0; y < size; ++y) {
+            for (int x = 0; x < size; ++x) {
+                const int x0 = x * master / size, x1 = std::max(x0 + 1, (x + 1) * master / size);
+                const int y0 = y * master / size, y1 = std::max(y0 + 1, (y + 1) * master / size);
+                float r = 0, g = 0, b = 0, a = 0;
+                int n = 0;
+                for (int yy = y0; yy < y1 && yy < master; ++yy) {
+                    for (int xx = x0; xx < x1 && xx < master; ++xx) {
+                        const unsigned char* p = &CursorPixels[s][(yy * master + xx) * 4];
+                        const float pa = p[3] / 255.0f;
+                        r += p[0] * pa;
+                        g += p[1] * pa;
+                        b += p[2] * pa;
+                        a += pa;
+                        ++n;
+                    }
+                }
+                unsigned char* q = &pixels[(static_cast<size_t>(y) * size + x) * 4];
+                if (a > 0.0f && n > 0) {
+                    q[0] = static_cast<unsigned char>(std::min(255.0f, r / a));
+                    q[1] = static_cast<unsigned char>(std::min(255.0f, g / a));
+                    q[2] = static_cast<unsigned char>(std::min(255.0f, b / a));
+                    q[3] = static_cast<unsigned char>(std::min(255.0f, a / n * 255.0f));
+                } else {
+                    q[0] = q[1] = q[2] = q[3] = 0;
+                }
+            }
+        }
+        SDL_Surface* surface =
+            SDL_CreateSurfaceFrom(size, size, SDL_PIXELFORMAT_RGBA32, pixels.data(), size * 4);
+        if (surface) {
+            golden_cursors[s] = SDL_CreateColorCursor(surface, CursorHotX * size / master,
+                                                      CursorHotY * size / master);
+            SDL_DestroySurface(surface);
+        }
+        if (!golden_cursors[s]) {
+            std::printf("Window: the golden menu cursor could not be made (%s): system cursors\n", SDL_GetError());
+            FreeGoldenCursors();
+            return false;
+        }
+    }
+    std::printf("Window: golden menu cursor built at %d px (antikmewzik's; BB_MENU_CURSOR=0: system cursors)\n", size);
+    return true;
+}
 } // namespace
 
 extern "C" void bbgpu_display_mode_request(int mode) {
@@ -481,6 +573,25 @@ extern "C" void bbgpu_mouse_rate(double window_s, float* rate_x, float* rate_y) 
     *rate_y = static_cast<float>((mouse_cum_y - base_y) / window_s);
 }
 
+extern "C" void bbgpu_menu_cursor(int open) {
+    menu_cursor = open != 0;
+}
+
+// bbport (src/runtime_mouselook.c, from BilalReloaded's port, gow3_mouse.cpp gow3gpu_mouse_take_look):
+// the motion since the last take, for a camera hook taking it when the game updates the camera.
+// Motion older than 250 ms (no camera hook ran meanwhile) is dropped: it would turn the camera all at
+// once when a hook runs again. 1 while the cursor is captured.
+extern "C" int bbgpu_mouse_take_look(float* dx, float* dy) {
+    std::scoped_lock lock{mouse_mutex};
+    const u64 now = SDL_GetTicksNS();
+    const bool fresh = look_taken_ns && now - look_taken_ns < 250'000'000ull;
+    look_taken_ns = now;
+    *dx = fresh ? look_dx : 0.0f;
+    *dy = fresh ? look_dy : 0.0f;
+    look_dx = look_dy = 0.0f;
+    return mouse_captured ? 1 : 0;
+}
+
 extern "C" int bbgpu_mouse_sample(float* dx, float* dy, uint32_t* buttons, int* wheel) {
     std::scoped_lock lock{mouse_mutex};
     const u64 now = SDL_GetTicksNS();
@@ -532,6 +643,47 @@ extern "C" int bbgpu_window_foreground(void) {
 
 extern "C" int bbgpu_window_enter_swallowed(void) {
     return enter_swallowed.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+// bbport (from El Dorado 2bc14455; an option, off by default: BB_PAUSE_ON_FOCUS_LOST=1, launcher "Pause in the
+// background"): the window minimized or out of focus stops the game where it is (its threads and clocks, as the
+// shader preparation page does: runtime_freeze_reason). Back, it goes on from the same moment and, when it was in
+// gameplay as it went (the renderer's scene detection: not a menu, movie or loading screen), the game's pause menu
+// opens (runtime_pad.c holds Options once: bbgpu_take_back_request).
+extern "C" void runtime_freeze_reason(unsigned reason, int on, const char* why);
+namespace Vulkan {
+extern std::atomic<bool> g_last_frame_scene; // vk_rasterizer.cpp TakeSceneFrame
+}
+static std::atomic<int> back_request{0};
+
+// The menu mouse (runtime_menumouse.c): a widened gameplay frame fills the window (its 16:9 layout stretched across it, so
+// the pause menu over the play is too); other frames are shown at 16:9 in the middle.
+extern "C" int runtime_ultrawide_fill;
+extern "C" int bbgpu_frame_fills_window(void) {
+    return runtime_ultrawide_fill && Vulkan::g_last_frame_scene.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+extern "C" int bbgpu_take_back_request(void) {
+    return back_request.exchange(0, std::memory_order_acq_rel);
+}
+
+static void BackgroundPause(bool away) {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_PAUSE_ON_FOCUS_LOST");
+        return env && env[0] == '1';
+    }();
+    static bool frozen = false, was_gameplay = false;
+    if (!on || away == frozen) {
+        return;
+    }
+    if (away) {
+        was_gameplay = Vulkan::g_last_frame_scene.load(std::memory_order_relaxed);
+    }
+    frozen = away;
+    runtime_freeze_reason(2, away ? 1 : 0, "the game's window is in the background");
+    if (!away && was_gameplay) {
+        back_request.store(1, std::memory_order_release);
+    }
 }
 
 namespace Frontend {
@@ -695,15 +847,23 @@ bool WindowSDL::PollEvents() {
         static bool drag_was = false;
         static float drag_x = 0.0f, drag_y = 0.0f;
         const bool* keys = SDL_GetKeyboardState(nullptr);
-        const bool want = mouse_look && window_focused && !text_active && (!game_menu || menu_drag) && input_mode == 0 &&
+        const bool want = mouse_look && window_focused && !text_active && !menu_cursor && (!game_menu || menu_drag) && input_mode == 0 &&
                           !BbOverlay::CapturesInput() && !(keys && keys[SDL_SCANCODE_LALT]);
         if (want != mouse_captured) {
             ignore_mouse_until = SDL_GetTicks() + 300;
             if (want && menu_drag) SDL_GetMouseState(&drag_x, &drag_y);   // (the cursor comes back where it was taken)
+            if (want) {
+                // Raw, linear counts for mouse look (as BilalReloaded's port, gow3_mouse.cpp): no system
+                // acceleration curve or scale, whatever a user's SDL_* environment variables say.
+                SDL_SetHintWithPriority(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, "0", SDL_HINT_OVERRIDE);
+                SDL_SetHintWithPriority(SDL_HINT_MOUSE_RELATIVE_SPEED_SCALE, "1", SDL_HINT_OVERRIDE);
+                SDL_SetHintWithPriority(SDL_HINT_MOUSE_RELATIVE_WARP_MOTION, "0", SDL_HINT_OVERRIDE);
+            }
             SDL_SetWindowRelativeMouseMode(window, want);
             if (!want && game_menu && drag_was) SDL_WarpMouseInWindow(window, drag_x, drag_y);
             mouse_captured = want;
             std::scoped_lock lock{mouse_mutex};
+            look_dx = look_dy = 0.0f;
             MouseForget();
             if (!(want ? menu_drag.load() : (game_menu.load() && drag_was))) mouse_buttons = 0;   // (turning a menu's model: the button is still held, and stays so)
         }
@@ -733,9 +893,67 @@ bool WindowSDL::PollEvents() {
                 SDL_free(ids);
             }
         }
+        // Mouse look's relative mode hides the cursor itself; otherwise an idle cursor is hidden
+        // while the game has the focus and nothing needs it (menu, text entry).
+        // While the overlay draws its own cursor (ImGui's), the system one is hidden: one cursor, also in exclusive
+        // fullscreen; it comes back with the rules above once the overlay closes.
+        const bool overlay_cursor = BbOverlay::DrawsCursor();
+        const bool hide = overlay_cursor || (window_focused && !text_active && !BbOverlay::CapturesInput() &&
+                                             SDL_GetTicksNS() - cursor_moved_ns > CursorIdleNs);
+        // In a game menu the cursor shows a hand over what answers a click (the menu mouse): antikmewzik's golden
+        // arrow (normal, hover, pressed), or the system arrow and hand.
+        {
+            static SDL_Cursor* arrow = nullptr;
+            static SDL_Cursor* hand = nullptr;
+            static int shown = -1; // 0 arrow, 1 hand, 10 + n golden n
+            const int state = menu_cursor ? std::clamp(cursor_state.load(), 0, 2) : 0;
+            int want_shape = state == 0 ? 0 : 1;
+            if (menu_cursor && GoldenCursorsOn() && !BbOverlay::CapturesInput()) {
+                int w = 0, h = 0;
+                SDL_GetWindowSizeInPixels(window, &w, &h);
+                const int size = std::clamp(static_cast<int>(h * 26.0f / 1080.0f + 0.5f), 16, 128);
+                if (size != golden_size || !golden_cursors[0]) {
+                    if (shown >= 10) { // (the one shown is about to be freed)
+                        SDL_SetCursor(SDL_GetDefaultCursor());
+                        shown = -1;
+                    }
+                    golden_failed = !BuildGoldenCursors(size);
+                }
+                if (!golden_failed) {
+                    want_shape = 10 + state;
+                }
+            }
+            // (custom build: only once the menu mouse of runtime_menumouse.c, BB_MENU_MOUSE=1, has shown a cursor; the
+            // port's own golden arrow is UpdateMenuCursor's)
+            if (want_shape != shown && (menu_cursor || shown != -1)) {
+                if (!arrow) {
+                    arrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
+                    hand = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
+                }
+                if (SDL_Cursor* c = want_shape >= 10 ? golden_cursors[want_shape - 10] : want_shape ? hand : arrow) {
+                    SDL_SetCursor(c);
+                }
+                shown = want_shape;
+            }
+        }
+        if (!mouse_captured && hide != cursor_hidden) {
+            if (hide) {
+                SDL_HideCursor();
+            } else {
+                SDL_ShowCursor();
+            }
+            cursor_hidden = hide;
+        }
     }
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
+        if (event.type == SDL_EVENT_MOUSE_MOTION && !mouse_captured) {
+            cursor_moved_ns = SDL_GetTicksNS();
+            if (cursor_hidden && !BbOverlay::DrawsCursor()) { // back at once, not at the next poll
+                SDL_ShowCursor();
+                cursor_hidden = false;
+            }
+        }
         if (text_active && (event.type == SDL_EVENT_TEXT_INPUT || event.type == SDL_EVENT_KEY_DOWN)) {
             std::scoped_lock lock{text_mutex};
             if (event.type == SDL_EVENT_TEXT_INPUT) {
@@ -867,6 +1085,8 @@ bool WindowSDL::PollEvents() {
                 mouse_marks[mouse_mark_next] = {event.motion.timestamp, mouse_cum_x, mouse_cum_y};
                 mouse_mark_next = (mouse_mark_next + 1) % mouse_marks.size();
                 mouse_mark_count = std::min(mouse_mark_count + 1, mouse_marks.size());
+                look_dx += event.motion.xrel;
+                look_dy += event.motion.yrel;
             }
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
@@ -890,15 +1110,21 @@ bool WindowSDL::PollEvents() {
             break;
         }
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
+        case SDL_EVENT_WINDOW_RESTORED:
             window_focused = true;
+            BackgroundPause(false);
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST: {
             window_focused = false;
             enter_swallowed = false; // its key-up may go to another window
+            BackgroundPause(true);
             std::scoped_lock lock{mouse_mutex};
             mouse_buttons = 0;
             break;
         }
+        case SDL_EVENT_WINDOW_MINIMIZED:
+            BackgroundPause(true);
+            break;
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
         case SDL_EVENT_WINDOW_RESIZED: {
             int w = 0, h = 0;

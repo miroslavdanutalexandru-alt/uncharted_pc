@@ -37,6 +37,8 @@ Starting
   bin folder (or the launcher's data folder). Until then the DLSS options stay greyed out.
   NVIDIA DLSS. NVIDIA, the NVIDIA logo, NVIDIA RTX, GeForce RTX and DLSS are trademarks and/or
   registered trademarks of NVIDIA Corporation in the U.S. and other countries.
+  FSR 4 is not included: Display page -> "Download FSR 4 files" downloads it from a third party
+  (FireBurn/Q2RTX on GitHub) if you choose to; AMD has not licensed those files for this use.
 - Display page -> Frame generation: AMD FSR 3 Frame Generation (any GPU, 2x) or NVIDIA DLSS
   Frame Generation (GeForce RTX 40: 2x, RTX 50: up to 4x) shows frames made between two of the
   game's: 60 FPS becomes 120 (or 240). Use the Mailbox or Immediate presentation and a display

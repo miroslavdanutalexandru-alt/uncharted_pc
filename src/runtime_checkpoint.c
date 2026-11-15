@@ -11,6 +11,7 @@
  * mounts from <saves>.backups/u<game>/practice instead (runtime_savedata.c), a copy of the campaign save made
  * before the jump, so the jumps and everything played after them never reach the player's own save. */
 #include "runtime.h"
+#include "gpu/bbgpu.h"
 #include <inttypes.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -97,6 +98,7 @@ static void frame(const Build *b, uint64_t image) {
     }
     int fade=0;
     printf("Checkpoints: jumping to task %08x (%s)\n",task,b->name);
+    bbgpu_thumbnail_jump(); /* save pictures: like a load (the pictures so far are of the play before it) */
     fflush(stdout);
     ((PlayTask)(uintptr_t)(image+b->play_task))(t,2,&fade,1);
     atomic_store(&result,1);
@@ -216,8 +218,21 @@ static void old_frame(const OldBuild *b, uint64_t image) {
     }
     const int active=b->is_active ? ((TaskTest)(uintptr_t)(image+b->is_active))(t)
                                   : **(int *const *)((unsigned char *)t+0x40)==1;
+    if (active) {
+        /* From El Dorado (michelle, f50cbbcd): a jump to the task that is already running does nothing. The game's own
+         * sequence only calls ResetTasks there, which empties the scene (no Nate, no enemies, no HUD) and never starts it
+         * again (the checkpoint you are at picked again). BB_CHECKPOINT_RESET_ACTIVE=1: the reset as before. */
+        const char *e=getenv("BB_CHECKPOINT_RESET_ACTIVE");
+        if (!(e && e[0]=='1')) {
+            printf("Checkpoints: task %08x (%s) is already the active task: no jump\n",task,b->name);
+            fflush(stdout);
+            atomic_store(&result,1);
+            return;
+        }
+    }
     printf("Checkpoints: jumping to task %08x (%s%s)\n",task,b->name,active ? ", already the active task: reset" : "");
     fflush(stdout);
+    bbgpu_thumbnail_jump(); /* save pictures: like a load */
     if (active) {
         ((ResetTasks)(uintptr_t)(image+b->reset))(b->reset_active);
     } else {
@@ -238,4 +253,12 @@ static void old_frame(const OldBuild *b, uint64_t image) {
 OLD_FRAME(runtime_checkpoint_frame_u1_eu,0)
 OLD_FRAME(runtime_checkpoint_frame_u1_us,1)
 OLD_FRAME(runtime_checkpoint_frame_u2_eu,2)
-OLD_FRAME(runtime_checkpoint_frame_u2_us,3)
+void runtime_npcdiag_frame(uint64_t image, int code);
+void runtime_npclog_frame(uint64_t image);
+void __attribute__((ms_abi)) runtime_checkpoint_frame_u2_us(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                           const uint64_t *regs) {
+    (void)rdi; (void)rsi; (void)r14; (void)regs;
+    runtime_npcdiag_frame(image,3); /* BB_NPC_DUMP diagnosis (runtime_npcdiag.c) */
+    runtime_npclog_frame(image);    /* BB_NPC_LOG diagnosis */
+    old_frame(&old_builds[3],image);
+}

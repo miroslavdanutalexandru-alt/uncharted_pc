@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Keyboard labels on the controller button icons the games draw in their prompts.
+// Keyboard labels on the controller button icons the games draw in their prompts. By antikmewzik
+// (github.com/antikmewzik/uncharted_pc_controls_qol); see bbport_keyicons.cpp for what the port changed.
 #pragma once
 
 #include <cstddef>
@@ -7,8 +8,13 @@
 
 namespace BbKeyIcons {
 
-/// BB_KEY_ICONS=1 turns the key icons on (off by default).
+/// On unless BB_KEY_ICONS=0 (port: on by default; off, our older pictures in button_prompts.cpp draw every style).
 bool Enabled();
+
+/// port: the hash the tables use for a texture: the 1.00 data's textures (other small mips) map to their 1.02 twins.
+uint64_t CanonicalHash(uint64_t hash);
+/// port: a draw sampled the HUD button texture `hash`: logged the first time (the place a picture shows can then be found).
+void NoteKeyDraw(uint64_t hash);
 
 /// U1: XXH3-64 of the guest bytes of the 512x512 RGBA8 atlas that holds the button icons.
 constexpr uint64_t U1AtlasHash = 0xad5ada34fd34c76bull;

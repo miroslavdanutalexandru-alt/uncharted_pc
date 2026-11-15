@@ -20,6 +20,8 @@
 #include <vk_mem_alloc.h>
 
 #include "bbport_settings.h"
+#include "bbport_thumbnail.h"
+#include "bbport_saves.h"
 #include "bbport_threads.h"
 #include "common/thread.h"
 #include "bbport_toggles.h"
@@ -336,6 +338,26 @@ TemporalUpscaler::~TemporalUpscaler() {
         scheduler.Finish();
         ffxVkPortableUpscaleContextDestroy(context);
     }
+    // bbport: the save picture's image and host buffer (CaptureCleanPicture), once the GPU is done with them.
+    if (clean_picture.image || clean_picture.buffer) {
+        scheduler.Finish();
+        if (clean_picture.image) {
+            vmaDestroyImage(instance.GetAllocator(), VkImage(clean_picture.image), clean_picture.image_allocation);
+        }
+        if (clean_picture.buffer) {
+            vmaDestroyBuffer(instance.GetAllocator(), VkBuffer(clean_picture.buffer), clean_picture.buffer_allocation);
+        }
+        clean_picture = {};
+    }
+    if (motion.image || motion.buffer) {
+        scheduler.Finish();
+        if (motion.image) {
+            vmaDestroyImage(instance.GetAllocator(), VkImage(motion.image), motion.image_allocation);
+        }
+        if (motion.buffer) {
+            vmaDestroyBuffer(instance.GetAllocator(), VkBuffer(motion.buffer), motion.buffer_allocation);
+        }
+    }
 }
 
 bool TemporalUpscaler::Active() const {
@@ -368,6 +390,21 @@ const char* Fsr4IdleProblem() {
     return !s.fsr4_supported && s.fsr411_supported
                ? "assets not installed (fsr4_shaders, tools/fetch_fsr4_assets.sh)"
                : nullptr;
+}
+
+/// bbport: the last DLSS evaluation was in a fade (FadeReset: its history reset, or the picture still getting
+/// brighter or darker): the next frame is drawn without jitter (BB_DLSS_FADE_NOJITTER=0: with it, as before). Through a fade (a load, a checkpoint restart, U3's
+/// white haze) the jitter showed the games' screen-door dither (haze, dust trails) as a blocky checkerboard band and
+/// a shimmer for ~1-2 s, at 60 FPS clearly (a player's RTX 5060 at ~68), at 144 hardly: with the history reset each
+/// frame and with it kept alike (and with preset K too). U3 #389 checkpoint restart at 60 FPS: band gone; U2 #213
+/// (the fade stripes the reset is for) stays clean (0.04, reset with jitter 0.00, no reset 1.13). DLSS only.
+bool fade_was_resetting = false;
+bool FadeNoJitter() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_DLSS_FADE_NOJITTER");
+        return !(env && env[0] == '0');
+    }();
+    return on;
 }
 
 float Halton(u32 index, u32 base) {
@@ -541,6 +578,9 @@ bool TemporalUpscaler::OnFrameStart() {
     jitter_flip = flip;
     jitter_index = jitter_index % phases + 1;
     jitter = {Halton(jitter_index, 2) - 0.5f, Halton(jitter_index, 3) - 0.5f};
+    if (fade_was_resetting && FadeNoJitter() && BbSettings::Get().upscaler == BbSettings::UpscalerDlss) {
+        jitter = {};
+    }
     // bbport diagnosis (BB_JITTER_DIAG=1): jitter steps per shown frame, and the distinct jitter
     // positions the upscaler was given over 5 s.
     if (static const bool diag = std::getenv("BB_JITTER_DIAG") != nullptr; diag) {
@@ -2217,25 +2257,38 @@ void TemporalUpscaler::BeforeDisplayPass(VAddr display) {
     runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                     vk::AccessFlagBits2::eShaderRead);
     runtime.FlushBarriers();
-    const auto cmdbuf = scheduler.CommandBuffer();
-    vk::ImageMemoryBarrier2 b{
-        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .srcAccessMask = vk::AccessFlagBits2::eNone,
-        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .dstAccessMask = vk::AccessFlagBits2::eShaderWrite,
-        .oldLayout = vk::ImageLayout::eUndefined,
-        .newLayout = vk::ImageLayout::eGeneral,
-        .image = vk::Image(motion_image),
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    };
-    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
-    camera_motion.RecordVelocity(cmdbuf, depth_view, *motion_view, w, h);
-    b.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader;
-    b.srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
-    b.dstStageMask = vk::PipelineStageFlagBits2::eAllCommands;
-    b.dstAccessMask = vk::AccessFlagBits2::eShaderRead;
-    b.oldLayout = vk::ImageLayout::eGeneral;
-    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+    // perf11: recorded in order by the Vulkan recording thread (the constants are taken now):
+    // the raw command buffer made the draw recording thread wait for that thread to run dry
+    // once a frame. Off by default (perf11 ABBA: -0.4%, noise; the other per-frame sync stays):
+    // BB_UPSCALER_DEFER=1 turns it on.
+    static const bool defer = [] {
+        const char* env = std::getenv("BB_UPSCALER_DEFER");
+        return env && env[0] == '1';
+    }();
+    if (defer) {
+        camera_motion.RecordVelocityDeferred(vk::Image(motion_image), depth_view, *motion_view, w,
+                                             h);
+    } else {
+        const auto cmdbuf = scheduler.CommandBuffer();
+        vk::ImageMemoryBarrier2 b{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eNone,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = vk::Image(motion_image),
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        };
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+        camera_motion.RecordVelocity(cmdbuf, depth_view, *motion_view, w, h);
+        b.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader;
+        b.srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
+        b.dstStageMask = vk::PipelineStageFlagBits2::eAllCommands;
+        b.dstAccessMask = vk::AccessFlagBits2::eShaderRead;
+        b.oldLayout = vk::ImageLayout::eGeneral;
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+    }
     velocity_pending = true;
     velocity_depth = camera_motion.Depth();
     velocity_address = display;
@@ -2251,8 +2304,328 @@ void TemporalUpscaler::BeforeDisplayPass(VAddr display) {
     }
 }
 
+// bbport: the save picture from the scene before the UI (bbport_thumbnail.h). `source` (ui_image, General, UNORM
+// holding sRGB-encoded values) is scaled into a small UNORM image (its middle 16:9 part on a wider screen) and copied
+// to a host buffer; ReadCleanPicture hands it over once the GPU has run it. About once a second.
+void TemporalUpscaler::CaptureCleanPicture(vk::CommandBuffer cmdbuf, vk::Image source, u32 width, u32 height) {
+    using BbThumbnail::Height;
+    using BbThumbnail::Width;
+    if (clean_picture.failed || clean_picture.pending || !source || !width || !height ||
+        !BbThumbnail::WantedClean()) {
+        return;
+    }
+    const vk::Format format = vk::Format::eR8G8B8A8Unorm;
+    if (!clean_picture.image) {
+        const VkImageCreateInfo image_info = static_cast<VkImageCreateInfo>(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = format,
+            .extent = {Width, Height, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc,
+        });
+        const VmaAllocationCreateInfo image_alloc{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        VkImage image{};
+        if (vmaCreateImage(instance.GetAllocator(), &image_info, &image_alloc, &image,
+                           &clean_picture.image_allocation, nullptr) != VK_SUCCESS) {
+            clean_picture.failed = true;
+            return;
+        }
+        clean_picture.image = vk::Image{image};
+        const VkBufferCreateInfo buffer_info{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = VkDeviceSize(Width) * Height * 4,
+            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        };
+        const VmaAllocationCreateInfo buffer_alloc{
+            .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,
+            .usage = VMA_MEMORY_USAGE_AUTO,
+        };
+        VkBuffer buffer{};
+        VmaAllocationInfo out{};
+        if (vmaCreateBuffer(instance.GetAllocator(), &buffer_info, &buffer_alloc, &buffer,
+                            &clean_picture.buffer_allocation, &out) != VK_SUCCESS ||
+            !out.pMappedData) {
+            if (buffer) {
+                vmaDestroyBuffer(instance.GetAllocator(), buffer, clean_picture.buffer_allocation);
+            }
+            clean_picture.failed = true;
+            return;
+        }
+        clean_picture.buffer = vk::Buffer{buffer};
+        clean_picture.mapped = out.pMappedData;
+    }
+    // The middle 16:9 part of a wider (ultrawide) or taller scene: the picture box is 16:9.
+    u32 sw = width, sh = height;
+    if (u64(sw) * 9 > u64(sh) * 16) {
+        sw = sh * 16 / 9;
+    } else {
+        sh = sw * 9 / 16;
+    }
+    const s32 sx = s32((width - sw) / 2), sy = s32((height - sh) / 2);
+    const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+    const vk::ImageSubresourceLayers layers{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+    const std::array before{
+        vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eBlit,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = source,
+            .subresourceRange = range,
+        },
+        vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eNone,
+            .srcAccessMask = vk::AccessFlagBits2::eNone,
+            .dstStageMask = vk::PipelineStageFlagBits2::eBlit,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .image = clean_picture.image,
+            .subresourceRange = range,
+        },
+    };
+    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(before.size()), .pImageMemoryBarriers = before.data()});
+    const vk::ImageBlit blit{
+        .srcSubresource = layers,
+        .srcOffsets = std::array{vk::Offset3D{sx, sy, 0}, vk::Offset3D{sx + s32(sw), sy + s32(sh), 1}},
+        .dstSubresource = layers,
+        .dstOffsets = std::array{vk::Offset3D{0, 0, 0}, vk::Offset3D{s32(Width), s32(Height), 1}},
+    };
+    cmdbuf.blitImage(source, vk::ImageLayout::eGeneral, clean_picture.image, vk::ImageLayout::eTransferDstOptimal,
+                     blit, vk::Filter::eLinear);
+    const std::array to_copy{
+        vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eBlit,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+            .image = clean_picture.image,
+            .subresourceRange = range,
+        },
+        // the scene goes on as before (the UI is drawn over it next)
+        vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eBlit,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = source,
+            .subresourceRange = range,
+        },
+    };
+    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(to_copy.size()), .pImageMemoryBarriers = to_copy.data()});
+    const vk::BufferImageCopy copy{
+        .imageSubresource = layers,
+        .imageExtent = {Width, Height, 1},
+    };
+    cmdbuf.copyImageToBuffer(clean_picture.image, vk::ImageLayout::eTransferSrcOptimal, clean_picture.buffer, copy);
+    const vk::MemoryBarrier2 to_host{
+        .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+        .dstAccessMask = vk::AccessFlagBits2::eHostRead,
+    };
+    cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &to_host});
+    clean_picture.tick = scheduler.CurrentTick();
+    clean_picture.pending = true;
+}
+
+void TemporalUpscaler::ReadCleanPicture() {
+    if (!clean_picture.pending || !scheduler.IsFree(clean_picture.tick)) {
+        return;
+    }
+    clean_picture.pending = false;
+    vmaInvalidateAllocation(instance.GetAllocator(), clean_picture.buffer_allocation, 0, VK_WHOLE_SIZE);
+    BbThumbnail::StoreClean(static_cast<const unsigned char*>(clean_picture.mapped));
+}
+
+// bbport (diagnosis): see the header. One R8 image a fifth of the size, blitted from `source` (General) every frame
+// and copied into the frame's slice of one host buffer; the buffer is made when the trigger file appears.
+void TemporalUpscaler::CaptureMotion(vk::CommandBuffer cmdbuf, vk::Image source, u32 width, u32 height) {
+    static const char* trigger = std::getenv("BB_MOTION_TRIGGER");
+    if (!trigger || !*trigger || motion.failed || motion.pending_write || !source || !width || !height) {
+        return;
+    }
+    if (!motion.armed) {
+        if (std::remove(trigger) != 0) {
+            return; // not asked for (yet)
+        }
+        const char* env = std::getenv("BB_MOTION_FRAMES");
+        motion.frames = std::clamp(env && *env ? std::atoi(env) : 720, 10, 3000);
+        motion.width = std::max(width / 5, 16u);
+        motion.height = std::max(height / 5, 16u);
+        const VkImageCreateInfo image_info = static_cast<VkImageCreateInfo>(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = vk::Format::eR8Unorm,
+            .extent = {motion.width, motion.height, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc,
+        });
+        const VmaAllocationCreateInfo image_alloc{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        VkImage image{};
+        const VkBufferCreateInfo buffer_info{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = VkDeviceSize(motion.width) * motion.height * VkDeviceSize(motion.frames),
+            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        };
+        const VmaAllocationCreateInfo buffer_alloc{
+            .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,
+            .usage = VMA_MEMORY_USAGE_AUTO,
+        };
+        VkBuffer buffer{};
+        VmaAllocationInfo out{};
+        if (vmaCreateImage(instance.GetAllocator(), &image_info, &image_alloc, &image, &motion.image_allocation,
+                           nullptr) != VK_SUCCESS) {
+            std::printf("Motion capture: no image\n");
+            motion.failed = true;
+            return;
+        }
+        motion.image = vk::Image{image};
+        if (vmaCreateBuffer(instance.GetAllocator(), &buffer_info, &buffer_alloc, &buffer, &motion.buffer_allocation,
+                            &out) != VK_SUCCESS ||
+            !out.pMappedData) {
+            if (buffer) {
+                vmaDestroyBuffer(instance.GetAllocator(), buffer, motion.buffer_allocation);
+            }
+            vmaDestroyImage(instance.GetAllocator(), image, motion.image_allocation);
+            motion.image = vk::Image{};
+            std::printf("Motion capture: no host memory for %d frames\n", motion.frames);
+            motion.failed = true;
+            return;
+        }
+        motion.buffer = vk::Buffer{buffer};
+        motion.mapped = out.pMappedData;
+        motion.taken = 0;
+        motion.times.clear();
+        motion.start = std::chrono::steady_clock::now();
+        motion.armed = true;
+        std::printf("Motion capture: %d frames of %ux%u from now\n", motion.frames, motion.width, motion.height);
+    }
+    const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+    const vk::ImageSubresourceLayers layers{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+    const std::array before{
+        vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eBlit,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = source,
+            .subresourceRange = range,
+        },
+        vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
+            .dstStageMask = vk::PipelineStageFlagBits2::eBlit,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .image = motion.image,
+            .subresourceRange = range,
+        },
+    };
+    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(before.size()), .pImageMemoryBarriers = before.data()});
+    const vk::ImageBlit blit{
+        .srcSubresource = layers,
+        .srcOffsets = std::array{vk::Offset3D{0, 0, 0}, vk::Offset3D{s32(width), s32(height), 1}},
+        .dstSubresource = layers,
+        .dstOffsets = std::array{vk::Offset3D{0, 0, 0}, vk::Offset3D{s32(motion.width), s32(motion.height), 1}},
+    };
+    cmdbuf.blitImage(source, vk::ImageLayout::eGeneral, motion.image, vk::ImageLayout::eTransferDstOptimal, blit,
+                     vk::Filter::eLinear);
+    const std::array to_copy{
+        vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eBlit,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+            .image = motion.image,
+            .subresourceRange = range,
+        },
+        vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eBlit,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = source,
+            .subresourceRange = range,
+        },
+    };
+    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(to_copy.size()), .pImageMemoryBarriers = to_copy.data()});
+    const vk::BufferImageCopy copy{
+        .bufferOffset = VkDeviceSize(motion.width) * motion.height * VkDeviceSize(motion.taken),
+        .imageSubresource = layers,
+        .imageExtent = {motion.width, motion.height, 1},
+    };
+    cmdbuf.copyImageToBuffer(motion.image, vk::ImageLayout::eTransferSrcOptimal, motion.buffer, copy);
+    const vk::MemoryBarrier2 to_host{
+        .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+        .dstAccessMask = vk::AccessFlagBits2::eHostRead,
+    };
+    cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &to_host});
+    motion.times.push_back(
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - motion.start).count());
+    if (++motion.taken == motion.frames) {
+        motion.armed = false;
+        motion.pending_write = true;
+        motion.write_tick = scheduler.CurrentTick();
+    }
+}
+
+void TemporalUpscaler::WriteMotion() {
+    if (!motion.pending_write || !scheduler.IsFree(motion.write_tick)) {
+        return;
+    }
+    motion.pending_write = false;
+    vmaInvalidateAllocation(instance.GetAllocator(), motion.buffer_allocation, 0, VK_WHOLE_SIZE);
+    static const std::string dir = [] {
+        const std::string trigger = std::getenv("BB_MOTION_TRIGGER");
+        const size_t slash = trigger.find_last_of("/\\");
+        return slash == std::string::npos ? std::string(".") : trigger.substr(0, slash);
+    }();
+    const std::string base = dir + "/motion_" + std::to_string(motion.written++);
+    bool ok = false;
+    if (FILE* f = std::fopen((base + ".raw").c_str(), "wb")) {
+        const size_t size = size_t(motion.width) * motion.height * size_t(motion.frames);
+        ok = std::fwrite(motion.mapped, 1, size, f) == size;
+        ok = std::fclose(f) == 0 && ok;
+    }
+    if (FILE* f = std::fopen((base + ".txt").c_str(), "w")) {
+        std::fprintf(f, "%u %u %d\n", motion.width, motion.height, motion.frames);
+        for (const double t : motion.times) {
+            std::fprintf(f, "%.3f\n", t);
+        }
+        ok = std::fclose(f) == 0 && ok;
+    }
+    std::printf("Motion capture: %s %s.raw (%d frames, %.0f ms)\n", ok ? "written" : "NOT written", base.c_str(),
+                motion.frames, motion.times.empty() ? 0.0 : motion.times.back());
+    vmaDestroyBuffer(instance.GetAllocator(), VkBuffer(motion.buffer), motion.buffer_allocation);
+    vmaDestroyImage(instance.GetAllocator(), VkImage(motion.image), motion.image_allocation);
+    motion.buffer = vk::Buffer{};
+    motion.image = vk::Image{};
+    motion.mapped = nullptr;
+}
+
 void TemporalUpscaler::RunScaledVelocity(VideoCore::ImageId source, VideoCore::ImageId target) {
     velocity_pending = false;
+    ReadCleanPicture();
+    WriteMotion();
     auto& color = texture_cache.GetImage(source);
     auto& depth = texture_cache.GetImage(velocity_depth);
     const u32 w = velocity_width, h = velocity_height, ow = target_width, oh = target_height;
@@ -2311,6 +2684,9 @@ void TemporalUpscaler::RunScaledVelocity(VideoCore::ImageId source, VideoCore::I
     if (!ok) {
         return;
     }
+    // the scene before the UI: the save picture (no HUD, no menu)
+    CaptureCleanPicture(cmdbuf, vk::Image(ui_image), ow, oh);
+    CaptureMotion(cmdbuf, vk::Image(ui_image), ow, oh);
     ui_phase = true;
     velocity_ui = true;
     velocity_ui_flip = g_flips.load(std::memory_order_relaxed);
@@ -2619,13 +2995,18 @@ u32 fade_next = 0;
 std::chrono::steady_clock::time_point fade_window_until{}, fade_last_call{};
 float fade_previous = -1.0f;
 int fade_steady = 0;
-std::array<float, 32> fade_history{}; // brightness readings of the window, a ring
-size_t fade_history_count = 0;
+int fade_quiet = 0; // frames in a row with the brightness neither rising nor falling (the jitter's hold)
 constexpr u32 FadeSamples = 64;
+std::array<float, 32> fade_history{}; // brightness readings of the window, a ring
+// The same readings per sample point: a fade moves (nearly) all of them the same way, a moving camera some up and
+// some down (U3 chapter 2, walking in the street: the mean wobbled 0.78x-1.24x and kept the history resetting).
+std::array<std::array<float, FadeSamples>, 32> fade_sample_history{};
+size_t fade_history_count = 0;
 } // namespace
 std::atomic<long long> g_fade_cut_ns{0}; // set at a camera cut (ConsumeCut)
 
 bool TemporalUpscaler::FadeReset(vk::CommandBuffer cmdbuf, const Dlss::Resource& color, bool reset) {
+    fade_was_resetting = false; // set again below while a fade is on
     static const bool enabled = [] {
         const char* env = std::getenv("BB_DLSS_FADE_RESET");
         return !(env && env[0] == '0');
@@ -2640,6 +3021,7 @@ bool TemporalUpscaler::FadeReset(vk::CommandBuffer cmdbuf, const Dlss::Resource&
     if (first || now - fade_last_call > std::chrono::milliseconds(300) || cut_ns != 0) {
         fade_window_until = now + std::chrono::seconds(5);
         fade_steady = 0;
+        fade_quiet = 0;
         fade_previous = -1.0f;
         fade_history_count = 0;
     }
@@ -2661,13 +3043,15 @@ bool TemporalUpscaler::FadeReset(vk::CommandBuffer cmdbuf, const Dlss::Resource&
     // The brightness of a frame copied a few frames ago (finished on the GPU by now).
     FadeSlot& slot = fade_slots[fade_next];
     float brightness = -1.0f;
+    std::array<float, FadeSamples> samples{};
     if (slot.pending && scheduler.IsFree(slot.tick)) {
         vmaInvalidateAllocation(instance.GetAllocator(), slot.allocation, 0, VK_WHOLE_SIZE);
         float sum = 0.0f;
         for (u32 i = 0; i < FadeSamples; ++i) {
+            float value = 0.0f;
             if (slot.bytes_per_pixel == 4) {
                 const u8* p = static_cast<const u8*>(slot.mapped) + i * 4;
-                sum += (p[0] + p[1] + p[2]) / (3.0f * 255.0f);
+                value = (p[0] + p[1] + p[2]) / (3.0f * 255.0f);
             } else {
                 const u16* p = reinterpret_cast<const u16*>(static_cast<const u8*>(slot.mapped) + i * 8);
                 for (int c = 0; c < 3; ++c) {
@@ -2675,9 +3059,11 @@ bool TemporalUpscaler::FadeReset(vk::CommandBuffer cmdbuf, const Dlss::Resource&
                     const u32 e = (h >> 10) & 0x1f, m = h & 0x3ff;
                     const float v = e == 0 ? m / 1024.0f / 16384.0f
                                            : (1.0f + m / 1024.0f) * std::ldexp(1.0f, int(e) - 15);
-                    sum += std::min(v, 4.0f) / 3.0f;
+                    value += std::min(v, 4.0f) / 3.0f;
                 }
             }
+            samples[i] = value;
+            sum += value;
         }
         brightness = sum / FadeSamples;
         slot.pending = false;
@@ -2740,18 +3126,39 @@ bool TemporalUpscaler::FadeReset(vk::CommandBuffer cmdbuf, const Dlss::Resource&
     // the rise is measured against the reading ~32 frames earlier (3% and a small floor). Readings
     // are kept on every frame; a (near) black picture also opens the window: a checkpoint restart
     // fades out and in without any camera cut (Drake restarts where he stood).
-    bool brightening = false;
+    // A rise or fall counts as a fade only when the sample points that changed (by more than 1%) went the same way:
+    // 4 in 5 of them at least, and 8 or more changed (a fade from black leaves its black parts as they are; the
+    // camera moving over the scene brightens some and darkens others).
+    bool brightening = false, darkening = false, fast_rise = false;
+    int rising = 0, falling = 0;
     const bool have_reading = brightness >= 0.0f;
     if (have_reading) {
         const bool have_earlier = fade_history_count >= fade_history.size();
-        const float oldest = have_earlier ? fade_history[fade_history_count % fade_history.size()]
-                                          : fade_history[0];
-        brightening = fade_history_count > 0 && brightness > oldest * 1.03f + 0.002f;
+        const size_t oldest_index = have_earlier ? fade_history_count % fade_history.size() : 0;
+        const float oldest = fade_history[oldest_index];
+        if (fade_history_count > 0) {
+            const auto& before = fade_sample_history[oldest_index];
+            for (u32 i = 0; i < FadeSamples; ++i) {
+                rising += samples[i] > before[i] * 1.01f + 0.002f;
+                falling += samples[i] < before[i] * 0.99f - 0.002f;
+            }
+        }
+        const int changed = rising + falling;
+        const bool together_up = changed >= 8 && rising * 5 >= changed * 4;
+        const bool together_down = changed >= 8 && falling * 5 >= changed * 4;
+        brightening = fade_history_count > 0 && brightness > oldest * 1.03f + 0.002f && together_up;
+        darkening = fade_history_count > 0 && brightness < oldest * 0.97f - 0.002f && together_down;
+        // The history is reset only while the picture brightens fast (more than 10% on 32 frames): U2's ice cave
+        // builds its stripes there (+13-25% to the end of its fade-in), while the slow tail of a fade-in (U3's
+        // loads: +7-10% for ~0.75 s, the picture already clear enough to walk in) keeps it, the jitter still off.
+        fast_rise = brightening && brightness > oldest * 1.10f + 0.002f;
+        fade_sample_history[fade_history_count % fade_history.size()] = samples;
         fade_history[fade_history_count % fade_history.size()] = brightness;
         ++fade_history_count;
         if (brightness < 0.03f) {
             fade_window_until = now + std::chrono::seconds(5);
             fade_steady = 0;
+            fade_quiet = 0;
         }
         fade_previous = brightness;
     }
@@ -2760,17 +3167,39 @@ bool TemporalUpscaler::FadeReset(vk::CommandBuffer cmdbuf, const Dlss::Resource&
     }
     // In the window: reset while the picture gets brighter (darkness alone does not: a dark scene
     // keeps its history), then until 8 steady frames. No reading yet: the start of the window.
-    const bool fading = !have_reading ? fade_steady == 0 : brightening;
+    const bool fading = !have_reading ? fade_steady == 0 : fast_rise;
     fade_steady = fading ? 0 : fade_steady + 1;
     const bool resetting = fade_steady < 8;
+    // The jitter stays off while the picture changes either way (U3's checkpoint restart: black, a white flash,
+    // then the haze clears, darker for ~2 s, then the eye adaptation brightens): a reset frame, or any rise or
+    // fall, until 8 quiet frames.
+    const bool changing = !have_reading ? fade_quiet == 0 : (brightening || darkening);
+    fade_quiet = changing ? 0 : fade_quiet + 1;
+    fade_was_resetting = resetting || fade_quiet < 8;
+    // The history is reset in fades in Uncharted 2 only: its ice cave builds stripes from the fade frames without
+    // (stripe score 1.15 kept, 0.04 reset). Uncharted 1 and 3 keep it, the jitter still off: their loads fade in
+    // from black fast too, and walking during it showed thin detail without DLSS's history for ~2 s (U3 chapter 2's
+    // chain railings); they never had stripes. BB_DLSS_FADE_KEEP_HISTORY=1 / =0: keep / reset in every game.
+    static const bool keep_history = [] {
+        const char* env = std::getenv("BB_DLSS_FADE_KEEP_HISTORY");
+        if (env && *env) {
+            return env[0] == '1';
+        }
+        const bool u2 = BbSaves::Game() == 2;
+        std::printf("DLSS fade: history %s during fades (%s)\n", u2 ? "reset" : "kept",
+                    u2 ? "Uncharted 2" : "not Uncharted 2");
+        return !u2;
+    }();
+    const bool reset_now = resetting && !keep_history;
     static int noted = 0;
     if (noted < 4000 && std::getenv("BB_DLSS_FADE_LOG")) {
         ++noted;
-        std::printf("DLSS fade: t=%.3f brightness %.4f %s (steady %d)\n",
+        std::printf("DLSS fade: t=%.3f brightness %.4f %s (steady %d)%s up %d down %d\n",
                     std::chrono::duration<double>(now.time_since_epoch()).count(), brightness,
-                    resetting ? "reset" : "kept", fade_steady);
+                    reset_now ? "reset" : resetting ? "kept (fading)" : "kept", fade_steady,
+                    fade_was_resetting ? " no jitter" : "", rising, falling);
     }
-    return resetting;
+    return reset_now;
 }
 
 bool TemporalUpscaler::RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource& color,

@@ -31,11 +31,14 @@
 #include <openssl/blowfish.h>
 
 #include "bbport_i18n.h"
+#include "bbport_thumbnail.h"
 #include "video_core/renderer_vulkan/vk_vram.h"
 
 extern "C" {
 int runtime_savedata_dir(char* out, size_t size);
 int runtime_savedata_mounted(void);
+int runtime_savedata_trash_save(const char* dir); // runtime_savedata.c: a save of the game to savedata-deleted
+int bbport_saves_trash_undo(void);
 void runtime_restart(void);
 void runtime_checkpoint_request(uint32_t task);
 int runtime_checkpoint_practice(void);
@@ -69,7 +72,6 @@ constexpr size_t header_size = 0xc;
 constexpr int chapter_end_checkpoints = 2;
 
 std::recursive_mutex lock;
-BbSaves::Slot slots[BbSaves::StorySlot + 1];
 BbSaves::Checkpoint current;
 fs::file_time_type current_time{};
 std::chrono::steady_clock::time_point current_checked{};
@@ -84,6 +86,8 @@ fs::path SavesDir() {
     runtime_savedata_dir(dir, sizeof(dir));
     return fs::u8path(dir);
 }
+// The name a save has inside a slot folder: always the first campaign save's (SAVEDATA0<game>0), whichever
+// playthrough it was copied from, so slots made before several playthroughs read the same.
 std::string SlotName(int game) {
     return "SAVEDATA0" + std::to_string(game) + "0";
 }
@@ -91,19 +95,100 @@ fs::path GameBackups(int game) {
     fs::path saves = SavesDir();
     return saves.parent_path() / (Utf8(saves.filename()) + ".backups") / ("u" + std::to_string(game));
 }
-std::string SlotFolder(int index) {
+
+// Playthroughs: the games keep several campaign saves, as on the console (SAVEDATA0<game>0 to 9; "New save" in the
+// game's list makes the next). The one the game plays on is the one it opened last (bbport_saves_before_mount),
+// kept in active.txt across starts; the slots, the undo copy and Load work on it, and each playthrough has its own
+// story save. A campaign save's last digit is its playthrough.
+int CampaignDigit(int game, const std::string& dir) {
+    const std::string prefix = "SAVEDATA0" + std::to_string(game);
+    if (dir.size() != prefix.size() + 1 || dir.compare(0, prefix.size(), prefix) != 0) {
+        return -1;
+    }
+    const char c = dir.back();
+    return c >= '0' && c <= '9' ? c - '0' : -1;
+}
+std::string CampaignName(int game, int digit) {
+    return "SAVEDATA0" + std::to_string(game) + std::to_string(digit);
+}
+fs::path ActiveFile(int game) {
+    return GameBackups(game) / "active.txt";
+}
+int active_digit = -1; // read from active.txt once, then kept here; guarded by `lock`
+// The campaign save in play, also for the save pictures (taken on the render threads): under a lock of its own, as
+// `lock` is held through save copies (a load, practice mode starting) and a picture would wait that long.
+std::mutex active_name_mutex;
+std::string active_name; // "SAVEDATA031"; empty until known
+// Chapter Select or New Game picked over this game (bbport_saves_fresh_start): its picture goes once the game writes
+// it (a declined question changes nothing). Guarded by `lock`.
+std::string fresh_pick;
+// The Saves page's Load: the save made the newest for Continue, and its own time, put back once the game has read it
+// (its "saved" date stays the real one). Guarded by `lock`.
+std::string continue_name;
+fs::file_time_type continue_time{};
+int RememberActive(int game, int digit) {
+    active_digit = digit;
+    std::scoped_lock name_lock{active_name_mutex};
+    active_name = "SAVEDATA0" + std::to_string(game) + std::to_string(digit);
+    return digit;
+}
+int ActiveDigit(int game) {
+    if (active_digit >= 0) {
+        return active_digit;
+    }
+    std::ifstream f(ActiveFile(game));
+    int d = -1;
+    if (f >> d && d >= 0 && d <= 9) {
+        return RememberActive(game, d);
+    }
+    // Not recorded yet: the newest campaign save (the one Continue loads), else the first.
+    std::error_code ec;
+    fs::file_time_type newest{};
+    d = 0;
+    for (int i = 0; i <= 9; ++i) {
+        const auto t = fs::last_write_time(SavesDir() / CampaignName(game, i) / "USR-DATA", ec);
+        if (!ec && t > newest) {
+            newest = t;
+            d = i;
+        }
+    }
+    return RememberActive(game, d);
+}
+void SetActiveDigit(int game, int digit) {
+    if (digit < 0 || digit > 9 || digit == active_digit) {
+        return;
+    }
+    RememberActive(game, digit);
+    std::error_code ec;
+    fs::create_directories(GameBackups(game), ec);
+    std::ofstream(ActiveFile(game)) << digit << "\n";
+    std::printf("Save slots: the game plays on %s\n", CampaignName(game, digit).c_str());
+}
+// The campaign save the game plays on.
+std::string ActiveName(int game) {
+    return CampaignName(game, ActiveDigit(game));
+}
+// The story save of a playthrough: "story" for the first (as before several playthroughs), "story-<n>" else.
+std::string StoryFolder(int digit) {
+    return digit <= 0 ? std::string("story") : "story-" + std::to_string(digit);
+}
+std::string SlotFolder(int game, int index) {
     return index == BbSaves::UndoSlot    ? std::string("before-load")
-           : index == BbSaves::StorySlot ? std::string("story")
+           : index == BbSaves::StorySlot ? StoryFolder(ActiveDigit(game))
                                          : "slot" + std::to_string(index + 1);
 }
 fs::path SlotDir(int game, int index) {
-    return GameBackups(game) / SlotFolder(index);
+    return GameBackups(game) / SlotFolder(game, index);
 }
 fs::path PendingFile(int game) {
     return GameBackups(game).parent_path() / "pending-load.txt";
 }
+fs::path StoryState(int game, int digit) {
+    return GameBackups(game) / (digit <= 0 ? std::string("story-state.txt")
+                                           : "story-state-" + std::to_string(digit) + ".txt");
+}
 fs::path StoryState(int game) {
-    return GameBackups(game) / "story-state.txt";
+    return StoryState(game, ActiveDigit(game));
 }
 
 BbSaves::Checkpoint Lookup(int game, uint32_t task) {
@@ -188,16 +273,36 @@ std::string Now() {
     std::strftime(text, sizeof(text), "%Y-%m-%d %H:%M", std::localtime(&t));
     return text;
 }
+// A file's time as Now() writes it ("2026-11-12 00:15"); empty when it is not there.
+std::string FileDate(const fs::path& file) {
+    std::error_code ec;
+    const auto written = fs::last_write_time(file, ec);
+    if (ec) {
+        return {};
+    }
+    const auto sys = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+        written - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+    const std::time_t t = std::chrono::system_clock::to_time_t(sys);
+    char text[64];
+    std::strftime(text, sizeof(text), "%Y-%m-%d %H:%M", std::localtime(&t));
+    return text;
+}
+// The Undo copy (defined with the game's save lists, further down).
+fs::path OverwriteDir(int game);
+std::string UndoName(int game);
+bool SwapUndo(int game, const std::string& name, std::string& error);
 
 // `to` replaced by a copy of the two folders of a save (the save and its .sce_sys) found in `from`: copied next
 // to it first, so a failed copy leaves `to` as it was.
-bool CopySave(const fs::path& from, const fs::path& to, const std::string& name, std::string& error) {
+bool CopySave(const fs::path& from, const fs::path& to, const std::string& name, std::string& error,
+              const std::string& to_name = {}) {
     std::error_code ec;
     const fs::path temp = to.parent_path() / (Utf8(to.filename()) + ".new");
     fs::remove_all(temp, ec);
     fs::create_directories(temp, ec);
-    for (const std::string& dir : {name, name + ".sce_sys"}) {
-        fs::copy(from / dir, temp / dir, fs::copy_options::recursive, ec);
+    const std::string out = to_name.empty() ? name : to_name;  // the copy's name (a playthrough into a slot)
+    for (const std::string& suffix : {std::string(), std::string(".sce_sys")}) {
+        fs::copy(from / (name + suffix), temp / (out + suffix), fs::copy_options::recursive, ec);
         if (ec) {
             error = ec.message();
             fs::remove_all(temp, ec);
@@ -248,12 +353,13 @@ void WriteStory(int game, uint32_t task, bool following) {
     std::ofstream(StoryState(game)) << id << " " << (following ? "following" : "away") << "\n";
 }
 
-// The campaign save (or, from `from`, another folder holding one) copied into a slot folder, with the time.
+// The campaign save the game plays on (or, from `from`, another folder holding it: the practice copy) copied into a
+// slot folder under the slot's name, with the time.
 bool CopyCampaign(int game, int index, std::string& error, const fs::path& from = {}) {
     const fs::path to = SlotDir(game, index);
     std::error_code ec;
     fs::create_directories(to.parent_path(), ec);
-    if (!CopySave(from.empty() ? SavesDir() : from, to, SlotName(game), error)) {
+    if (!CopySave(from.empty() ? SavesDir() : from, to, ActiveName(game), error, SlotName(game))) {
         return false;
     }
     std::ofstream(to / "saved.txt") << Now() << "\n";
@@ -289,7 +395,7 @@ Checkpoint Current() {
         std::error_code ec;
         // In practice mode the game saves to the practice copy: "Now" follows it.
         const fs::path file = (runtime_checkpoint_practice() ? GameBackups(Game()) / "practice" : SavesDir()) /
-                              SlotName(Game()) / "USR-DATA";
+                              ActiveName(Game()) / "USR-DATA";
         const auto time = fs::last_write_time(file, ec);
         if (!ec && time != current_time && !runtime_savedata_mounted()) {
             current_time = time;
@@ -299,102 +405,123 @@ Checkpoint Current() {
     return current;
 }
 
-void Refresh() {
+std::vector<GameSave> Games() {
     std::lock_guard guard(lock);
+    std::vector<GameSave> games;
     const int game = Game();
-    for (int i = 0; i <= StorySlot; ++i) {
-        Slot s;
-        const fs::path dir = SlotDir(game, i);
-        std::error_code ec;
-        if (game && fs::exists(dir / SlotName(game) / "USR-DATA", ec)) {
-            s.used = true;
-            s.progress = ReadProgress(dir / (SlotName(game) + ".sce_sys"));
-            s.checkpoint = ReadCheckpoint(game, dir / SlotName(game));
-            std::ifstream info(dir / "saved.txt");
-            std::getline(info, s.date);
-        }
-        slots[i] = s;
+    if (!game) {
+        return games;
     }
-}
-
-const Slot& GetSlot(int index) {
-    return slots[index];
-}
-
-bool AwayFromStory() {
-    std::lock_guard guard(lock);
-    const StoryStatus s = ReadStory(Game());
-    return s.exists && !s.following;
-}
-
-bool Store(int index, std::string& message) {
-    std::lock_guard guard(lock);
-    const int game = Game();
-    if (!game || index < 0 || index > StorySlot) {
-        message = T("Save slots are only for Uncharted 1, 2 and 3.");
-        return false;
-    }
-    if (runtime_savedata_mounted()) {
-        message = T("The game is saving: try again in a moment.");
-        return false;
-    }
-    // In practice mode the save the page shows as "Now" is the practice copy: a slot or the story save takes that.
-    // The undo copy (before a Load or Keep this progress) is always the player's own campaign save.
-    const bool practice = index != UndoSlot && runtime_checkpoint_practice();
-    const fs::path source = practice ? GameBackups(game) / "practice" : SavesDir();
+    const fs::path saves = SavesDir();
     std::error_code ec;
-    if (!fs::exists(source / SlotName(game) / "USR-DATA", ec)) {
-        message = practice ? T("Nothing to save yet: the game has not saved since the jump.")
-                           : T("There is no campaign save yet.");
+    for (int d = 0; d <= 9; ++d) {
+        const std::string name = CampaignName(game, d);
+        if (!fs::exists(saves / name / "USR-DATA", ec)) {
+            continue;
+        }
+        GameSave g;
+        g.digit = d;
+        g.playing = d == ActiveDigit(game);
+        g.checkpoint = ReadCheckpoint(game, saves / name);
+        g.date = FileDate(saves / (name + ".sce_sys") / "param.bin");
+        games.push_back(g);
+    }
+    return games;
+}
+
+bool ReadSaves(std::vector<GameSave>& games, GameSave& undo, bool& has_undo) {
+    // The overlay's present thread: `lock` is held through save copies (a Keep, an Undo), which it must not wait for.
+    std::unique_lock guard(lock, std::try_to_lock);
+    if (!guard.owns_lock()) {
         return false;
     }
-    std::string error;
-    if (!CopyCampaign(game, index, error, source)) {
-        message = fmt::format(fmt::runtime(T("Could not copy the save: {}")), error);
-        return false;
-    }
-    std::printf("Save slots: %s copied to %s\n", practice ? "practice save" : "campaign save",
-                Utf8(SlotDir(game, index)).c_str());
-    Refresh();
-    message = index < SlotCount ? fmt::format(fmt::runtime(T("Saved in slot {}.")), index + 1) : std::string(T("Saved."));
+    games = Games();
+    has_undo = UndoSave(undo);
     return true;
 }
 
-bool MakeStory(std::string& message) {
-    std::lock_guard guard(lock);
-    if (!Store(StorySlot, message)) {
-        return false;
-    }
-    WriteStory(Game(), ReadCheckpoint(Game(), SlotDir(Game(), StorySlot) / SlotName(Game())).task, true);
-    message = T("This is now your story save.");
-    return true;
-}
-
-bool Load(int index, std::string& message) {
+bool UndoSave(GameSave& out) {
     std::lock_guard guard(lock);
     const int game = Game();
-    if (!game || index < 0 || index > StorySlot || !GetSlot(index).used) {
-        message = T("That slot is empty.");
+    const std::string name = game ? UndoName(game) : std::string();
+    if (name.empty()) {
+        return false;
+    }
+    out = {};
+    out.digit = CampaignDigit(game, name);
+    out.checkpoint = ReadCheckpoint(game, OverwriteDir(game) / name);
+    std::ifstream info(OverwriteDir(game) / "saved.txt");
+    std::getline(info, out.date);
+    return true;
+}
+
+namespace {
+// A request for the next start (pending-load.txt), then the restart. False (with `message`) when it could not be.
+bool RequestAndRestart(int game, const std::string& request, std::string& message) {
+    if (runtime_checkpoint_practice()) {   // (the page offers no Load then; a restart would drop the practice session)
+        message = T("Practice mode: load or delete your games once the game has restarted.");
         return false;
     }
     if (runtime_savedata_mounted()) {
         message = T("The game is saving: try again in a moment.");
-        return false;
-    }
-    // Loading the before-load copy itself puts it back as it is (no new copy over it).
-    if (index != UndoSlot && !Store(UndoSlot, message)) {
         return false;
     }
     std::ofstream pending(PendingFile(game));
-    pending << "u" << game << " " << SlotFolder(index) << "\n";
+    pending << "u" << game << " " << request << "\n";
     pending.close();
     if (!pending) {
         message = T("Could not write the load request.");
         return false;
     }
-    std::printf("Save slots: %s requested, restarting\n", Utf8(SlotDir(game, index)).c_str());
+    std::printf("Saves: %s requested, restarting\n", request.c_str());
     std::fflush(stdout);
     runtime_restart();
+    return true;
+}
+} // namespace
+
+bool LoadGame(int digit, std::string& message) {
+    std::lock_guard guard(lock);
+    const int game = Game();
+    std::error_code ec;
+    if (!game || digit < 0 || digit > 9 || !fs::exists(SavesDir() / CampaignName(game, digit) / "USR-DATA", ec)) {
+        message = T("That game is not there any more.");
+        return false;
+    }
+    return RequestAndRestart(game, "continue " + CampaignName(game, digit), message);
+}
+
+bool DeleteGame(int digit, std::string& message) {
+    std::lock_guard guard(lock);
+    const int game = Game();
+    if (!game || digit < 0 || digit > 9 || digit == ActiveDigit(game) || runtime_checkpoint_practice()) {
+        message = T("The game you are playing is not deleted.");
+        return false;
+    }
+    if (runtime_savedata_trash_save(CampaignName(game, digit).c_str()) != 0) {
+        message = T("Could not delete it.");
+        return false;
+    }
+    message = fmt::format(fmt::runtime(T("Game {} deleted (moved to savedata-deleted).")), digit + 1);
+    return true;
+}
+
+bool LoadUndo(std::string& message) {
+    std::lock_guard guard(lock);
+    const int game = Game();
+    if (!game || UndoName(game).empty()) {
+        message = T("There is nothing to undo.");
+        return false;
+    }
+    return RequestAndRestart(game, "undo", message);
+}
+
+bool DeleteUndo(std::string& message) {
+    if (!bbport_saves_trash_undo()) {
+        message = T("Could not delete it.");
+        return false;
+    }
+    message = T("The Undo copy is deleted (moved to the deleted folder).");
     return true;
 }
 
@@ -446,17 +573,43 @@ bool StartPractice(std::string& message) {
             message = T("The game is saving: try again in a moment.");
             return false;
         }
-        // The practice copy starts as the campaign save; from now until the game restarts the game saves there.
+        // The practice copies start as the game's campaign saves; from now until the game restarts the game saves
+        // there. Every campaign save (SAVEDATA0<game>0 to 9, runtime_savedata.c practice_redirect), not only the
+        // first: the game also plays on a second one (0.3.6.52's Chapter Select made SAVEDATA0<game>1, and Continue
+        // picks the newest), and the jumps were written into that one, the player's own save.
         std::error_code ec;
         const fs::path practice = GameBackups(game) / "practice";
-        std::string error;
-        if (fs::exists(SavesDir() / SlotName(game) / "USR-DATA", ec)) {
-            if (!CopySave(SavesDir(), practice, SlotName(game), error)) {
-                message = fmt::format(fmt::runtime(T("Could not start practice mode: {}")), error);
-                return false;
+        const fs::path temp = practice.parent_path() / "practice.new";
+        fs::remove_all(temp, ec);
+        fs::create_directories(temp, ec);
+        std::string error = ec ? ec.message() : "";
+        for (int n = 0; n <= 9 && error.empty(); ++n) {
+            const std::string name = "SAVEDATA0" + std::to_string(game) + std::to_string(n);
+            if (!fs::exists(SavesDir() / name / "USR-DATA", ec)) {
+                continue;
             }
-        } else {
-            fs::remove_all(practice, ec);  // no campaign save: an old session's practice copy must not come back
+            for (const std::string& dir : {name, name + ".sce_sys"}) {
+                if (fs::exists(SavesDir() / dir, ec)) {
+                    fs::copy(SavesDir() / dir, temp / dir, fs::copy_options::recursive, ec);
+                    if (ec) {
+                        error = ec.message();
+                        break;
+                    }
+                }
+            }
+        }
+        if (error.empty()) {
+            // An old session's practice copies go (none must come back for a save that is gone).
+            fs::remove_all(practice, ec);
+            fs::rename(temp, practice, ec);
+            if (ec) {
+                error = ec.message();
+            }
+        }
+        if (!error.empty()) {
+            fs::remove_all(temp, ec);
+            message = fmt::format(fmt::runtime(T("Could not start practice mode: {}")), error);
+            return false;
         }
         fs::create_directories(practice, ec);
         runtime_checkpoint_set_practice(1);
@@ -484,7 +637,7 @@ bool KeepPractice(std::string& message) {
     const int game = Game();
     std::error_code ec;
     if (!game || !Practising() ||
-        !fs::exists(GameBackups(game) / "practice" / SlotName(game) / "USR-DATA", ec)) {
+        !fs::exists(GameBackups(game) / "practice" / ActiveName(game) / "USR-DATA", ec)) {
         message = T("Nothing to keep yet: the game has not saved since the jump.");
         return false;
     }
@@ -492,13 +645,22 @@ bool KeepPractice(std::string& message) {
         message = T("The game is saving: try again in a moment.");
         return false;
     }
-    // The player's save as it was goes to "Before the last load" (undo), then the restart puts the practice save
-    // in its place and makes it the story save (bbport_saves_apply_pending).
-    if (!Store(UndoSlot, message)) {
+    // The practice save becomes a new game of its own (the next free campaign save); the player's games stay as they
+    // are. The restart copies it there before the game opens its saves (bbport_saves_apply_pending) and makes it
+    // the game in play, so Continue starts there.
+    int free_digit = -1;
+    for (int d = 0; d <= 9 && free_digit < 0; ++d) {
+        const std::string name = CampaignName(game, d);
+        if (!fs::exists(SavesDir() / name, ec) && !fs::exists(SavesDir() / (name + ".sce_sys"), ec)) {
+            free_digit = d;
+        }
+    }
+    if (free_digit < 0) {
+        message = T("There is no room for another game: delete one in the game's save list first.");
         return false;
     }
     std::ofstream pending(PendingFile(game));
-    pending << "u" << game << " practice\n";
+    pending << "u" << game << " practice-new " << ActiveName(game) << " " << CampaignName(game, free_digit) << "\n";
     pending.close();
     if (!pending) {
         message = T("Could not write the request.");
@@ -531,13 +693,20 @@ std::string Describe(const Checkpoint& c, bool translated) {
 
 namespace {
 
+bool PutBack(int game, const std::string& folder);
+
 // A slot chosen with Load put back as the campaign save.
 void ApplyPending(int game) {
     const fs::path pending = PendingFile(game);
     std::ifstream f(pending);
-    std::string which_game, folder;
+    std::string which_game, folder, from_name, to_name;
     if (!(f >> which_game >> folder)) {
         return;
+    }
+    if (folder == "practice-new") {
+        f >> from_name >> to_name;
+    } else if (folder == "continue") {
+        f >> to_name;
     }
     f.close();
     if (which_game != "u" + std::to_string(game)) {
@@ -551,25 +720,122 @@ void ApplyPending(int game) {
         std::printf("Save slots: %s could not be removed: the load is not applied\n", Utf8(pending).c_str());
         return;
     }
-    if (folder.find_first_of("/\\.") != std::string::npos) {
+    if (folder == "practice-new") {
+        // Keep this progress: the practice save as a new game (copied, not moved, until the copy is complete).
+        const int to_digit = CampaignDigit(game, to_name);
+        const fs::path practice = GameBackups(game) / "practice";
+        // Not made: the kept progress moves out of the practice folder (the next jump starts it afresh) to
+        // kept-<time>, where it stays, and the log says where.
+        const auto keep_aside = [&](const std::string& why) {
+            std::time_t t = std::time(nullptr);
+            char stamp[32];
+            std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", std::localtime(&t));
+            const fs::path aside = GameBackups(game) / (std::string("kept-") + stamp);
+            std::error_code move_ec;
+            fs::rename(practice, aside, move_ec);
+            std::printf("Saves: the practice save could NOT become a new game (%s -> %s: %s); it is kept in %s\n",
+                        from_name.c_str(), to_name.c_str(), why.c_str(),
+                        move_ec ? Utf8(practice).c_str() : Utf8(aside).c_str());
+        };
+        if (to_digit < 0 || CampaignDigit(game, from_name) < 0 || !fs::exists(practice / from_name / "USR-DATA", ec)) {
+            std::printf("Saves: Keep this progress: no practice save to keep (%s)\n", from_name.c_str());
+            return;
+        }
+        if (fs::exists(SavesDir() / to_name, ec) || fs::exists(SavesDir() / (to_name + ".sce_sys"), ec)) {
+            keep_aside(to_name + " is taken");
+            return;
+        }
+        std::string error;
+        for (const std::string suffix : {std::string(), std::string(".sce_sys")}) {
+            std::error_code copy_ec;
+            fs::copy(practice / (from_name + suffix), SavesDir() / (to_name + suffix), fs::copy_options::recursive,
+                     copy_ec);
+            if (copy_ec && error.empty()) {
+                error = copy_ec.message();
+            }
+        }
+        if (!error.empty()) {
+            // Both folders were checked free above: only this copy is removed.
+            std::error_code ignore;
+            fs::remove_all(SavesDir() / to_name, ignore);
+            fs::remove_all(SavesDir() / (to_name + ".sce_sys"), ignore);
+            keep_aside(error);
+            return;
+        }
+        // A new game: the game's icon until it is first saved by hand (the practice save's picture is of the jump).
+        fs::remove(SavesDir() / (to_name + ".sce_sys") / "thumb.png", ec);
+        SetActiveDigit(game, to_digit);
+        fs::remove_all(practice, ec);
+        std::printf("Saves: the practice save is now game %d (%s); the other games are as they were\n", to_digit + 1,
+                    to_name.c_str());
         return;
     }
+    if (folder == "continue" || folder == "undo") {
+        // The Saves page's Load: that game (or the Undo copy, swapped in first) made the newest, which Continue
+        // starts, and the game in play.
+        std::string name = to_name, error;
+        if (folder == "undo") {
+            name = UndoName(game);
+            if (name.empty() || !SwapUndo(game, name, error)) {
+                std::printf("Saves: Undo could NOT be put back (%s): the saves stay as they were\n",
+                            name.empty() ? "nothing kept" : error.c_str());
+                return;
+            }
+            std::printf("Saves: %s put back as it was (the save it replaced is the next Undo)\n", name.c_str());
+        }
+        const int digit = CampaignDigit(game, name);
+        const fs::path param = SavesDir() / (name + ".sce_sys") / "param.bin";
+        if (digit < 0 || !fs::exists(param, ec)) {
+            std::printf("Saves: %s is not there: Continue starts where it would\n", name.c_str());
+            return;
+        }
+        // Made the newest for the game's save search; its own time comes back once the game has read it
+        // (bbport_saves_mounted), so its "saved" date stays the real one.
+        {
+            std::lock_guard guard(lock);
+            continue_time = fs::last_write_time(param, ec);
+            continue_name = ec ? std::string() : name;
+        }
+        fs::last_write_time(param, fs::file_time_type::clock::now(), ec);
+        SetActiveDigit(game, digit);
+        std::printf("Saves: Continue starts %s%s\n", name.c_str(), ec ? " (its time could not be set)" : "");
+        return;
+    }
+    PutBack(game, folder);
+}
+
+// A slot folder (slot1..5, before-load, story) put back as the campaign save at start-up (a Load from the overlay's
+// Saves page), while the game has no save open. False when it was not (the player's save is then as it was).
+bool PutBack(int game, const std::string& folder) {
+    std::error_code ec;
+    if (folder.find_first_of("/\\.") != std::string::npos) {
+        return false;
+    }
+    if (folder == "practice") {
+        // An older build's Keep this progress (it put the practice save over the game in play): Keep makes a new
+        // game now (practice-new), so this one is not applied.
+        std::printf("Save slots: an older Keep this progress request is not applied\n");
+        return false;
+    }
     const fs::path from = GameBackups(game) / folder;
-    const std::string name = SlotName(game);
+    // Into the playthrough the game plays on; a slot folder holds its save under the slot's name.
+    const std::string name = ActiveName(game);
+    const std::string src = SlotName(game);
     const fs::path saves = SavesDir();
     std::string error;
     // Both folders copied beside the campaign save first (.bbload). Then the swap: the player's folders moved aside
     // (.bbold), the copies renamed into place, and only then the old folders removed. A failure at any step puts
     // the player's folders back as they were and removes every temporary folder.
     const std::string dirs[] = {name, name + ".sce_sys"};
+    const std::string src_dirs[] = {src, src + ".sce_sys"};
     const auto temp_of = [&](const std::string& dir, const char* suffix) { return saves / (dir + suffix); };
     bool ok = true;
     for (const std::string& dir : dirs) {
         fs::remove_all(temp_of(dir, ".bbload"), ec);
         fs::remove_all(temp_of(dir, ".bbold"), ec);
     }
-    for (const std::string& dir : dirs) {
-        fs::copy(from / dir, temp_of(dir, ".bbload"), fs::copy_options::recursive, ec);
+    for (int i = 0; i < 2; ++i) {
+        fs::copy(from / src_dirs[i], temp_of(dirs[i], ".bbload"), fs::copy_options::recursive, ec);
         if (ec) {
             error = ec.message();
             ok = false;
@@ -611,28 +877,30 @@ void ApplyPending(int game) {
     // Loading "Before the last load" swaps: the save it replaced becomes the new before-load copy (undo and redo,
     // as the confirmation says), instead of being thrown away. A step that fails leaves .bbold in place.
     bool keep_old = false;
-    if (ok && folder == SlotFolder(BbSaves::UndoSlot)) {
+    if (ok && folder == SlotFolder(game, BbSaves::UndoSlot)) {
         bool swapped = true;
-        for (const std::string& dir : dirs) {
+        for (int i = 0; i < 2; ++i) {
+            const std::string& dir = dirs[i];        // in the saves folder
+            const std::string& kept = src_dirs[i];   // in the before-load folder
             if (!fs::exists(temp_of(dir, ".bbold"), ignore)) {
                 continue;
             }
-            fs::remove_all(from / (dir + ".bbswap"), ignore);
+            fs::remove_all(from / (kept + ".bbswap"), ignore);
             std::error_code e1, e2;
-            if (fs::exists(from / dir, ignore)) {
-                fs::rename(from / dir, from / (dir + ".bbswap"), e1);
+            if (fs::exists(from / kept, ignore)) {
+                fs::rename(from / kept, from / (kept + ".bbswap"), e1);
             }
             if (!e1) {
-                fs::rename(temp_of(dir, ".bbold"), from / dir, e2);
+                fs::rename(temp_of(dir, ".bbold"), from / kept, e2);
             }
             if (e1 || e2) {
                 swapped = false;
-                if (!e1 && fs::exists(from / (dir + ".bbswap"), ignore)) {
-                    fs::rename(from / (dir + ".bbswap"), from / dir, ignore);
+                if (!e1 && fs::exists(from / (kept + ".bbswap"), ignore)) {
+                    fs::rename(from / (kept + ".bbswap"), from / kept, ignore);
                 }
                 continue;
             }
-            fs::remove_all(from / (dir + ".bbswap"), ignore);
+            fs::remove_all(from / (kept + ".bbswap"), ignore);
         }
         if (swapped) {
             std::ofstream(from / "saved.txt") << Now() << "\n";
@@ -647,25 +915,12 @@ void ApplyPending(int game) {
             fs::remove_all(temp_of(dir, ".bbold"), ignore);
         }
     }
-    if (ok && folder == "story") {
+    if (ok && folder == StoryFolder(ActiveDigit(game))) {
         WriteStory(game, ReadCheckpoint(game, saves / name).task, true);
-    }
-    // Keep this progress: the practice save is the player's save now, and their story from here on.
-    if (ok && folder == "practice") {
-        std::string story_error;
-        // The story save it replaces (the player's playthrough, maybe away after Chapter Select) is kept.
-        const fs::path story = SlotDir(game, BbSaves::StorySlot);
-        if (fs::exists(story / name / "USR-DATA", ignore) &&
-            !CopySave(story, GameBackups(game) / "story-before-keep", name, story_error)) {
-            std::printf("Save slots: the story save could not be kept (%s): it stays as it was\n",
-                        story_error.c_str());
-        } else if (CopyCampaign(game, BbSaves::StorySlot, story_error)) {
-            WriteStory(game, ReadCheckpoint(game, saves / name).task, true);
-        }
-        fs::remove_all(from, ec);
     }
     std::printf("Save slots: %s %s\n", Utf8(from).c_str(),
                 ok ? "restored as the campaign save" : ("NOT restored: " + error).c_str());
+    return ok;
 }
 
 } // namespace
@@ -716,10 +971,12 @@ static void ApplyPendingImpl() {
                                                 : ("the one-time save backup failed: " + ec.message()).c_str());
         }
     }
+    ActiveDigit(game);  // the playthrough the game played on last (active.txt), before anything uses it
     ApplyPending(game);
     std::error_code ec;
-    const fs::path campaign = SavesDir() / SlotName(game);
-    if (!ReadStory(game).exists && fs::exists(campaign / "USR-DATA", ec)) {
+    const fs::path campaign = SavesDir() / ActiveName(game);
+    const char* story_env = std::getenv("BB_STORY_SAVES");
+    if (story_env && story_env[0] == '1' && !ReadStory(game).exists && fs::exists(campaign / "USR-DATA", ec)) {
         const BbSaves::Checkpoint now = ReadCheckpoint(game, campaign);
         std::string error;
         if (now.known && CopyCampaign(game, BbSaves::StorySlot, error)) {
@@ -737,11 +994,23 @@ static void ClosedImpl(const char* host_dir) {
         return;
     }
     const fs::path dir = fs::u8path(host_dir);
-    // Only the player's own campaign save (not the practice copy of checkpoint jumps).
-    if (Utf8(dir.filename()) != SlotName(game) || dir.parent_path() != SavesDir()) {
+    // Only the player's own campaign saves (not the practice copies of checkpoint jumps): each playthrough's story
+    // save follows its own.
+    const int digit = CampaignDigit(game, Utf8(dir.filename()));
+    if (digit < 0 || dir.parent_path() != SavesDir()) {
         return;
     }
     std::lock_guard guard(lock);
+    SetActiveDigit(game, digit);
+    // The game's lists keep it simple (as on the console: games, New save, Undo): no story saves.
+    // BB_STORY_SAVES=1: the story save follows as before (the overlay's Saves page).
+    static const bool story_saves = [] {
+        const char* env = std::getenv("BB_STORY_SAVES");
+        return env && env[0] == '1';
+    }();
+    if (!story_saves) {
+        return;
+    }
     const BbSaves::Checkpoint now = ReadCheckpoint(game, dir);
     if (!now.known) {
         return;
@@ -927,4 +1196,327 @@ extern "C" void bbport_saves_apply_pending(void) {
 
 extern "C" void bbport_saves_closed(const char* host_dir) {
     Guarded("story save update", [&] { ClosedImpl(host_dir); });
+}
+
+// The game's own save list (runtime_services.c, sceSaveDataDialog load list): the slots join it, after the game's
+// own saves. Slot indexes as in BbSaves (0..4 the slots, UndoSlot, StorySlot).
+extern "C" int bbport_saves_game(void) {
+    return BbSaves::Game();
+}
+
+namespace {
+constexpr int UndoOverwrite = 200;
+fs::path OverwriteDir(int game) {
+    return GameBackups(game) / "overwrite";
+}
+std::string UndoName(int game) {
+    std::ifstream f(OverwriteDir(game) / "name.txt");
+    std::string name;
+    std::error_code ec;
+    if (!(f >> name) || CampaignDigit(game, name) < 0 ||
+        !fs::exists(OverwriteDir(game) / name / "USR-DATA", ec)) {
+        return {};
+    }
+    return name;
+}
+// The undo copy and the save of the same name trade places (the game has not opened it yet), both folders (the save
+// and its .sce_sys) together: (1) the save's folders aside (.bbswap), (2) the kept folders into place, (3) the folders
+// set aside become the next Undo. A failure in (1) or (2) puts every folder back where it was (false, `error`); one
+// in (3) leaves the replaced save beside the saves as .bbswap, which nothing removes, and says so.
+bool SwapUndo(int game, const std::string& name, std::string& error) {
+    const fs::path saves = SavesDir(), undo = OverwriteDir(game);
+    const std::string dirs[] = {name, name + ".sce_sys"};
+    const auto aside_of = [&](int i) { return saves / (dirs[i] + ".bbswap"); };
+    std::error_code ec, ignore;
+    for (int i = 0; i < 2; ++i) {
+        if (fs::exists(aside_of(i), ignore)) {
+            error = Utf8(aside_of(i).filename()) + " from an earlier Undo is still there";
+            return false;
+        }
+        if (!fs::exists(undo / dirs[i], ignore)) {
+            error = "the kept copy has no " + dirs[i];
+            return false;
+        }
+    }
+    bool aside[2] = {false, false}, placed[2] = {false, false};
+    const auto roll_back = [&] {
+        for (int i = 0; i < 2; ++i) {
+            if (placed[i]) {
+                fs::rename(saves / dirs[i], undo / dirs[i], ignore);
+            }
+            if (aside[i]) {
+                fs::rename(aside_of(i), saves / dirs[i], ignore);
+            }
+        }
+    };
+    for (int i = 0; i < 2; ++i) {
+        if (!fs::exists(saves / dirs[i], ignore)) {
+            continue;
+        }
+        fs::rename(saves / dirs[i], aside_of(i), ec);
+        if (ec) {
+            error = ec.message();
+            roll_back();
+            return false;
+        }
+        aside[i] = true;
+    }
+    for (int i = 0; i < 2; ++i) {
+        fs::rename(undo / dirs[i], saves / dirs[i], ec);
+        if (ec) {
+            error = ec.message();
+            roll_back();
+            return false;
+        }
+        placed[i] = true;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (aside[i]) {
+            fs::rename(aside_of(i), undo / dirs[i], ec);
+            if (ec) {
+                std::printf("Saves: the replaced %s could not become the next Undo (%s): kept as %s\n",
+                            dirs[i].c_str(), ec.message().c_str(), Utf8(aside_of(i)).c_str());
+            }
+        }
+    }
+    std::ofstream(undo / "saved.txt") << Now() << "\n";
+    return true;
+}
+} // namespace
+
+// The campaign save the game plays on (SAVEDATA0<game><n>), for the game's save lists and the save pictures: once
+// known, without `lock` (held through save copies).
+extern "C" void bbport_saves_active_name(char* out, size_t size) {
+    {
+        std::scoped_lock name_lock{active_name_mutex};
+        if (!active_name.empty()) {
+            std::snprintf(out, size, "%s", active_name.c_str());
+            return;
+        }
+    }
+    std::lock_guard guard(lock);
+    const int game = BbSaves::Game();
+    std::snprintf(out, size, "%s", game ? ActiveName(game).c_str() : "");
+}
+
+// The playthrough number (0-9) of a campaign save name, -1 for another save.
+extern "C" int bbport_saves_campaign_digit(const char* dir) {
+    const int game = BbSaves::Game();
+    return game && dir ? CampaignDigit(game, dir) : -1;
+}
+
+// The Undo entry of the game's Load list (SAVE_UNDO in runtime_services.c): 1 when a game was kept before it was
+// saved over; `label` gets its lines (name, the game's progress text, where, when it was kept) and `picture` its
+// picture (empty when it has none).
+extern "C" int bbport_saves_list_entry(int index, char* label, size_t label_size, char* picture, size_t picture_size) {
+    int used = 0;
+    Guarded("save list entry", [&] {
+        std::lock_guard guard(lock);
+        const int game = BbSaves::Game();
+        const std::string inner = game && index == UndoOverwrite ? UndoName(game) : std::string();
+        if (inner.empty()) {
+            return;
+        }
+        const fs::path dir = OverwriteDir(game);
+        std::string text = fmt::format(fmt::runtime(T("Undo - Game {} as it was before it was saved over")),
+                                       CampaignDigit(game, inner) + 1);
+        const std::string progress = ReadProgress(dir / (inner + ".sce_sys"));
+        if (!progress.empty()) {
+            text += "\n" + progress;
+        }
+        const BbSaves::Checkpoint c = ReadCheckpoint(game, dir / inner);
+        if (c.known) {
+            text += "\n" + fmt::format(fmt::runtime(T("Chapter {}")), c.chapter) + " " + c.chapter_title +
+                    " \xC2\xB7 " +
+                    (c.number ? fmt::format(fmt::runtime(T("Checkpoint {}")), c.number) : std::string(T("Cutscene")));
+        }
+        std::string date;
+        std::ifstream info(dir / "saved.txt");
+        if (std::getline(info, date) && !date.empty()) {
+            text += "\n" + fmt::format(fmt::runtime(T("Kept {}")), date);
+        }
+        std::snprintf(label, label_size, "%s", text.c_str());
+        picture[0] = 0;
+        std::error_code ec;
+        for (const char* file : {"thumb.png", "icon0.png"}) {
+            const fs::path p = dir / (inner + ".sce_sys") / file;
+            if (fs::file_size(p, ec) > 0 && !ec) {
+                std::snprintf(picture, picture_size, "%s", Utf8(p).c_str());
+                break;
+            }
+            ec.clear();
+        }
+        used = 1;
+    });
+    return used;
+}
+
+namespace {
+int list_pick = -1; // Undo picked, waiting for the game to open that save; guarded by `lock`
+}
+
+// Undo picked in the Load list: put back as the game opens that save next (bbport_saves_before_mount), so a load the
+// game does not go on with (a declined question, a new list) changes nothing. 1 when there is a kept game.
+extern "C" int bbport_saves_list_pick(int index) {
+    int ok = 0;
+    Guarded("load from the save list", [&] {
+        std::lock_guard guard(lock);
+        const int game = BbSaves::Game();
+        if (game && index == UndoOverwrite && !UndoName(game).empty()) {
+            list_pick = index;
+            ok = 1;
+        }
+    });
+    return ok;
+}
+
+// A new list, or the game's dialog closed without a pick: an Undo waiting for the mount is forgotten.
+extern "C" void bbport_saves_list_cancel(void) {
+    std::lock_guard guard(lock);
+    list_pick = -1;
+    fresh_pick.clear();
+    BbThumbnail::NotByHand();
+}
+
+// runtime_savedata.c, before the game opens a save (the mount can still fail: what the game plays on changes only
+// once it is open, bbport_saves_mounted): an Undo picked in the Load list is put back as the game opens that save to
+// read it. Opened to write instead (the load was not gone on with), the pick is forgotten. A failure leaves the save
+// as it was and says so.
+extern "C" void bbport_saves_before_mount(const char* dir, int read_only) {
+    Guarded("Undo from the save list", [&] {
+        std::lock_guard guard(lock);
+        const int game = BbSaves::Game();
+        if (!game || !dir || CampaignDigit(game, dir) < 0 || list_pick < 0) {
+            return;
+        }
+        list_pick = -1;
+        if (!read_only) {
+            std::printf("Saves: the game saves instead of loading: Undo not applied\n");
+            return;
+        }
+        const std::string name = UndoName(game);
+        if (name.empty() || name != dir || runtime_checkpoint_practice()) {
+            std::printf("Saves: Undo not applied (%s)\n", name.empty()                   ? "nothing kept"
+                                                          : runtime_checkpoint_practice() ? "practice mode"
+                                                                                          : "the game opened another save");
+            return;
+        }
+        std::string error;
+        if (SwapUndo(game, name, error)) {
+            std::printf("Saves: %s put back as it was (the save it replaced is the next Undo)\n", name.c_str());
+        } else {
+            std::printf("Saves: %s could NOT be put back (%s): the save stays as it was\n", name.c_str(),
+                        error.c_str());
+        }
+    });
+}
+
+// runtime_savedata.c, a save the game has opened (the mount succeeded): a campaign save is the one the game plays on
+// (Continue, a pick in its list, a new save), and the save pictures follow it.
+extern "C" void bbport_saves_mounted(const char* dir, int read_only) {
+    Guarded("the game in play", [&] {
+        const int game = BbSaves::Game();
+        const int digit = game && dir ? CampaignDigit(game, dir) : -1;
+        if (digit < 0) {
+            return;
+        }
+        {
+            std::lock_guard guard(lock);
+            SetActiveDigit(game, digit);
+            std::error_code ec;
+            if (!read_only && fresh_pick == dir) {
+                fresh_pick.clear();
+                if (fs::remove(SavesDir() / (std::string(dir) + ".sce_sys") / "thumb.png", ec)) {
+                    std::printf("Saves: %s starts afresh: its picture goes until it is saved by hand\n", dir);
+                }
+            }
+            if (read_only && continue_name == dir) {
+                continue_name.clear();
+                fs::last_write_time(SavesDir() / (std::string(dir) + ".sce_sys") / "param.bin", continue_time, ec);
+            }
+        }
+        const std::string meta = std::string(dir) + ".sce_sys";
+        BbThumbnail::CampaignOpened(meta);
+        if (read_only) {
+            BbThumbnail::Loading(meta);
+        } else {
+            BbThumbnail::Writing(meta);
+        }
+    });
+}
+
+// Undo, the one safety net of the game's lists: before the game saves over one of the player's games from
+// Chapter Select or New Game (or the pause menu's Save game onto a game other than the one in play), that game is
+// copied to <saves>.backups/u<game>/overwrite (its own name; name.txt, saved.txt). Load game offers it back
+// ("Undo"); putting it back swaps, so the save it replaces becomes the next Undo.
+
+
+// Before the game saves over `dir` (picked in its "where to save" list): a copy for Undo. 1 done.
+extern "C" int bbport_saves_keep_before_overwrite(const char* dir) {
+    int ok = 0;
+    Guarded("keep a save before it is saved over", [&] {
+        std::lock_guard guard(lock);
+        const int game = BbSaves::Game();
+        std::error_code ec;
+        if (!game || !dir || CampaignDigit(game, dir) < 0 || !fs::exists(SavesDir() / dir / "USR-DATA", ec)) {
+            return;
+        }
+        std::string error;
+        fs::create_directories(GameBackups(game), ec);
+        if (!CopySave(SavesDir(), OverwriteDir(game), dir, error)) {
+            std::printf("Saves: %s could not be kept for Undo (%s)\n", dir, error.c_str());
+            return;
+        }
+        std::ofstream(OverwriteDir(game) / "name.txt") << dir << "\n";
+        std::ofstream(OverwriteDir(game) / "saved.txt") << Now() << "\n";
+        std::printf("Saves: %s kept for Undo before the game saves over it\n", dir);
+        ok = 1;
+    });
+    return ok;
+}
+
+// Chapter Select or New Game over one of the games (runtime_services.c): its picture goes (the game's icon until it
+// is saved by hand; the Undo copy made just before keeps the old one).
+extern "C" void bbport_saves_fresh_start(const char* dir) {
+    Guarded("fresh start", [&] {
+        std::lock_guard guard(lock);
+        const int game = BbSaves::Game();
+        if (!game || !dir || CampaignDigit(game, dir) < 0) {
+            return;
+        }
+        fresh_pick = dir; // done as the game writes it (bbport_saves_mounted)
+    });
+}
+
+// The save Undo puts back (its name in `out`), 1 when there is one.
+extern "C" int bbport_saves_undo_name(char* out, size_t size) {
+    std::lock_guard guard(lock);
+    const int game = BbSaves::Game();
+    const std::string name = game ? UndoName(game) : std::string();
+    std::snprintf(out, size, "%s", name.c_str());
+    return !name.empty();
+}
+
+// The Undo copy deleted in the game's Load list: moved to <saves>.backups/u<game>/deleted/overwrite-<time>, never
+// removed. 1 done.
+extern "C" int bbport_saves_trash_undo(void) {
+    int ok = 0;
+    Guarded("Undo delete", [&] {
+        std::lock_guard guard(lock);
+        const int game = BbSaves::Game();
+        if (!game || UndoName(game).empty()) {
+            return;
+        }
+        std::time_t t = std::time(nullptr);
+        char stamp[32];
+        std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", std::localtime(&t));
+        const fs::path to = GameBackups(game) / "deleted" / (std::string("overwrite-") + stamp);
+        std::error_code ec;
+        fs::create_directories(to.parent_path(), ec);
+        fs::rename(OverwriteDir(game), to, ec);
+        ok = !ec;
+        std::printf("Saves: the Undo copy %s\n",
+                    ok ? ("moved to " + Utf8(to)).c_str() : ("NOT deleted: " + ec.message()).c_str());
+    });
+    return ok;
 }

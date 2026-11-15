@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <mutex>
 #include <unordered_map>
@@ -39,6 +40,7 @@
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/button_prompts.h"
+#include "bbport_keyicons.h"
 #include "video_core/texture_cache/host_compatibility.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/texture_cache/tile_manager.h"
@@ -1467,6 +1469,9 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     // If there is a stencil attachment, link depth and stencil.
     if (desc.info.stencil_addr != 0) {
         ImageId stencil_id{};
+        // Only an image whose format can hold stencil (or one not given a format yet, as made below)
+        // is the stencil attachment, not another image the game keeps at that address. From
+        // iannitram's 98c08331 (#136, Pepin208's port of shadPS4 #4818 / #5118).
         ForEachImageInRegion(
             desc.info.stencil_addr, desc.info.stencil_size, [&](ImageId image_id, Image& image) {
                 if (image.info.guest_address != desc.info.stencil_addr) {
@@ -1729,21 +1734,22 @@ void TextureCache::RefreshImage(Image& image) {
 
     runtime.UploadImage(&image, buffer, image_copies);
 
-    if (BbKeyIcons::Enabled()) {
-        PatchKeyIcons(image);
-    } else {
-        ReplaceButtonPrompts(runtime, image); // key icons off (launcher): the keyboard / Xbox button pictures
+    // antikmewzik's key and Xbox pictures where he has them; ours (button_prompts.cpp) for the pictures his tables
+    // don't know and the Nintendo buttons (Mevlock 0.3.6.51).
+    const bool his = BbKeyIcons::Enabled() && PatchKeyIcons(image);
+    if (!his || (BbKeyIcons::InputMode() == 1 && ButtonPrompts::Shown() == ButtonPrompts::Style::Nintendo)) {
+        ReplaceButtonPrompts(runtime, image);
     }
     if (TexDumpDir()) {
         DumpImage(image);
     }
 }
 
-void TextureCache::PatchKeyIcons(Image& image) {
+bool TextureCache::PatchKeyIcons(Image& image) {
     const auto& info = image.info;
-    if (info.num_samples > 1 || info.resources.layers != 1 || info.props.is_volume ||
+    if (info.num_samples > 1 || info.resources.layers != 1 || info.props.is_volume || !info.guest_address ||
         True(image.flags & ImageFlagBits::GpuModified)) {
-        return;
+        return false;
     }
     // BC1 (the colors) and BC4 (the alpha masks): 8 bytes a block.
     // (U3 stores its HUD button colors as BC1 sRGB)
@@ -1757,7 +1763,7 @@ void TextureCache::PatchKeyIcons(Image& image) {
     // (the controller diagram of the Controls screen: an uncompressed 2048x1024 picture)
     const bool is_diagram = info.size.width == 2048 && info.size.height == 1024 && info.pixel_format == vk::Format::eR8G8B8A8Unorm;
     if (!is_atlas && !is_diagram && !(is_block && BbKeyIcons::IsTextureCandidate(info.size.width, info.size.height))) {
-        return;
+        return false;
     }
     // What this costs, for the games that stall: every candidate texture is hashed, the few that
     // match are repainted and uploaded (read back the first time only: one GPU wait). Reported when it
@@ -1783,7 +1789,9 @@ void TextureCache::PatchKeyIcons(Image& image) {
         }
     } cost;
     // The textures are recognized by their content, as the texture dump names them.
-    const u64 hash = XXH3_64bits(std::bit_cast<u8*>(info.guest_address), info.guest_size);
+    // (the 1.00 data's textures, other small mips, are known by their 1.02 twin's hash: BbKeyIcons::CanonicalHash)
+    const u64 raw_hash = XXH3_64bits(std::bit_cast<u8*>(info.guest_address), info.guest_size);
+    const u64 hash = BbKeyIcons::CanonicalHash(raw_hash);
     image.bb_prompt = is_atlas ? 0 : u8(BbKeyIcons::PromptKind(hash));
     image.bb_key_hash = !is_atlas && BbKeyIcons::IsTextureTarget(hash) ? hash : 0;
     image.bb_pulse = !is_atlas && BbKeyIcons::IsPulseMask(hash);
@@ -1796,7 +1804,7 @@ void TextureCache::PatchKeyIcons(Image& image) {
                                        std::bit_cast<const u8*>(info.guest_address), info.guest_size);
     }
     if (is_atlas ? !BbKeyIcons::IsAtlasHash(hash) : !BbKeyIcons::IsTextureTarget(hash)) {
-        return;
+        return false;
     }
 
     // Every mip level, back to back (only mip 0 of the atlas).
@@ -1826,7 +1834,7 @@ void TextureCache::PatchKeyIcons(Image& image) {
     }
 
     if (data_size == 0) {
-        return;
+        return true;
     }
     // The game's pictures, as detiled, by their content: read back (a GPU wait) only the first time a
     // texture is seen; the halo blinks, menu fades, device switches and the texture streaming in again
@@ -1836,7 +1844,7 @@ void TextureCache::PatchKeyIcons(Image& image) {
     std::vector<u8> data;
     {
         std::scoped_lock lock{originals_mutex};
-        if (const auto it = originals.find(hash); it != originals.end() && it->second.size() == data_size) {
+        if (const auto it = originals.find(raw_hash); it != originals.end() && it->second.size() == data_size) {
             data = it->second;
         }
     }
@@ -1851,14 +1859,14 @@ void TextureCache::PatchKeyIcons(Image& image) {
         download.Invalidate();
         data.assign(download.mapped, download.mapped + data_size);
         std::scoped_lock lock{originals_mutex};
-        originals[hash] = data;
+        originals[raw_hash] = data;
     }
     const bool u3_atlas = is_atlas && (hash == BbKeyIcons::U3AtlasHash || hash == BbKeyIcons::U3AtlasShapesHash);
     const bool changed = u3_atlas ? BbKeyIcons::PatchU3Atlas(hash, data.data(), info.size.width, info.size.height)
                          : is_atlas ? BbKeyIcons::PatchU1Atlas(data.data(), info.size.width, info.size.height)
                                   : BbKeyIcons::PatchU1Texture(hash, data.data(), data.size(), levels);
     if (!changed) {
-        return;
+        return true;
     }
 
     const auto upload = runtime.GetStagingPool().Request(data_size, MemoryType::HostUncached, 16);
@@ -1868,6 +1876,7 @@ void TextureCache::PatchKeyIcons(Image& image) {
         copy.bufferOffset += upload.offset;
     }
     runtime.UploadImage(&image, upload.buffer, copies); // (ordered before the draws that follow, as any upload)
+    return true;
 }
 
 namespace {
@@ -2048,6 +2057,40 @@ void TextureCache::DumpImage(Image& image) {
 vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
                                      AmdGpu::BorderColorBuffer border_color_base,
                                      const bool is_depth, float extra_lod_bias) {
+    // perf11: a small per-thread memo in front of the map: every sampler binding of every draw
+    // came here (U3's crowd: ~1 a packet), each with a hash, the mutex, a map lookup and an LRU
+    // touch. A hit skips all of that; the LRU touch still happens once per GC tick. Entries die
+    // with any sampler the GC destroys (sampler_generation). BB_SAMPLER_MEMO=0: off.
+    static const bool use_memo = [] {
+        const char* env = std::getenv("BB_SAMPLER_MEMO");
+        return !(env && env[0] == '0');
+    }();
+    static_assert(sizeof(AmdGpu::Sampler) == 16);
+    u64 words[2];
+    std::memcpy(words, &sampler, sizeof(words));
+    const u64 border = border_color_base.base_addr;
+    const u64 extra = u64(is_depth) | u64(std::bit_cast<u32>(extra_lod_bias)) << 32;
+    struct MemoEntry {
+        u64 raw0 = 0, raw1 = 0, border = 0, extra = 0;
+        u64 generation = 0; ///< 0: empty
+        u64 tick = 0;       ///< gc_tick of the last LRU touch
+        size_t lru_id = 0;
+        vk::Sampler handle{};
+    };
+    static thread_local std::array<MemoEntry, 64> memo{};
+    const u64 generation = sampler_generation.load(std::memory_order_acquire);
+    MemoEntry& entry =
+        memo[(words[0] ^ (words[0] >> 29) ^ words[1] ^ (words[1] >> 31) ^ border ^ extra) & 63];
+    if (use_memo && entry.generation == generation && entry.raw0 == words[0] &&
+        entry.raw1 == words[1] && entry.border == border && entry.extra == extra) {
+        if (entry.tick != gc_tick) {
+            std::scoped_lock lock{samplers_mutex};
+            sampler_lru_cache.Touch(entry.lru_id, gc_tick);
+            entry.tick = gc_tick;
+        }
+        return entry.handle;
+    }
+
     // Compare and plain uses of one S# need separate samplers; so do extra LOD biases.
     const u64 hash = HashCombine(HashCombine(XXH3_64bits(&sampler, sizeof(sampler)), is_depth),
                                  u64(std::bit_cast<u32>(extra_lod_bias)));
@@ -2059,6 +2102,10 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
         samplers.at(hash).lru_id = sampler_lru_cache.Insert(hash, gc_tick);
     } else {
         sampler_lru_cache.Touch(it->second.lru_id, gc_tick);
+    }
+    if (use_memo) {
+        entry = {words[0], words[1], border, extra, sampler_generation.load(std::memory_order_relaxed),
+                 gc_tick, it->second.lru_id, it->second.Handle()};
     }
 
     return it->second.Handle();
@@ -2581,6 +2628,8 @@ void TextureCache::GarbageCollectSamplers() {
         }
         --num_deletions;
         const size_t lru_id = samplers.at(hash).lru_id;
+        // perf11: every thread's sampler memo forgets its entries (GetSampler).
+        sampler_generation.fetch_add(1, std::memory_order_release);
         samplers.erase(hash);
         sampler_lru_cache.Free(lru_id);
         return false;

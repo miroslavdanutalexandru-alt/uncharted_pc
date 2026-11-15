@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <deque>
@@ -119,6 +120,9 @@ extern "C" __declspec(dllimport) unsigned long __stdcall mciSendStringW(const wc
 #endif
 extern "C" void runtime_mouse_get(float* look, float* aim, float* vertical); // runtime_pad.c
 extern "C" void runtime_mouse_set(float look, float aim, float vertical);
+extern "C" float runtime_mouse_camera_vertical(void);
+extern "C" void runtime_mouse_camera_vertical_set(float v);
+extern "C" int runtime_dev_text_shown(void);  // runtime_pad.c: developer text 1 shown, 0 hidden, -1 no developer mode
 
 namespace BbOverlay {
 
@@ -144,6 +148,7 @@ const char* TI(const char* english) {
 std::mutex imgui_mutex; // the ImGui context: window thread (input) and present thread
 bool initialized = false;
 std::atomic<bool> menu_open{false};
+std::atomic<bool> choice_active{false}; // the save list (ChoiceBox) is open
 bool l3_down = false, r3_down = false;
 // The keys that open and close the menu (input.ini key.overlay through bbgpu_overlay_key_configure),
 // guarded by imgui_mutex. Insert until the runtime says otherwise.
@@ -666,6 +671,25 @@ const char* UpscalerShortName(int upscaler) {
                                                     : "NoAA";
 }
 
+/// The counter's anti-aliasing name: DLSS at the output size is "DLAA", with the DLSS model after it: the letter
+/// BB_DLSS_PRESET asks for (J, K, L, M), or "auto" when the driver chooses (vk_dlss.cpp DlssPreset; an override in
+/// the NVIDIA app is not reported to the game). "DLAA K", "DLSS auto", "FSR4".
+static const char* CounterUpscalerName(int upscaler) {
+    if (upscaler != BbSettings::UpscalerDlss) {
+        return UpscalerShortName(upscaler);
+    }
+    static const std::string dlaa = std::string("DLAA ") + [] {
+        const char* env = std::getenv("BB_DLSS_PRESET");
+        return std::string(env && env[0] ? std::string(1, char(std::toupper(static_cast<unsigned char>(env[0]))))
+                                         : std::string("auto"));
+    }();
+    static const std::string dlss = "DLSS" + dlaa.substr(4);
+    const char* render = std::getenv("BB_RENDER_RES");
+    const char* output = std::getenv("BB_OUTPUT_RES");
+    const bool native = !render || !render[0] || !output || !output[0] || std::strcmp(render, output) == 0;
+    return native ? dlaa.c_str() : dlss.c_str();
+}
+
 void SetOpen(bool value) {
     if (menu_open.exchange(value) == value) {
         return;
@@ -674,7 +698,9 @@ void SetOpen(bool value) {
         controls_open = false;
         capture_index = -1;
     }
-    ImGui::GetIO().MouseDrawCursor = value;
+    // ImGui draws its own cursor while the menu is open (antikmewzik's SetOpen): it shows in exclusive fullscreen too,
+    // where the system cursor may not; window.cpp hides the system one meanwhile (DrawsCursor). The save list draws it too.
+    ImGui::GetIO().MouseDrawCursor = value || choice_active;
     if (!value && dirty) {
         dirty = false;
         BbSettings::Save();
@@ -866,20 +892,20 @@ void CheckpointsPage() {
     if (BbSaves::Practising()) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.75f, 0.3f, 1.0f));
         ImGui::TextWrapped("%s", T("Practice mode: the game saves to a practice copy until you restart it. Your "
-                                   "own save and story save are not touched."));
+                                   "own games are not touched."));
         ImGui::PopStyleColor();
         static bool confirm_keep = false;
         if (!confirm_keep) {
             if (ImGui::Button(TI("Keep this progress"))) {
                 confirm_keep = true;
             }
-            Hint(T("To carry on from here for real (for example past a place that does not work): the game "
-                   "restarts and Continue starts at the practice save, which becomes your save and your story "
-                   "save. Your save from before is kept in Save slots as \"Before the last load\"."));
+            Hint(T("To carry on from here for real (for example past a place that does not work): the practice "
+                   "save becomes a new game of its own, next to your other games, and the game restarts with "
+                   "Continue there. Your other games stay as they are."));
         } else {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.75f, 0.3f, 1.0f));
-            ImGui::TextWrapped("%s", T("Make the practice save your save? The game restarts and Continue starts "
-                                       "there. Your save from before is kept as \"Before the last load\"."));
+            ImGui::TextWrapped("%s", T("Keep the practice save as a new game? The game restarts and Continue "
+                                       "starts there. Your other games stay as they are."));
             ImGui::PopStyleColor();
             if (ImGui::Button(TI("Yes, keep it"))) {
                 confirm_keep = false;
@@ -941,8 +967,10 @@ void CheckpointsPage() {
             if (ImGui::Selectable(label.c_str(), i == picked || (is_current && picked < 0),
                                   ImGuiSelectableFlags_AllowDoubleClick)) {
                 picked = i;
-                // A double click goes there at once (the same as picking it and pressing Go there).
-                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                // A double click goes there at once (the same as picking it and pressing Go there), but never to the
+                // checkpoint the player is at (from El Dorado, michelle: the game's task reset there leaves the scene
+                // without its characters).
+                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !(now.known && list[i].task == now.task)) {
                     BbSaves::Jump(list[i], message);
                 }
             }
@@ -955,8 +983,9 @@ void CheckpointsPage() {
         }
     }
     ImGui::EndChild();
-    ImGui::BeginDisabled(picked < 0);
-    if (ImGui::Button(TI("Go there")) && picked >= 0) {
+    const bool already_here = picked >= 0 && now.known && list[picked].task == now.task;
+    ImGui::BeginDisabled(picked < 0 || already_here);
+    if (ImGui::Button(TI("Go there")) && picked >= 0 && !already_here) {
         BbSaves::Jump(list[picked], message);
     }
     ImGui::EndDisabled();
@@ -967,136 +996,110 @@ void CheckpointsPage() {
     }
 }
 
-// Save slots page: the story save, five slots and the copy taken before the last Load (bbport_saves.cpp).
-// Saving over a used slot, loading and moving the story save each ask first, on the page itself.
-void SaveSlotsPage() {
-    enum class Action { None, Store, Load, MakeStory };
+// Saves page: your games and the Undo copy, as in the game's own Save and Load lists (bbport_saves.cpp); each line
+// where it is and when it was saved. Loading and deleting each ask first, on the page itself.
+void SavesPage() {
+    enum class Action { None, LoadGame, DeleteGame, LoadUndo, DeleteUndo };
     static Action pending = Action::None;
-    static int pending_slot = -1;
+    static int pending_digit = -1;
     static std::string message;
+    static std::vector<BbSaves::GameSave> games;
+    static BbSaves::GameSave undo;
+    static bool has_undo = false;
     static double refreshed = -10.0;
-    if (ImGui::GetTime() - refreshed > 2.0) {
-        BbSaves::Refresh();
+    // (re-read every 2 s; while a save copy holds the saves, the last reading stays and the next frame tries again)
+    if (ImGui::GetTime() - refreshed > 2.0 && BbSaves::ReadSaves(games, undo, has_undo)) {
         refreshed = ImGui::GetTime();
     }
-    const auto when = [](const BbSaves::Slot& slot) {
-        return slot.date.empty() ? std::string() : "  (" + slot.date + ")";
-    };
+    const auto when = [](const std::string& date) { return date.empty() ? std::string() : "  (" + date + ")"; };
+    const bool practice = BbSaves::Practising();
 
     ImGui::TextWrapped(T("Now: %s"), BbSaves::Describe(BbSaves::Current()).c_str());
-
-    ImGui::SeparatorText(T("Story save"));
-    const BbSaves::Slot& story = BbSaves::GetSlot(BbSaves::StorySlot);
-    const bool away = BbSaves::AwayFromStory();
-    if (!story.used) {
-        TextGrey(T("Starts with the game's next save."));
-    } else {
-        ImGui::TextWrapped("%s%s", BbSaves::Describe(story.checkpoint).c_str(), when(story).c_str());
-        if (away) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.75f, 0.3f, 1.0f));
-            ImGui::TextWrapped("%s", T("Your save has moved away from your story (Chapter Select or a new game). "
-                                       "The story save stays here until you load it, or make the current save "
-                                       "your story save to keep the change."));
-            ImGui::PopStyleColor();
-        } else {
-            TextGrey(T("Follows your playthrough as you play on."));
-        }
-        if (ImGui::Button(TI("Load story save"))) {
-            pending = Action::Load;
-            pending_slot = BbSaves::StorySlot;
-        }
-        ImGui::SameLine();
+    if (practice) {
+        TextGrey(T("Practice mode: load or delete your games once the game has restarted."));
     }
-    ImGui::BeginDisabled(story.used && !away);
-    if (ImGui::Button(TI("Make this my story save"))) {
-        pending = Action::MakeStory;
-    }
-    ImGui::EndDisabled();
-    Hint(T("Use this after skipping ahead on purpose: the story save then follows your playthrough from "
-           "where you are now."));
 
-    ImGui::SeparatorText(T("Slots"));
-    for (int i = 0; i < BbSaves::SlotCount; ++i) {
-        const BbSaves::Slot& slot = BbSaves::GetSlot(i);
-        ImGui::PushID(i);
-        ImGui::AlignTextToFramePadding();
-        ImGui::Text("%d", i + 1);
-        ImGui::SameLine();
-        if (ImGui::Button(TI("Save here"))) {
-            pending = Action::Store;
-            pending_slot = i;
-        }
-        ImGui::SameLine();
-        ImGui::BeginDisabled(!slot.used);
+    ImGui::SeparatorText(T("Your games"));
+    if (games.empty()) {
+        TextGrey(T("No games yet: they appear once the game has saved."));
+    }
+    for (const BbSaves::GameSave& g : games) {
+        ImGui::PushID(g.digit);
+        ImGui::BeginDisabled(practice);
         if (ImGui::Button(TI("Load"))) {
-            pending = Action::Load;
-            pending_slot = i;
+            pending = Action::LoadGame;
+            pending_digit = g.digit;
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(g.playing);
+        if (ImGui::Button(TI("Delete"))) {
+            pending = Action::DeleteGame;
+            pending_digit = g.digit;
+        }
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        const std::string name =
+            fmt::format(fmt::runtime(g.playing ? T("Game {} - the one you are playing") : T("Game {}")), g.digit + 1);
+        ImGui::TextWrapped("%s: %s%s", name.c_str(), BbSaves::Describe(g.checkpoint).c_str(), when(g.date).c_str());
+        ImGui::PopID();
+    }
+    if (has_undo) {
+        ImGui::SeparatorText(T("Undo"));
+        ImGui::PushID("undo");
+        ImGui::BeginDisabled(practice);
+        if (ImGui::Button(TI("Load"))) {
+            pending = Action::LoadUndo;
+            pending_digit = undo.digit;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(TI("Delete"))) {
+            pending = Action::DeleteUndo;
+            pending_digit = undo.digit;
         }
         ImGui::EndDisabled();
         ImGui::SameLine();
-        if (slot.used) {
-            ImGui::TextWrapped("%s%s", BbSaves::Describe(slot.checkpoint).c_str(), when(slot).c_str());
-        } else {
-            ImGui::TextDisabled("%s", T("empty"));
-        }
-        ImGui::PopID();
-    }
-    const BbSaves::Slot& undo = BbSaves::GetSlot(BbSaves::UndoSlot);
-    if (undo.used) {
-        ImGui::PushID("undo");
-        if (ImGui::Button(TI("Load"))) {
-            pending = Action::Load;
-            pending_slot = BbSaves::UndoSlot;
-        }
-        ImGui::SameLine();
-        ImGui::TextWrapped(T("Before the last load: %s%s"), BbSaves::Describe(undo.checkpoint).c_str(),
-                           when(undo).c_str());
+        const std::string name =
+            fmt::format(fmt::runtime(T("Undo - Game {} as it was before it was saved over")), undo.digit + 1);
+        ImGui::TextWrapped("%s: %s%s", name.c_str(), BbSaves::Describe(undo.checkpoint).c_str(),
+                           undo.date.empty() ? ""
+                                             : ("  (" + fmt::format(fmt::runtime(T("Kept {}")), undo.date) + ")").c_str());
         ImGui::PopID();
     }
 
     if (pending != Action::None) {
         ImGui::Spacing();
-        std::string question;
-        bool ask = true;
-        if (pending == Action::Store) {
-            question = fmt::format(fmt::runtime(T("Replace what slot {} holds with your current save?")),
-                                   pending_slot + 1);
-            ask = BbSaves::GetSlot(pending_slot).used;
-        } else if (pending == Action::Load) {
-            question = pending_slot == BbSaves::StorySlot
-                           ? std::string(T("Load the story save? The game restarts and Continue starts there. "
-                                           "Your current save is kept as \"Before the last load\"."))
-                       : pending_slot == BbSaves::UndoSlot
-                           ? std::string(T("Load the save from before the last load? The game restarts and "
-                                           "Continue starts there. Your current save is kept as \"Before the "
-                                           "last load\"."))
-                           : fmt::format(fmt::runtime(T("Load slot {}? The game restarts and Continue starts "
-                                                        "there. Your current save is kept as \"Before the last "
-                                                        "load\".")),
-                                         pending_slot + 1);
-        } else {
-            question = T("Make your current save the story save?");
-        }
-        bool yes = !ask;
-        if (ask) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.75f, 0.3f, 1.0f));
-            ImGui::TextWrapped("%s", question.c_str());
-            ImGui::PopStyleColor();
-            yes = ImGui::Button(TI("Yes"));
-            ImGui::SameLine();
-            if (ImGui::Button(TI("Cancel"))) {
-                pending = Action::None;
-            }
+        const std::string question =
+            pending == Action::LoadGame
+                ? fmt::format(fmt::runtime(T("Load game {}? The game restarts and Continue starts there.")),
+                              pending_digit + 1)
+            : pending == Action::DeleteGame
+                ? fmt::format(fmt::runtime(T("Delete game {}? It moves to the savedata-deleted folder (not erased).")),
+                              pending_digit + 1)
+            : pending == Action::LoadUndo
+                ? fmt::format(fmt::runtime(T("Put game {} back as it was before it was saved over? The game restarts "
+                                             "and Continue starts there. The save it replaces becomes the next Undo.")),
+                              pending_digit + 1)
+                : std::string(T("Delete the Undo copy? It moves to the deleted folder (not erased)."));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.75f, 0.3f, 1.0f));
+        ImGui::TextWrapped("%s", question.c_str());
+        ImGui::PopStyleColor();
+        const bool yes = ImGui::Button(TI("Yes"));
+        ImGui::SameLine();
+        if (ImGui::Button(TI("Cancel"))) {
+            pending = Action::None;
         }
         if (yes) {
             const Action action = pending;
             pending = Action::None;
-            if (action == Action::Store) {
-                BbSaves::Store(pending_slot, message);
-            } else if (action == Action::Load) {
-                BbSaves::Load(pending_slot, message);  // restarts the game when it works
+            if (action == Action::LoadGame) {
+                BbSaves::LoadGame(pending_digit, message);  // restarts the game when it works
+            } else if (action == Action::DeleteGame) {
+                BbSaves::DeleteGame(pending_digit, message);
+            } else if (action == Action::LoadUndo) {
+                BbSaves::LoadUndo(message);  // restarts the game when it works
             } else {
-                BbSaves::MakeStory(message);
+                BbSaves::DeleteUndo(message);
             }
             refreshed = -10.0;
         }
@@ -1105,8 +1108,410 @@ void SaveSlotsPage() {
         ImGui::TextWrapped("%s", message.c_str());
     }
     ImGui::Spacing();
-    TextGrey(T("Copies of this game's campaign save (the one Continue loads). Treasures, "
-                                "unlocks and trophies are not changed."));
+    TextGrey(T("Your games, as in the game's own Save and Load lists. Treasures, unlocks and trophies are not "
+               "changed."));
+}
+
+// ---- Controls page: the keyboard and mouse bindings and the mouse settings of the launcher's Controls page
+// (launcher/uncharted_launcher.py build_controls), in the same input.ini (BB_INPUT_CONFIG, read by src/runtime_pad.c
+// load_input). A change is written at once and the game takes the file in again before its next pad read
+// (runtime_input_reload): it works straight away. The file's first line says the in-game menu wrote it, and the launcher
+// takes those settings over at its next start (import_game_controls). Opened also by the "Keyboard / Mouse" row of the
+// games' Options > Controls (antikmewzik's, runtime_exit_menu.c). Guarded by imgui_mutex (the capture: the window thread).
+
+// The actions in the launcher's order (BUTTON_ACTIONS, STICK_ACTIONS) with their default keys ("A|B": two).
+struct KeyAction {
+    const char* name;
+    const char* title;
+    const char* keys;
+};
+constexpr KeyAction KeyActions[] = {
+    {"cross", N_("Cross ✕"), "Space"},
+    {"circle", N_("Circle ○"), "C"},
+    {"square", N_("Square □"), "F"},
+    {"triangle", N_("Triangle △"), "E"},
+    {"l1", "L1", "Q"},
+    {"r1", "R1", "G"},
+    {"l2", N_("L2 (aim)"), "Mouse Right"},
+    {"r2", N_("R2 (fire)"), "Mouse Left"},
+    {"l3", "L3", "Left Shift"},
+    {"r3", "R3", "V"},
+    {"options", N_("Options"), "Escape|Return"},
+    {"touchpad", N_("Touchpad"), "Tab"},
+    {"up", N_("D-pad up"), "Up"},
+    {"down", N_("D-pad down"), "Down"},
+    {"left", N_("D-pad left"), "Left|Wheel Up"},
+    {"right", N_("D-pad right"), "Right|Wheel Down"},
+    {"ls_up", N_("Move forward"), "W"},
+    {"ls_down", N_("Move back"), "S"},
+    {"ls_left", N_("Move left"), "A"},
+    {"ls_right", N_("Move right"), "D"},
+    {"rs_up", N_("Look up"), "I"},
+    {"rs_down", N_("Look down"), "K"},
+    {"rs_left", N_("Look left"), "J"},
+    {"rs_right", N_("Look right"), "L"},
+    {"rotate_ccw", N_("Turn valve / wheel counter-clockwise (hold)"), "R"},
+    {"rotate_cw", N_("Turn valve / wheel clockwise (hold)"), "T"},
+    {"walk", N_("Walk (hold with the movement keys)"), "Left Ctrl"},
+};
+constexpr int KeyActionCount = int(sizeof(KeyActions) / sizeof(KeyActions[0]));
+constexpr const char* GameControlsHeader = "# Uncharted controls (written by the game's in-game menu, Controls page)";
+
+extern "C" void runtime_input_reload(void); // runtime_pad.c
+
+struct ControlsState {
+    bool loaded = false;
+    std::string path;                         // BB_INPUT_CONFIG ("": the game was not started by the launcher)
+    std::vector<std::string> lines;           // the file as read (other settings, the controller's, kept as they are)
+    std::string keys[KeyActionCount][2];
+    bool mouse_look = true, invert_y = false;
+    float sensitivity = 2.8f, aim = 0.6f, vertical = 1.0f, camera_vertical = 2.0f;
+    int walk_speed = 65;
+    int capture_action = -1, capture_slot = 0; // a binding waits for a key (the window thread takes it)
+    u64 capture_since_ms = 0;
+    std::string message;                      // the last change, or why it was not saved
+};
+ControlsState controls;
+std::atomic<bool> controls_tab_request{false}; // the next frame selects the Controls tab (OpenControls)
+
+void SplitKeys(const std::string& value, std::string out[2]) {
+    out[0].clear();
+    out[1].clear();
+    const size_t bar = value.find('|');
+    out[0] = value.substr(0, bar);
+    if (bar != std::string::npos) {
+        out[1] = value.substr(bar + 1);
+    }
+    for (int i = 0; i < 2; ++i) {
+        while (!out[i].empty() && out[i].back() == ' ') out[i].pop_back();
+        while (!out[i].empty() && out[i].front() == ' ') out[i].erase(0, 1);
+    }
+}
+
+void ControlsDefaults() {
+    for (int a = 0; a < KeyActionCount; ++a) {
+        SplitKeys(KeyActions[a].keys, controls.keys[a]);
+    }
+}
+
+// The file (or the defaults the game uses without one, as load_input).
+void ControlsLoad() {
+    controls = ControlsState{};
+    controls.loaded = true;
+    ControlsDefaults();
+    const char* path = std::getenv("BB_INPUT_CONFIG");
+    controls.path = path && path[0] ? path : "";
+    if (controls.path.empty()) {
+        return;
+    }
+    FILE* f = std::fopen(controls.path.c_str(), "rb");
+    if (!f) {
+        return;
+    }
+    char buffer[512];
+    while (std::fgets(buffer, sizeof(buffer), f)) {
+        std::string line(buffer);
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        controls.lines.push_back(line);
+        const size_t eq = line.find('=');
+        if (line.empty() || line[0] == '#' || eq == std::string::npos) {
+            continue;
+        }
+        const std::string key = line.substr(0, eq), value = line.substr(eq + 1);
+        if (key == "mouse_look") controls.mouse_look = std::atoi(value.c_str()) != 0;
+        else if (key == "mouse_invert_y") controls.invert_y = std::atoi(value.c_str()) != 0;
+        else if (key == "mouse_sensitivity") controls.sensitivity = float(std::atof(value.c_str()));
+        else if (key == "mouse_aim_sensitivity") controls.aim = float(std::atof(value.c_str()));
+        else if (key == "mouse_vertical") controls.vertical = float(std::atof(value.c_str()));
+        else if (key == "mouse_camera_vertical") controls.camera_vertical = float(std::atof(value.c_str()));
+        else if (key == "walk_speed") controls.walk_speed = std::clamp(std::atoi(value.c_str()), 50, 100);
+        else if (key.rfind("key.", 0) == 0) {
+            for (int a = 0; a < KeyActionCount; ++a) {
+                if (key.compare(4, std::string::npos, KeyActions[a].name) == 0) {
+                    SplitKeys(value, controls.keys[a]);
+                }
+            }
+        }
+    }
+    std::fclose(f);
+    // as the launcher writes them (its slider ranges)
+    controls.sensitivity = std::clamp(controls.sensitivity > 0.0f ? controls.sensitivity : 2.8f, 0.1f, 10.0f);
+    controls.aim = std::clamp(controls.aim > 0.0f ? controls.aim : 0.6f, 0.25f, 4.0f);
+    controls.vertical = std::clamp(controls.vertical > 0.0f ? controls.vertical : 1.0f, 0.25f, 4.0f);
+    controls.camera_vertical = std::clamp(controls.camera_vertical > 0.0f ? controls.camera_vertical : 2.0f, 0.25f, 8.0f);
+}
+
+// Writes the file (the lines it had, ours changed or added) and has the game read it again.
+void ControlsSave() {
+    if (controls.path.empty()) {
+        controls.message = T("The game was not started from the launcher (no input.ini): changes are not saved.");
+        return;
+    }
+    std::vector<std::pair<std::string, std::string>> values = {
+        {"mouse_look", controls.mouse_look ? "1" : "0"},
+        {"mouse_sensitivity", fmt::format("{:.2f}", controls.sensitivity)},
+        {"mouse_aim_sensitivity", fmt::format("{:.2f}", controls.aim)},
+        {"mouse_vertical", fmt::format("{:.2f}", controls.vertical)},
+        {"mouse_camera_vertical", fmt::format("{:.2f}", controls.camera_vertical)},
+        {"mouse_invert_y", controls.invert_y ? "1" : "0"},
+        {"walk_speed", std::to_string(controls.walk_speed)},
+    };
+    for (int a = 0; a < KeyActionCount; ++a) {
+        const std::string& k0 = controls.keys[a][0];
+        const std::string& k1 = controls.keys[a][1];
+        values.emplace_back(std::string("key.") + KeyActions[a].name,
+                            k0.empty() ? k1 : k1.empty() ? k0 : k0 + "|" + k1);
+    }
+    std::vector<bool> written(values.size(), false);
+    std::string text = std::string(GameControlsHeader) + "\n";
+    for (const std::string& line : controls.lines) {
+        if (!line.empty() && line[0] == '#') {
+            continue; // (the header: ours)
+        }
+        const size_t eq = line.find('=');
+        std::string out = line;
+        if (eq != std::string::npos) {
+            for (size_t i = 0; i < values.size(); ++i) {
+                if (line.compare(0, eq, values[i].first) == 0 && eq == values[i].first.size()) {
+                    out = values[i].first + "=" + values[i].second;
+                    written[i] = true;
+                }
+            }
+        }
+        text += out + "\n";
+    }
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (!written[i]) {
+            text += values[i].first + "=" + values[i].second + "\n";
+        }
+    }
+    // tmp + rename: the game and the launcher never read half a file
+    const std::string tmp = controls.path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    bool ok = f && std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    if (f) {
+        ok = std::fclose(f) == 0 && ok;
+    }
+#ifdef _WIN32
+    ok = ok && MoveFileExA(tmp.c_str(), controls.path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    ok = ok && std::rename(tmp.c_str(), controls.path.c_str()) == 0;
+#endif
+    if (!ok) {
+        std::remove(tmp.c_str());
+        controls.message = T("Could not write input.ini.");
+        return;
+    }
+    // the lines as now written, for the next change
+    controls.lines.clear();
+    size_t start = 0;
+    for (size_t end; (end = text.find('\n', start)) != std::string::npos; start = end + 1) {
+        controls.lines.push_back(text.substr(start, end - start));
+    }
+    runtime_input_reload();
+    std::printf("Overlay: controls saved to %s\n", controls.path.c_str());
+}
+
+// One key for one binding: the key `name` given to `action`'s `slot` is taken from any other action that had it (the
+// launcher's rule), and a lone second binding moves to the first place.
+void ControlsSetKey(int action, int slot, const std::string& name) {
+    if (!name.empty()) {
+        for (int a = 0; a < KeyActionCount; ++a) {
+            for (int i = 0; i < 2; ++i) {
+                if ((a != action || i != slot) && controls.keys[a][i] == name) {
+                    controls.keys[a][i].clear();
+                }
+            }
+            if (controls.keys[a][0].empty() && !controls.keys[a][1].empty()) {
+                controls.keys[a][0].swap(controls.keys[a][1]);
+            }
+        }
+    }
+    controls.keys[action][slot] = name;
+    if (controls.keys[action][0].empty() && !controls.keys[action][1].empty()) {
+        controls.keys[action][0].swap(controls.keys[action][1]);
+    }
+    controls.capture_action = -1;
+    controls.message = std::string(T(KeyActions[action].title)) + ": " + (name.empty() ? T("binding removed") : name);
+    ControlsSave();
+}
+
+// The name of a pressed key as input.ini has it (the launcher's names, which runtime_pad.c parse_bind reads): a character
+// key by the character the keyboard layout gives it ("Z" on the key labelled Z), any other key by its SDL name ("Left
+// Shift", "Keypad 8", "F5"); "" for keys that cannot be bound here.
+std::string KeyName(const SDL_KeyboardEvent& key) {
+    const char* layout = SDL_GetKeyName(key.key);
+    if (layout && layout[0] && !layout[1] && static_cast<unsigned char>(layout[0]) > ' ' &&
+        static_cast<unsigned char>(layout[0]) < 127) {
+        return std::string(1, char(std::toupper(static_cast<unsigned char>(layout[0]))));
+    }
+    const char* name = SDL_GetScancodeName(key.scancode);
+    return name && name[0] ? name : "";
+}
+
+// Window thread, while a binding waits for a key: the event is taken (true) as the binding, or as Esc to cancel.
+bool ControlsCaptureEvent(const SDL_Event& event) {
+    if (controls.capture_action < 0) {
+        return false;
+    }
+    const int action = controls.capture_action, slot = controls.capture_slot;
+    switch (event.type) {
+    case SDL_EVENT_KEY_DOWN:
+        if (event.key.repeat) {
+            return true;
+        }
+        if (event.key.key == SDLK_ESCAPE) {
+            controls.capture_action = -1;
+            controls.message = T("Cancelled.");
+        } else if (event.key.key == SDLK_INSERT) {
+            controls.message = T("Insert opens the in-game settings menu.");
+        } else if (event.key.scancode == SDL_SCANCODE_LALT) {
+            controls.message = T("Left Alt frees the mouse cursor while held.");
+        } else if (const std::string name = KeyName(event.key); !name.empty()) {
+            ControlsSetKey(action, slot, name);
+        }
+        return true;
+    case SDL_EVENT_KEY_UP:
+        // releases reach ImGui: a capture started from the keyboard (Enter/Space on a box) would leave that key held there,
+        // and the next press of it would do nothing. A release does nothing in ImGui on its own.
+        return false;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: {
+        // (the click that started the capture is over by then: ImGui buttons act on the release; a short grace anyway)
+        if (SDL_GetTicks() - controls.capture_since_ms < 150) {
+            return true;
+        }
+        const char* name = event.button.button == SDL_BUTTON_LEFT     ? "Mouse Left"
+                           : event.button.button == SDL_BUTTON_RIGHT  ? "Mouse Right"
+                           : event.button.button == SDL_BUTTON_MIDDLE ? "Mouse Middle"
+                           : event.button.button == SDL_BUTTON_X1     ? "Mouse 4"
+                           : event.button.button == SDL_BUTTON_X2     ? "Mouse 5"
+                                                                      : nullptr;
+        if (name) {
+            ControlsSetKey(action, slot, name);
+        }
+        return true;
+    }
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+        // the release of the press just bound (or of the click that started the capture) must not reach ImGui as a click
+        return true;
+    case SDL_EVENT_MOUSE_WHEEL:
+        if (event.wheel.y != 0.0f) {
+            ControlsSetKey(action, slot, event.wheel.y > 0.0f ? "Wheel Up" : "Wheel Down");
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+
+void ControlsPage() {
+    if (!controls.loaded) {
+        ControlsLoad();
+    }
+    TextGrey(T("Keyboard and mouse: the same settings as the launcher's Controls page, saved in input.ini. Changes "
+               "work at once; the launcher takes them over the next time it starts."));
+    if (controls.path.empty()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s",
+                           T("The game was not started from the launcher (no input.ini): changes are not saved."));
+    }
+
+    ImGui::SeparatorText(T("Mouse"));
+    bool changed = false;
+    changed |= ImGui::Checkbox(TI("Look around with the mouse"), &controls.mouse_look);
+    Hint(T("The cursor stays in the game window; hold Left Alt (or switch windows) to free it."));
+    const ImGuiSliderFlags log = ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp;
+    // The sliders turn the camera at once (runtime_mouse_set) and are written when let go.
+    if (ImGui::SliderFloat(TI("Mouse sensitivity"), &controls.sensitivity, 0.1f, 10.0f, "%.2f", log)) {
+        runtime_mouse_set(controls.sensitivity, 0.0f, 0.0f);
+    }
+    changed |= ImGui::IsItemDeactivatedAfterEdit();
+    if (ImGui::SliderFloat(TI("Aiming sensitivity"), &controls.aim, 0.25f, 4.0f, "%.2f", log)) {
+        runtime_mouse_set(0.0f, controls.aim, 0.0f);
+    }
+    changed |= ImGui::IsItemDeactivatedAfterEdit();
+    if (ImGui::SliderFloat(TI("Vertical sensitivity"), &controls.vertical, 0.25f, 4.0f, "%.2f", log)) {
+        runtime_mouse_set(0.0f, 0.0f, controls.vertical);
+    }
+    changed |= ImGui::IsItemDeactivatedAfterEdit();
+    if (ImGui::SliderFloat(TI("Camera up and down"), &controls.camera_vertical, 0.25f, 8.0f, "%.2f", log)) {
+        runtime_mouse_camera_vertical_set(controls.camera_vertical);
+    }
+    changed |= ImGui::IsItemDeactivatedAfterEdit();
+    Hint(T("Aiming: times the mouse sensitivity while aiming (1.00 the same as looking around). Vertical: "
+           "times it for up and down. Camera up and down: the normal camera's up and down only (it moves along "
+           "the game's arc, slower than sideways). Ctrl+click to type a value."));
+    changed |= ImGui::Checkbox(TI("Invert the mouse vertically"), &controls.invert_y);
+
+    ImGui::SeparatorText(T("Keyboard and mouse buttons"));
+    TextGrey(T("Click a box, then press a key or a mouse button (the wheel counts too); Esc cancels. "
+               "x removes a binding. Each action can have two."));
+    if (controls.capture_action >= 0 && !ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
+        controls.capture_action = -1; // (another window took the focus)
+    }
+    if (ImGui::BeginTable("##keys", 3, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
+        ImGui::TableSetupColumn("##action", ImGuiTableColumnFlags_WidthStretch, 1.6f);
+        ImGui::TableSetupColumn("##first", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        ImGui::TableSetupColumn("##second", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        const float clear_w = ImGui::GetFrameHeight();
+        for (int a = 0; a < KeyActionCount; ++a) {
+            ImGui::PushID(a);
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(T(KeyActions[a].title));
+            for (int slot = 0; slot < 2; ++slot) {
+                ImGui::TableNextColumn();
+                ImGui::PushID(slot);
+                const bool waiting = controls.capture_action == a && controls.capture_slot == slot;
+                const std::string& key = controls.keys[a][slot];
+                const float w = ImGui::GetContentRegionAvail().x - clear_w - ImGui::GetStyle().ItemSpacing.x;
+                if (waiting) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.65f, 0.25f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.06f, 0.03f, 1.0f));
+                }
+                const std::string text = waiting ? std::string(T("Press a key…")) : key.empty() ? std::string("—") : key;
+                if (ImGui::Button((text + "###bind").c_str(), ImVec2(std::max(w, 40.0f), 0.0f))) {
+                    controls.capture_action = a;
+                    controls.capture_slot = slot;
+                    controls.capture_since_ms = SDL_GetTicks();
+                    controls.message.clear();
+                }
+                if (waiting) {
+                    ImGui::PopStyleColor(2);
+                }
+                ImGui::SameLine();
+                ImGui::BeginDisabled(key.empty());
+                if (ImGui::Button("x###clear", ImVec2(clear_w, 0.0f))) {
+                    ControlsSetKey(a, slot, "");
+                }
+                ImGui::EndDisabled();
+                ImGui::PopID();
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    if (ImGui::Button(TI("Default keys"))) {
+        ControlsDefaults();
+        controls.capture_action = -1;
+        controls.message = T("Default keys");
+        changed = true;
+    }
+    if (!controls.message.empty()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", controls.message.c_str());
+    }
+    int walk = controls.walk_speed;
+    if (ImGui::SliderInt(TI("Walk speed"), &walk, 50, 100, "%d%%")) {
+        controls.walk_speed = walk;
+    }
+    changed |= ImGui::IsItemDeactivatedAfterEdit();
+    Hint(T("How far the walk key pushes the stick. Default is 65%; below about 55% the games do not move the "
+           "character."));
+    TextGrey(T("The controller's buttons, vibration and the button pictures: in the launcher's Controls page."));
+    if (changed) {
+        ControlsSave();
+    }
 }
 
 void Menu() {
@@ -1234,25 +1639,7 @@ void Menu() {
            "input latency; menus and cutscene videos are not generated. The launcher's Frame rate "
            "limit counts generated frames."));
 
-    // The mouse: the sensitivities live in the runtime (runtime_pad.c); a change turns the next frame's motion.
-    ImGui::SeparatorText(T("Mouse"));
-    {
-        float look = 1.0f, aim = 1.0f, vertical = 1.0f;
-        runtime_mouse_get(&look, &aim, &vertical);
-        const ImGuiSliderFlags log = ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp;
-        if (ImGui::SliderFloat(TI("Mouse sensitivity"), &look, 0.1f, 10.0f, "%.2f", log)) {
-            runtime_mouse_set(look, 0.0f, 0.0f);
-        }
-        if (ImGui::SliderFloat(TI("Aiming sensitivity"), &aim, 0.25f, 4.0f, "%.2f", log)) {
-            runtime_mouse_set(0.0f, aim, 0.0f);
-        }
-        if (ImGui::SliderFloat(TI("Vertical sensitivity"), &vertical, 0.25f, 4.0f, "%.2f", log)) {
-            runtime_mouse_set(0.0f, 0.0f, vertical);
-        }
-        Hint(T("Aiming: times the mouse sensitivity while aiming (1.00 the same as looking around). Vertical: "
-               "times it for up and down. Ctrl+click to type a value."));
-    }
-
+    // The mouse's settings are on the Controls tab (saved in input.ini there).
     ImGui::SeparatorText(T("Other"));
     static const char* display_modes[] = {"Windowed", "Borderless (fullscreen)",
                                           "Exclusive fullscreen"};
@@ -1327,13 +1714,23 @@ void Menu() {
     }
     ImGui::EndTabItem();
     }
-    // Save slots: Uncharted 1, 2 and 3 (the collection's menu has no campaign save).
+    {
+        // the Controls tab: keyboard and mouse (also opened by the games' Options > Controls > Keyboard / Mouse)
+        const ImGuiTabItemFlags flags = controls_tab_request.exchange(false) ? ImGuiTabItemFlags_SetSelected : 0;
+        if (ImGui::BeginTabItem(TI("Controls"), nullptr, flags)) {
+            ControlsPage();
+            ImGui::EndTabItem();
+        } else if (controls.capture_action >= 0) {
+            controls.capture_action = -1;
+        }
+    }
+    // Checkpoints and Saves: Uncharted 1, 2 and 3 (the collection's menu has no campaign save).
     if (BbSaves::Game() && ImGui::BeginTabItem(TI("Checkpoints"))) {
         CheckpointsPage();
         ImGui::EndTabItem();
     }
-    if (BbSaves::Game() && ImGui::BeginTabItem(TI("Save slots"))) {
-        SaveSlotsPage();
+    if (BbSaves::Game() && ImGui::BeginTabItem(TI("Saves"))) {
+        SavesPage();
         ImGui::EndTabItem();
     }
     ImGui::EndTabBar();
@@ -1424,6 +1821,12 @@ void FpsCounter() {
     // 1%, MAX the slowest frame (5 seconds).
     ImGui::Text("%.0f FPS %.1fms  1%%L %.0f  MAX %.0fms", game_fps,
                 game_fps > 0.0f ? 1000.0f / game_fps : 0.0f, game_low_fps, game_worst_ms);
+    // Developer mode with Naughty Dog's debug text hidden (launcher, or F7 in play): "DEV MODE" on the top line,
+    // green like the game's own text, so it is still plain that the mode is on.
+    if (runtime_dev_text_shown() == 0) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.35f, 1.0f), " DEV MODE");
+    }
     // "DLSS 2288x960 Q  FG 2x 120": anti-aliasing, render size (Quality, Balanced,
     // Performance), and with frame generation adding frames (none in menus and movies) the
     // frames on screen.
@@ -1433,13 +1836,13 @@ void FpsCounter() {
     const char* latency = Vulkan::LowLatency::Name();
     const float shown_fps = frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f;
     if (s.frame_gen != BbSettings::FrameGenOff && shown_fps > game_fps * 1.2f) {
-        ImGui::TextColored(second_line, "%s %s  FG %dx %.0f%s%s", UpscalerShortName(s.upscaler),
+        ImGui::TextColored(second_line, "%s %s  FG %dx %.0f%s%s", CounterUpscalerName(s.upscaler),
                             ShortRenderText(),
                             s.frame_gen == BbSettings::FrameGenDlss ? s.frame_gen_multiplier.load()
                                                                     : 2,
                             shown_fps, latency ? "  " : "", latency ? latency : "");
     } else {
-        ImGui::TextColored(second_line, "%s %s%s%s", UpscalerShortName(s.upscaler), ShortRenderText(),
+        ImGui::TextColored(second_line, "%s %s%s%s", CounterUpscalerName(s.upscaler), ShortRenderText(),
                            latency ? "  " : "", latency ? latency : "");
     }
     // "RAM 6.1/32 GB  VRAM 7.4/16 GB": the game's memory and video memory, once a second.
@@ -1521,7 +1924,7 @@ constexpr int ToastIconSize = 256;
 
 // 8-bit RGB/RGBA PNG without interlacing (what the trophy packs hold) to RGBA.
 bool DecodePng(const std::vector<unsigned char>& png, std::vector<unsigned char>& rgba, int& width,
-               int& height) {
+               int& height, int max_width = ToastIconSize, int max_height = ToastIconSize) {
     static const unsigned char signature[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
     if (png.size() < 33 || std::memcmp(png.data(), signature, 8) != 0) {
         return false;
@@ -1552,8 +1955,8 @@ bool DecodePng(const std::vector<unsigned char>& png, std::vector<unsigned char>
         }
         at += 12 + length;
     }
-    if (color_type < 0 || width <= 0 || height <= 0 || width > ToastIconSize ||
-        height > ToastIconSize || idat.empty()) {
+    if (color_type < 0 || width <= 0 || height <= 0 || width > max_width ||
+        height > max_height || idat.empty()) {
         return false;
     }
     const int bpp = color_type == 6 ? 4 : 3;
@@ -1727,6 +2130,435 @@ void TrophyToast() {
     ImGui::PopStyleVar(4);
 }
 
+
+// ---- The game's save list (sceSaveDataDialog list mode, runtime_services.c) -----------------------------------
+// Ported from BilalReloaded's port (gow3_overlay.cpp ChoiceBox / HandleChoiceEvent, PR #349 by the-best-is-best;
+// GPL-2.0-or-later), with the mouse added: hover highlights an entry, a click picks it, the wheel scrolls, the right
+// button cancels; OK / Cancel / Delete buttons below. Keyboard: Up/Down (W/S), Enter or Space, Esc or Backspace,
+// Delete. Controller: D-pad, Cross (A), Circle (B), Triangle (Y). A delete takes a second press (Delete, Triangle or
+// the button) on the same entry. Guarded by imgui_mutex.
+constexpr int ChoicePictureW = 456, ChoicePictureH = 256; // a save picture (bbport_thumbnail.h); icon0.png is smaller
+std::string choice_title;
+std::vector<std::string> choice_items;
+std::vector<std::string> choice_sections; // a heading above an entry (empty = none)
+int choice_index = 0;
+std::atomic<int> choice_result{-1}; // -1 open, -2 cancelled, <= -3 delete -3 - index, else the chosen index
+int choice_deletable = -1, choice_delete_armed = -1; // entries from choice_deletable on can be deleted
+bool choice_scroll = false;                           // the selection moved by key: scroll it into view
+struct ChoicePicture {
+    std::vector<unsigned char> rgba; // decoded, waiting for the present thread to upload
+    int w = 0, h = 0;
+    bool shown = false; // the entry has a picture
+};
+std::vector<ChoicePicture> choice_pictures;
+std::vector<ImTextureData*> choice_textures; // kept and rewritten for later lists (never destroyed while running)
+bool choice_uploads = false;
+// The cursor moved since the list opened: until then ImGui's mouse position is an old one (or none) and a click
+// does not pick (it would take whatever entry was under the cursor of an earlier menu).
+bool choice_mouse_seen = false;
+
+void ChoiceClose(int result) {
+    choice_result = result;
+    choice_active = false;
+    choice_delete_armed = -1;
+    if (!menu_open) {
+        ImGui::GetIO().MouseDrawCursor = false;
+    }
+}
+
+// Present thread: the decoded pictures into their textures (one per entry, made on first use).
+void ChoiceUploadPictures() {
+    if (!choice_uploads) {
+        return;
+    }
+    choice_uploads = false;
+    if (choice_textures.size() < choice_pictures.size()) {
+        choice_textures.resize(choice_pictures.size(), nullptr);
+    }
+    for (size_t i = 0; i < choice_pictures.size(); ++i) {
+        ChoicePicture& p = choice_pictures[i];
+        if (p.rgba.empty()) {
+            continue;
+        }
+        ImTextureData*& tex = choice_textures[i];
+        const bool created = tex == nullptr;
+        if (created) {
+            tex = IM_NEW(ImTextureData)();
+            tex->Create(ImTextureFormat_RGBA32, ChoicePictureW, ChoicePictureH);
+            tex->UseColors = true;
+        }
+        std::memset(tex->Pixels, 0, size_t(ChoicePictureW) * ChoicePictureH * 4);
+        for (int y = 0; y < p.h; ++y) {
+            std::memcpy(tex->GetPixelsAt(0, y), &p.rgba[size_t(y) * p.w * 4], size_t(p.w) * 4);
+        }
+        if (created) {
+            ImGui::RegisterUserTexture(tex);
+        } else {
+            tex->UpdateRect = {0, 0, u16(ChoicePictureW), u16(ChoicePictureH)};
+            tex->Updates.push_back(tex->UpdateRect);
+            tex->Status = ImTextureStatus_WantUpdates;
+        }
+        p.rgba.clear();
+        p.rgba.shrink_to_fit();
+    }
+}
+
+// The entry's label (translated when the list opens, ChoiceTranslate).
+const char* ChoiceLabel(const std::string& item) {
+    return item.c_str();
+}
+// The runtime's texts in the list (runtime_services.c, in English there): the headings, translated where shown (T
+// leaves any other text, the game's own, as it is).
+[[maybe_unused]] static const char* const ChoiceRuntimeTexts[] = {N_("Load game"), N_("Save game"),
+                                                                  N_("Where to save"), N_("Undo")};
+// An entry's name line from the runtime (its first line): "New save", "Game 2", "Game 2 - the one you are playing";
+// the game's own lines after it stay as they are.
+std::string ChoiceTranslate(const std::string& item) {
+    const size_t end = item.find('\n');
+    const std::string first = item.substr(0, end), rest = end == std::string::npos ? std::string() : item.substr(end);
+    static const std::string playing = " - the one you are playing";
+    if (first == "New save") {
+        return T("New save") + rest;
+    }
+    if (first.rfind("Game ", 0) == 0) {
+        const bool in_play = first.size() > playing.size() &&
+                             first.compare(first.size() - playing.size(), playing.size(), playing) == 0;
+        const std::string number = first.substr(5, first.size() - 5 - (in_play ? playing.size() : 0));
+        if (!number.empty() && number.find_first_not_of("0123456789") == std::string::npos) {
+            return fmt::format(fmt::runtime(in_play ? T("Game {} - the one you are playing") : T("Game {}")),
+                               number) +
+                   rest;
+        }
+    }
+    return item;
+}
+
+void ChoiceDeletePress() {
+    const int count = int(choice_items.size());
+    if (choice_deletable < 0 || choice_index < choice_deletable || choice_index >= count) {
+        return;
+    }
+    if (choice_delete_armed != choice_index) {
+        choice_delete_armed = choice_index;
+        return;
+    }
+    ChoiceClose(-3 - choice_index);
+}
+
+void ChoiceBox() {
+    ChoiceUploadPictures();
+    ImGuiIO& io = ImGui::GetIO();
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const float s = base_scale;
+    ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x * 0.5f,
+                                   viewport->WorkPos.y + viewport->WorkSize.y * 0.5f),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    // As wide as its cards and help lines (UI scale: the same look at every resolution and on an ultrawide; a share of
+    // the screen's width left room to the right of the cards there).
+    ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(560.0f * s, viewport->WorkSize.x * 0.9f), 0.0f),
+                                        ImVec2(viewport->WorkSize.x * 0.8f, viewport->WorkSize.y * 0.8f));
+    ImGui::SetNextWindowBgAlpha(0.96f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f * s, 14.0f * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f * s);
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.55f, 0.45f, 0.28f, 0.9f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.09f, 0.08f, 0.07f, 1.0f));
+    ImGui::Begin("##save_list", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoNav |
+                     ImGuiWindowFlags_NoSavedSettings);
+    ImGui::SetWindowFontScale(1.3f);
+    ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.50f, 1.0f), "%s", T(choice_title.c_str()));
+    ImGui::SetWindowFontScale(1.0f);
+    ImGui::Dummy(ImVec2(0.0f, 2.0f * s));
+    const int count = int(choice_items.size());
+    bool pictures = false;
+    for (int i = 0; i < count && i < int(choice_pictures.size()); ++i) {
+        pictures = pictures || (choice_pictures[i].shown && i < int(choice_textures.size()) && choice_textures[i]);
+    }
+    const ImVec2 picture_size(228.0f * s, 128.0f * s);
+    // The entries scroll in a child of their own height (up to what fits): the help below stays on screen.
+    const ImGuiStyle& style = ImGui::GetStyle();
+    float rows_height = 0.0f;
+    for (size_t i = 0; i < choice_items.size(); ++i) {
+        const std::string& item = choice_items[i];
+        const float lines = float(1 + std::count(item.begin(), item.end(), '\n'));
+        rows_height += std::max(pictures ? picture_size.y : 0.0f, lines * ImGui::GetTextLineHeight()) +
+                       style.ItemSpacing.y;
+        if (i < choice_sections.size() && !choice_sections[i].empty()) {
+            rows_height += ImGui::GetTextLineHeightWithSpacing() + style.ItemSpacing.y;
+        }
+    }
+    const float footer_height = ImGui::GetFrameHeightWithSpacing() + ImGui::GetTextLineHeightWithSpacing() * 3.0f +
+                                style.ItemSpacing.y * 3.0f;
+    const float title_height = ImGui::GetCursorPosY();
+    const float room = viewport->WorkSize.y * 0.8f - title_height - footer_height - style.WindowPadding.y * 2.0f;
+    // The rows' own padding keeps every card's frame inside the scrolled area (drawn outside an entry, the selected
+    // frame was cut off at the edges and on the first and last rows).
+    const float card_pad = 8.0f * s, card_round = 6.0f * s;
+    rows_height += count * (card_pad * 2.0f + 4.0f * s) + card_pad * 2.0f;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(card_pad, card_pad));
+    ImGui::BeginChild("##save_list_rows",
+                      ImVec2(0.0f, std::max(pictures ? picture_size.y : ImGui::GetTextLineHeight(),
+                                            std::min(rows_height, room))),
+                      ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_AlwaysUseWindowPadding,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNav);
+    ImGui::PopStyleVar();
+    const bool mouse_moved = io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f;
+    int clicked = -1;
+    // Every entry is a card of the same width: the widest entry's, found on the frame before (cards that grow with
+    // their text looked ragged).
+    static float card_width = 0.0f;
+    float widest = 0.0f;
+    // ...and as wide as the help lines below (or the window's least width) when they are wider: the cards' right edge
+    // meets the window's. From the texts, not the window: cards sized by the window would hold it at that width.
+    {
+        float help = std::min(560.0f * s, viewport->WorkSize.x * 0.9f) - 2.0f * 18.0f * s;
+        for (const char* line : {"Up/Down or D-pad: choose   Enter or Cross (A): OK   Esc or Circle (B): cancel",
+                                 "Mouse: point to choose, click = OK, right button = cancel"}) {
+            help = std::max(help, ImGui::CalcTextSize(T(line)).x);
+        }
+        card_width = std::max(card_width, help - 2.0f * card_pad);
+    }
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    for (int i = 0; i < count; ++i) {
+        const bool selected = i == choice_index;
+        if (i < int(choice_sections.size()) && !choice_sections[i].empty()) {
+            if (i) {
+                ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
+            }
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.85f, 0.72f, 0.45f, 1.0f));
+            ImGui::SeparatorText(T(choice_sections[i].c_str()));
+            ImGui::PopStyleColor();
+        }
+        ImGui::PushID(i);
+        // The card's background goes behind its contents (channel 0), drawn once its size is known.
+        draw->ChannelsSplit(2);
+        draw->ChannelsSetCurrent(1);
+        const ImVec2 card_min = ImGui::GetCursorScreenPos();
+        ImGui::SetCursorScreenPos(ImVec2(card_min.x + card_pad, card_min.y + card_pad));
+        ImGui::BeginGroup();
+        ImTextureData* tex = i < int(choice_textures.size()) && i < int(choice_pictures.size()) &&
+                                     choice_pictures[i].shown
+                                 ? choice_textures[i]
+                                 : nullptr;
+        if (pictures) {
+            const ImVec2 at = ImGui::GetCursorScreenPos();
+            ImGui::Dummy(picture_size);
+            const ImVec2 box_max(at.x + picture_size.x, at.y + picture_size.y);
+            // a dark box behind every picture (a smaller icon sits centred in it; no picture: the box says so)
+            draw->AddRectFilled(at, box_max, IM_COL32(18, 16, 14, 255), 4.0f * s);
+            if (tex) {
+                const ChoicePicture& p = choice_pictures[i];
+                const float fit = std::min(picture_size.x / float(p.w), picture_size.y / float(p.h));
+                const ImVec2 size(float(p.w) * fit, float(p.h) * fit);
+                const ImVec2 min(at.x + (picture_size.x - size.x) * 0.5f, at.y + (picture_size.y - size.y) * 0.5f);
+                draw->AddImageRounded(tex->GetTexRef(), min, ImVec2(min.x + size.x, min.y + size.y), ImVec2(0.0f, 0.0f),
+                                      ImVec2(float(p.w) / ChoicePictureW, float(p.h) / ChoicePictureH),
+                                      IM_COL32_WHITE, 4.0f * s);
+            } else {
+                const char* none = T("No picture");
+                const ImVec2 text = ImGui::CalcTextSize(none);
+                draw->AddText(ImVec2(at.x + (picture_size.x - text.x) * 0.5f, at.y + (picture_size.y - text.y) * 0.5f),
+                              IM_COL32(110, 104, 96, 255), none);
+            }
+            draw->AddRect(at, box_max, IM_COL32(70, 62, 50, 255), 4.0f * s, 0, 1.0f * s);
+            ImGui::SameLine(0.0f, 12.0f * s);
+        }
+        // The first line is the entry's name (bright, gold when selected), the lines after it its details (dimmer).
+        {
+            const std::string label = ChoiceLabel(choice_items[i]);
+            const size_t cut = label.find('\n');
+            ImGui::BeginGroup();
+            ImGui::TextColored(selected ? ImVec4(1.0f, 0.9f, 0.55f, 1.0f) : ImVec4(1.0f, 1.0f, 1.0f, 1.0f), "%s %s",
+                               selected ? ">" : " ", T(label.substr(0, cut).c_str()));
+            if (cut != std::string::npos) {
+                // in line with the name (the group starts beside the picture, so no Indent)
+                std::string details = "  " + label.substr(cut + 1);
+                for (size_t at = details.find('\n'); at != std::string::npos; at = details.find('\n', at + 3)) {
+                    details.insert(at + 1, "  ");
+                }
+                ImGui::TextColored(selected ? ImVec4(0.92f, 0.85f, 0.65f, 1.0f) : ImVec4(0.72f, 0.72f, 0.72f, 1.0f),
+                                   "%s", details.c_str());
+            }
+            ImGui::EndGroup();
+        }
+        ImGui::EndGroup();
+        // The card: the contents plus its padding, as wide as the widest card; the hover and click below use it.
+        const ImVec2 content_max = ImGui::GetItemRectMax();
+        widest = std::max(widest, content_max.x - card_min.x + card_pad);
+        const ImVec2 card_max(card_min.x + std::max(card_width, content_max.x - card_min.x + card_pad),
+                              content_max.y + card_pad);
+        ImGui::SetCursorScreenPos(card_min);
+        ImGui::InvisibleButton("##card", ImVec2(card_max.x - card_min.x, card_max.y - card_min.y));
+        const bool card_hovered = ImGui::IsItemHovered();
+        draw->ChannelsSetCurrent(0);
+        const bool lit = selected || (choice_mouse_seen && card_hovered);
+        draw->AddRectFilled(card_min, card_max,
+                            selected ? IM_COL32(74, 60, 34, 235) : lit ? IM_COL32(50, 45, 38, 220)
+                                                                      : IM_COL32(38, 34, 30, 200),
+                            card_round);
+        if (selected) {
+            draw->AddRect(card_min, card_max, IM_COL32(255, 214, 120, 255), card_round, 0, 2.0f * s);
+        } else {
+            draw->AddRect(card_min, card_max, IM_COL32(64, 58, 50, 255), card_round, 0, 1.0f * s);
+        }
+        draw->ChannelsMerge();
+        ImGui::Dummy(ImVec2(0.0f, 4.0f * s)); // the gap to the next card
+        // The mouse: resting on an entry selects it (0.15 s: passing over entries on the way to the OK or Delete
+        // button below leaves the selection alone), a click picks it at once.
+        if (choice_mouse_seen && card_hovered) {
+            // (once per arrival: keys that move the selection while the mouse rests keep it)
+            static int hover_entry = -1;
+            static double hover_since = 0.0;
+            static bool hover_taken = false;
+            const double now = ImGui::GetTime();
+            if (hover_entry != i && mouse_moved) {
+                hover_entry = i;
+                hover_since = now;
+                hover_taken = false;
+            }
+            if (hover_entry == i && !hover_taken && now - hover_since >= 0.15) {
+                hover_taken = true;
+                if (choice_index != i) {
+                    choice_index = i;
+                    choice_delete_armed = -1;
+                }
+            }
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                clicked = i;
+            }
+        }
+        if (selected && choice_scroll) {
+            // the selected card into view (its middle)
+            ImGui::SetScrollFromPosY(0.5f * (card_min.y + card_max.y) - ImGui::GetWindowPos().y, 0.5f);
+            choice_scroll = false;
+        }
+        ImGui::PopID();
+    }
+    card_width = widest;
+    ImGui::EndChild();
+    ImGui::Dummy(ImVec2(0.0f, 2.0f * s));
+    const bool can_delete = choice_deletable >= 0 && choice_index >= choice_deletable && choice_index < count;
+    const ImVec2 button(110.0f * s, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4.0f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f * s, 5.0f * s));
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.42f, 0.18f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.68f, 0.53f, 0.24f, 1.0f));
+    bool ok = ImGui::Button(T("OK"), button);
+    ImGui::PopStyleColor(2);
+    ImGui::SameLine();
+    const bool cancel = ImGui::Button(T("Cancel"), button);
+    bool erase = false;
+    if (can_delete) {
+        ImGui::SameLine();
+        const bool armed = choice_delete_armed == choice_index;
+        if (armed) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.65f, 0.18f, 0.14f, 1.0f));
+        }
+        erase = ImGui::Button(armed ? T("Delete: press again") : T("Delete"), ImVec2(armed ? 0.0f : button.x, 0.0f));
+        if (armed) {
+            ImGui::PopStyleColor();
+        }
+    }
+    ImGui::PopStyleVar(2);
+    ImGui::Dummy(ImVec2(0.0f, 2.0f * s));
+    TextGrey(T("Up/Down or D-pad: choose   Enter or Cross (A): OK   Esc or Circle (B): cancel"));
+    TextGrey(T("Mouse: point to choose, click = OK, right button = cancel"));
+    if (choice_delete_armed >= 0 && choice_delete_armed == choice_index) {
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s",
+                           T("Press Delete or Triangle (Y) AGAIN to delete this save (it goes to savedata-deleted)"));
+    } else if (can_delete) {
+        ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.45f, 1.0f), "%s", T("Delete or Triangle (Y): delete this save"));
+    } else if (choice_deletable >= 0) {
+        TextGrey(T("Select a save, then Delete or Triangle (Y) to delete it"));
+    }
+    ImGui::End();
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(3);
+    if (clicked >= 0) {
+        choice_index = clicked;
+        ok = true;
+    }
+    if (erase) {
+        ChoiceDeletePress();
+    } else if (ok && count) {
+        ChoiceClose(choice_index);
+    } else if (cancel || ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+        ChoiceClose(-2);
+    }
+}
+
+// Window thread: keys and buttons move and confirm; the mouse goes to ImGui (ChoiceBox reads it). The rest stays
+// away from the game (held neutral by CapturesInput).
+bool HandleChoiceEvent(const SDL_Event& event) {
+    ImGuiIO& io = ImGui::GetIO();
+    int move = 0, finish = 0; // finish: 1 accept, 2 cancel
+    bool erase = false;
+    switch (event.type) {
+    case SDL_EVENT_KEY_DOWN: {
+        const SDL_Keycode key = event.key.key;
+        move = key == SDLK_UP || key == SDLK_W ? -1 : key == SDLK_DOWN || key == SDLK_S ? 1 : 0;
+        finish = key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_SPACE ? 1
+                 : key == SDLK_ESCAPE || key == SDLK_BACKSPACE                   ? 2
+                                                                                 : 0;
+        erase = key == SDLK_DELETE && !event.key.repeat;
+        if (event.key.repeat && finish) {
+            finish = 0; // a held Enter from the game's own menu does not answer the list
+        }
+        break;
+    }
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
+        const u8 button = event.gbutton.button;
+        move = button == SDL_GAMEPAD_BUTTON_DPAD_UP ? -1 : button == SDL_GAMEPAD_BUTTON_DPAD_DOWN ? 1 : 0;
+        finish = button == SDL_GAMEPAD_BUTTON_SOUTH ? 1 : button == SDL_GAMEPAD_BUTTON_EAST ? 2 : 0;
+        erase = button == SDL_GAMEPAD_BUTTON_NORTH;
+        break;
+    }
+    case SDL_EVENT_MOUSE_MOTION: {
+        const float density = PixelDensity(event.motion.windowID);
+        io.AddMousePosEvent(event.motion.x * density, event.motion.y * density);
+        choice_mouse_seen = true;
+        return true;
+    }
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP: {
+        const int button = event.button.button == SDL_BUTTON_LEFT    ? 0
+                           : event.button.button == SDL_BUTTON_RIGHT  ? 1
+                           : event.button.button == SDL_BUTTON_MIDDLE ? 2
+                                                                      : -1;
+        if (button >= 0) {
+            io.AddMouseButtonEvent(button, event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+        }
+        return true;
+    }
+    case SDL_EVENT_MOUSE_WHEEL:
+        io.AddMouseWheelEvent(event.wheel.x, event.wheel.y);
+        return true;
+    case SDL_EVENT_KEY_UP:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP:
+    case SDL_EVENT_TEXT_INPUT:
+        return true;
+    default:
+        return false;
+    }
+    const int count = int(choice_items.size());
+    if (move || finish) {
+        choice_delete_armed = -1;
+    }
+    if (move && count) {
+        choice_index = (choice_index + move + count) % count;
+        choice_scroll = true;
+    }
+    if (erase) {
+        ChoiceDeletePress();
+        return true;
+    }
+    if (finish) {
+        ChoiceClose(finish == 1 && count ? choice_index : -2);
+    }
+    return true;
+}
+
 } // namespace
 
 void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) {
@@ -1832,6 +2664,12 @@ bool HandleEvent(const SDL_Event& event) {
         // A mouse button bound as the menu key never reaches the game, before the menu exists too.
         return (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
                IsToggleButton(event.button.button);
+    }
+    if (choice_active && !menu_open) {
+        return HandleChoiceEvent(event);
+    }
+    if (menu_open && ControlsCaptureEvent(event)) {
+        return true;
     }
     ImGuiIO& io = ImGui::GetIO();
     const bool is_open = menu_open;
@@ -2000,9 +2838,22 @@ s64 NowMs() {
         .count();
 }
 
+// Step 1 has two parts on a full preparation: loading what the cache holds (phase 3), then building the listed
+// shaders from the game files (phase 1). The bar gives them 0-5 % and 5-15 % (PreparationFraction).
+static std::atomic<bool> prep_built{false};
+// Between compiling and saving the phase is 0 for a moment: that is not the end (the bar would show 100 % and, as it
+// never goes back, stay there while saving).
+static std::atomic<bool> prep_saving_seen{false};
+
 void SetShaderPreparation(int phase, u32 done, u32 total) {
     if (prep_phase.load(std::memory_order_relaxed) != phase) {
         prep_phase_start_ms.store(NowMs(), std::memory_order_relaxed);
+    }
+    if (phase == 1) {
+        prep_built.store(true, std::memory_order_relaxed);
+    }
+    if (phase == 4) {
+        prep_saving_seen.store(true, std::memory_order_relaxed);
     }
     prep_done.store(done, std::memory_order_relaxed);
     prep_total.store(total, std::memory_order_relaxed);
@@ -2032,6 +2883,7 @@ static std::string ScanEta(u32 done, u32 total) {
 }
 
 static const char* const ScanStep = N_("Step 1 of 2: finding the shaders in your game files (only this once)");
+static const char* const ScanStep3 = N_("Step 1 of 3: finding the shaders in your game files (only this once)");
 
 static std::atomic<bool> prep_rebuild{false};
 
@@ -2039,7 +2891,12 @@ void SetPreparationRebuild(bool on) {
     prep_rebuild.store(on, std::memory_order_release);
 }
 
+static std::atomic<float> prep_shown_fraction{0.0f}; // the bar's highest point on this page (PreparationFraction)
+
 void SetPreparationScreen(bool on) {
+    if (on) {
+        prep_shown_fraction.store(0.0f, std::memory_order_relaxed); // a new page starts its bar empty
+    }
     prep_screen.store(on, std::memory_order_release);
     runtime_freeze_guest(on ? 1 : 0); // the game's threads wait for the page (runtime.h; BB_PREP_FREEZE=0: they run)
 }
@@ -2061,19 +2918,44 @@ bool PreparationFinished() {
 // One bar for the whole preparation: step 1 (loading or building shaders) fills the first 15 %, step 2 (the driver
 // compiling pipelines, most of the time) the rest; between the steps it holds at 15 %.
 // Without a window (BB_PREPARE_ONLY) the cache is written before the process ends: saving (phase 4) is the last 15 %.
-static float PreparationFraction(int phase, u32 done, u32 total, bool finishing, bool between) {
-    static const bool saving = [] {
+// The page saves too on a full preparation in play (SetPreparationSaves): the same last 15 %.
+static std::atomic<bool> page_saves{false};
+
+void SetPreparationSaves(bool on) {
+    page_saves.store(on, std::memory_order_relaxed);
+}
+
+/// Preparation in 3 steps (the third saves what was prepared): without a window, or a full preparation on the page.
+/// The driver-rebuild page of a later launch saves nothing: 2 steps.
+static bool PreparationSavesStep() {
+    static const bool prepare_only = [] {
         const char* env = std::getenv("BB_PREPARE_ONLY");
         return env && env[0] == '1';
     }();
+    return prepare_only || page_saves.load(std::memory_order_relaxed);
+}
+
+// The bar never goes back while the page is up (a phase starting over would empty it: on an empty cache, step 1's
+// loading part filled 0-15 % in a moment and its building part began again at 0). prep_shown_fraction (declared
+// above SetPreparationScreen) is reset when the page opens.
+
+static float PreparationFraction(int phase, u32 done, u32 total, bool finishing, bool between) {
     const float step_part = total ? float(done) / float(total) : 0.0f;
-    const float compiled = saving ? 0.85f : 1.0f;
-    return phase == 4                 ? 0.85f + 0.15f * step_part
-           : finishing                ? 1.0f
-           : phase == 2               ? 0.15f + (compiled - 0.15f) * step_part
-           : phase == 1 || phase == 3 ? 0.15f * step_part
-           : between                  ? 0.15f
-                                      : 0.0f;
+    const bool full = PreparationSavesStep();
+    const float compiled = full ? 0.85f : 1.0f;
+    const float loaded = full ? 0.05f : 0.15f; // a full preparation builds after loading: 5-15 % for that
+    const bool saving_ahead = full && !prep_saving_seen.load(std::memory_order_relaxed);
+    const float fraction = phase == 4   ? 0.85f + 0.15f * step_part
+                           : finishing  ? (saving_ahead ? compiled : 1.0f)
+                           : phase == 2 ? 0.15f + (compiled - 0.15f) * step_part
+                           : phase == 3 ? loaded * step_part
+                           : phase == 1 ? (full ? 0.05f + 0.10f * step_part : 0.15f * step_part)
+                           : between    ? (full && !prep_built.load(std::memory_order_relaxed) ? loaded : 0.15f)
+                                        : 0.0f;
+    float shown = prep_shown_fraction.load(std::memory_order_relaxed);
+    while (fraction > shown && !prep_shown_fraction.compare_exchange_weak(shown, fraction)) {
+    }
+    return std::max(fraction, shown);
 }
 
 // "about 25 s left". Pipelines differ a lot in cost and finish in bursts on several threads, so the rate is taken over
@@ -2179,14 +3061,18 @@ void FullScreenPreparation() {
              1.15f, grey);
     ImGui::Dummy(ImVec2(0.0f, 28.0f * base_scale));
 
-    const char* step = phase == 3   ? T("Step 1 of 2: loading shaders")
-                       : phase == 1 ? T("Step 1 of 2: building shaders from your game files")
-                       : phase == 2 || between ? T("Step 2 of 2: compiling them for your graphics card")
-                       : finishing  ? T("Finishing...")
-                                    : T("Starting...");
+    const bool three = PreparationSavesStep();
+    const char* step = phase == 4 ? T("Step 3 of 3: saving the prepared shaders")
+                       : phase == 3 ? (three ? T("Step 1 of 3: loading shaders") : T("Step 1 of 2: loading shaders"))
+                       : phase == 1 ? (three ? T("Step 1 of 3: building shaders from your game files")
+                                             : T("Step 1 of 2: building shaders from your game files"))
+                       : phase == 2 || between ? (three ? T("Step 2 of 3: compiling them for your graphics card")
+                                                        : T("Step 2 of 2: compiling them for your graphics card"))
+                       : finishing ? T("Finishing...")
+                                   : T("Starting...");
     const u32 scan_of = scan_total.load(std::memory_order_acquire);
     const u32 scan_at = std::min(scan_done.load(std::memory_order_relaxed), scan_of);
-    centered(scan_of ? T(ScanStep) : step, 1.2f, white);
+    centered(scan_of ? (three ? T(ScanStep3) : T(ScanStep)) : step, 1.2f, white);
     ImGui::Dummy(ImVec2(0.0f, 10.0f * base_scale));
     const float bar_w = std::min(w * 0.55f, 900.0f * base_scale);
     ImGui::SetCursorPosX((w - bar_w) * 0.5f);
@@ -2217,8 +3103,9 @@ void FullScreenPreparation() {
 void PrintPreparationProgress() {
     if (const u32 total = scan_total.load(std::memory_order_acquire)) {
         const u32 done = std::min(scan_done.load(std::memory_order_relaxed), total);
-        std::printf("PREP %d %u %u 5|%s\n", int(100.0f * float(done) / float(total)), done, total,
-                    ScanEta(done, total).c_str());
+        // The 6th number: how many steps this preparation has (3 when it saves at the end, 2 when not).
+        std::printf("PREP %d %u %u 5 %d|%s\n", int(100.0f * float(done) / float(total)), done, total,
+                    PreparationSavesStep() ? 3 : 2, ScanEta(done, total).c_str());
         std::fflush(stdout);
         return;
     }
@@ -2232,9 +3119,9 @@ void PrintPreparationProgress() {
     const bool between = phase == 0 && had_step && !seen_step2;
     const int step = phase == 4 ? 4 : finishing ? 3 : phase == 2 || between ? 2 : had_step ? 1 : 0;
     const std::string eta = phase == 2 && total ? PreparationEta(done, total) : std::string{};
-    std::printf("PREP %d %u %u %d|%s\n",
+    std::printf("PREP %d %u %u %d %d|%s\n",
                 int(100.0f * PreparationFraction(phase, done, total, finishing, between)), done, total, step,
-                eta.c_str());
+                PreparationSavesStep() ? 3 : 2, eta.c_str());
     std::fflush(stdout);
 }
 
@@ -2288,7 +3175,7 @@ void ShaderPreparation() {
 }
 
 bool Visible() {
-    return initialized && (menu_open || text_entry_active || hint_show || BbSettings::Get().show_fps ||
+    return initialized && (menu_open || text_entry_active || hint_show || choice_active || BbSettings::Get().show_fps ||
                            toast_busy || prep_phase.load(std::memory_order_relaxed) != 0 ||
                            scan_total.load(std::memory_order_relaxed) != 0 ||
                            prep_screen.load(std::memory_order_relaxed));
@@ -2302,9 +3189,80 @@ void NotifyTrophy(int grade, std::string game, std::string name, std::vector<uns
     }
 }
 
+void OpenControls() {
+    std::scoped_lock lock{imgui_mutex};
+    if (!initialized) {
+        return;
+    }
+    controls_tab_request = true;
+    SetOpen(true);
+}
+
+bool DrawsCursor() {
+    return initialized && (menu_open || choice_active);
+}
+
 bool CapturesInput() {
     // the preparation page covers the game: its input is held so the title screen cannot be passed unseen
-    return menu_open || text_entry_active || prep_screen.load(std::memory_order_relaxed);
+    return menu_open || text_entry_active || choice_active || prep_screen.load(std::memory_order_relaxed);
+}
+
+bool BeginChoice(const std::string& title, std::vector<std::string> items,
+                 std::vector<std::vector<unsigned char>> pngs, std::vector<std::string> sections, int focus,
+                 int deletable_from) {
+    sections.resize(items.size());
+    // The pictures are decoded on the caller's thread; the present thread uploads them.
+    std::vector<ChoicePicture> pictures(items.size());
+    for (size_t i = 0; i < items.size() && i < pngs.size(); ++i) {
+        ChoicePicture& p = pictures[i];
+        if (!pngs[i].empty() && DecodePng(pngs[i], p.rgba, p.w, p.h, ChoicePictureW, ChoicePictureH)) {
+            p.shown = true;
+        } else {
+            p.rgba.clear();
+        }
+    }
+    std::scoped_lock lock{imgui_mutex};
+    if (!initialized || items.empty()) {
+        return false;
+    }
+    choice_pictures = std::move(pictures);
+    choice_uploads = true;
+    choice_title = title;
+    choice_items = std::move(items);
+    for (std::string& item : choice_items) {
+        item = ChoiceTranslate(item);
+    }
+    choice_sections = std::move(sections);
+    const int count = int(choice_items.size());
+    choice_index = focus >= 0 && focus < count ? focus : 0;
+    choice_deletable = deletable_from >= 0 && deletable_from < count ? deletable_from : -1;
+    choice_delete_armed = -1;
+    choice_scroll = true;
+    choice_result = -1;
+    // A new list waits for the cursor to move before the mouse picks (ImGui's position is an old one).
+    if (!choice_active) {
+        choice_mouse_seen = false;
+        ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+        // ...and with no button held: a release that went to the game (the right button whose press closed the
+        // last list) would leave ImGui's button down, and the next click would not count as one.
+        for (int button = 0; button < 3; ++button) {
+            ImGui::GetIO().AddMouseButtonEvent(button, false);
+        }
+    }
+    choice_active = true;
+    ImGui::GetIO().MouseDrawCursor = true;
+    return true;
+}
+
+int PollChoice() {
+    return choice_result.load();
+}
+
+void CancelChoice() {
+    std::scoped_lock lock{imgui_mutex};
+    if (choice_active) {
+        ChoiceClose(-2);
+    }
 }
 
 void SetTextEntry(bool active, const std::string& prompt, const std::string& text) {
@@ -2404,6 +3362,9 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
                       ImVec2(a.x + ((b.x - a.x) - text.x) * 0.5f, a.y + ((b.y - a.y) - text.y) * 0.5f),
                       hot ? IM_COL32(255, 255, 255, 255) : IM_COL32(235, 210, 160, 255), label);
     }
+    if (choice_active && !menu_open) {
+        ChoiceBox();
+    }
     TrophyToast();
     ShaderPreparation();
     ImGui::Render();
@@ -2421,9 +3382,24 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
         .pColorAttachments = &attachment,
     });
     {
-        // Font atlas uploads submit to the graphics queue themselves.
+        // Texture uploads (new font glyphs, save pictures, trophy icons) submit to the graphics queue themselves and
+        // wait for it: the queue's own lock too, as the async submits and sparse binds take only that one
+        // (vk_scheduler.cpp). Without it an upload could run at the same moment as one of them and be lost: glyphs
+        // of the font, once drawn, stayed blank for the session (letters missing in the save list), a picture
+        // black. Same order as Scheduler::SubmitExecution (submit lock, then queue lock).
+        ImDrawData* draw_data = ImGui::GetDrawData();
+        bool uploads = false;
+        if (draw_data && draw_data->Textures) {
+            for (const ImTextureData* tex : *draw_data->Textures) {
+                uploads = uploads || tex->Status != ImTextureStatus_OK;
+            }
+        }
         std::scoped_lock submit_lock{Vulkan::Scheduler::submit_mutex};
-        ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmdbuf);
+        std::unique_lock<std::mutex> queue_lock;
+        if (uploads) {
+            queue_lock = std::unique_lock{Vulkan::g_graphics_queue_mutex};
+        }
+        ImGui_ImplVulkan_RenderDrawData(draw_data, cmdbuf);
     }
     cmdbuf.endRendering();
 }

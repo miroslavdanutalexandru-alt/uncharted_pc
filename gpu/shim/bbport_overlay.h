@@ -59,6 +59,9 @@ void SetPreparationScreen(bool on);
 /// The page shown on a later launch: the graphics driver compiles the shaders again (its own cache was reset, e.g.
 /// after a driver update), so the page says why instead of "this happens once".
 void SetPreparationRebuild(bool on);
+/// The page also saves the prepared shaders before the game goes on (a full preparation in play): the bar keeps its
+/// last 15 % for that step (phase 4), as without a window.
+void SetPreparationSaves(bool on);
 bool PreparationScreenActive();
 
 /// Preparation without a window (BB_PREPARE_ONLY, the launcher's Prepare shaders button): the warm-up thread marks
@@ -73,6 +76,10 @@ void NotifyTrophy(int grade, std::string game, std::string name, std::vector<uns
 
 /// The menu is open or a text entry is shown: the game's input is held neutral.
 bool CapturesInput();
+/// Any thread: opens the menu on its Controls tab (the games' Options > Controls > Keyboard / Mouse row).
+void OpenControls();
+/// ImGui draws its own cursor (the menu or the save list is open): the system cursor is hidden meanwhile (window.cpp).
+bool DrawsCursor();
 
 /// The game's Commandes menu opens the keyboard and mouse bindings window; ControlsChanged is true once after the file was written.
 void OpenControls();
@@ -86,5 +93,19 @@ void SetControlsHint(bool show, bool hot, float x, float y, float w, float h);
 /// Window thread: the game's text dialog (sceImeDialog). Shown as a box on screen until
 /// `active` is false; typing goes to the window (sdl_window), the box only displays it.
 void SetTextEntry(bool active, const std::string& prompt, const std::string& text);
+
+/// The game's save list (sceSaveDataDialog list mode; ported from BilalReloaded's port, PR #349 by
+/// the-best-is-best): `items` (lines split by a line break), each one's PNG picture (empty = none), the focused entry, and
+/// the first entry that can be deleted (-1 none). The game's thread; false when the overlay is not ready. While it
+/// is open the game gets no input. Keyboard, controller and mouse (hover highlights, click picks, wheel scrolls,
+/// right button cancels).
+/// `sections`: a heading above an entry (empty = none). An entry's first line is its name, drawn brighter.
+bool BeginChoice(const std::string& title, std::vector<std::string> items,
+                 std::vector<std::vector<unsigned char>> pngs, std::vector<std::string> sections, int focus,
+                 int deletable_from);
+/// -1 open, -2 cancelled, <= -3 delete entry -3 - n (the list closes), else the chosen entry (the list closes).
+int PollChoice();
+/// The game closed its dialog: the list goes.
+void CancelChoice();
 
 } // namespace BbOverlay

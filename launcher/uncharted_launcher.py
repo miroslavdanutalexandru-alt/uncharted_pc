@@ -36,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import trophies  # noqa: E402  (scripts/trophies.py: the games' trophy lists)
 import uncharted_i18n
 import uncharted_saves  # noqa: E402  (the Saves page: backups and the save editor)
+import fsr4_opt  # noqa: E402  (the opt-in FSR 4 download)
 
 DATA_DIR = Path(os.environ.get('BB_DATA_DIR', PORT_DIR))
 # expanduser, not Path.home(): started without USERPROFILE or HOME, the launcher still opens.
@@ -44,7 +45,7 @@ CONFIG_FILE = CONFIG_DIR / 'settings.json'
 NAME = 'Uncharted'
 AUTHOR = 'SuperMedo · fork by Mevlock'  # shown after 'by '
 # This build; GitHub release tags are v<VERSION> (their digits are compared).
-VERSION = '0.3.6.50'  # fork: upstream 0.3.6 + this fork's changes
+VERSION = '0.3.6.56'  # fork: upstream 0.3.6 + this fork's changes
 # Fork: updates come from this fork's own releases (the latest one; -pre tags are published as normal releases).
 RELEASES_API = 'https://api.github.com/repos/Mevlock/uncharted_pc-dev/releases/latest'
 RELEASES_PAGE = 'https://github.com/Mevlock/uncharted_pc-dev/releases/latest'
@@ -59,8 +60,8 @@ NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 # Naughty Dog's debug-menu switches the runtime keeps set (scripts/cheats.py KEEP; after BilalReloaded): the games
 # that have them.
-SWITCH_CHEATS = {'u2': ('noreload',), 'u3': ('noreload', 'onehit')}
-SWITCH_CHEAT_TITLES = {'noreload': 'No Reload', 'onehit': 'One-Hit Kills'}
+SWITCH_CHEATS = {'u1': ('noreload', 'onehit', 'grenades'), 'u2': ('noreload', 'onehit', 'grenades'), 'u3': ('noreload', 'onehit', 'grenades')}
+SWITCH_CHEAT_TITLES = {'noreload': 'No Reload', 'onehit': 'One-Hit Kills', 'grenades': 'Infinite Grenades'}
 GAMES = [
     ('u1', "Drake's Fortune", 'Uncharted 1 · 2007', 'eboot.bin'),
     ('u2', 'Among Thieves', 'Uncharted 2 · 2009', 'big2-ps4_Shipping.elf'),
@@ -83,7 +84,7 @@ FRAME_RATES = [('60', '60 FPS (as on PS4)'), ('120', '120 FPS'), ('144', '144 FP
 # 30 or 45 for a slower PC or a laptop on battery, 90 for a 90 Hz screen.
 # The game's idle job threads (BB_JOB_SLEEP): spinning keeps the camera smooth; sleeping saves CPU.
 JOB_THREADS = [('auto', 'Automatic (spin on CPUs with more than 8 threads)'), ('spin', 'Spin (smoothest camera)'),
-               ('sleep', 'Sleep (saves CPU, slight camera judder)')]
+               ('sleep', 'Sleep (saves CPU)')]
 FPS_LIMITS = [('0', 'Off (the frame rate above)'), ('30', '30 FPS'), ('45', '45 FPS'),
               ('60', '60 FPS'), ('90', '90 FPS'), ('120', '120 FPS'), ('144', '144 FPS')]
 # The games render 1920x1080; the window (or the screen in fullscreen) gets that image scaled
@@ -91,6 +92,7 @@ FPS_LIMITS = [('0', 'Off (the frame rate above)'), ('30', '30 FPS'), ('45', '45 
 # is sharper).
 WINDOW_SIZES = [('1280x720', '1280 × 720'), ('1600x900', '1600 × 900'),
                 ('1920x1080', "1920 × 1080 (the games' own)"), ('2560x1440', '2560 × 1440'),
+                ('1680x1050', '1680 × 1050 (16:10)'), ('1920x1200', '1920 × 1200 (16:10)'), ('2560x1600', '2560 × 1600 (16:10)'),
                 ('3840x2160', '3840 × 2160 (4K)'), ('2560x1080', '2560 × 1080 (21:9)'),
                 ('3440x1440', '3440 × 1440 (21:9)'), ('3840x1600', '3840 × 1600 (21:9)'),
                 ('5120x1440', '5120 × 1440 (32:9)')]
@@ -167,6 +169,7 @@ LOW_LATENCY = [('0', 'Off'), ('1', 'On'), ('2', 'On + boost (NVIDIA: GPU clocks 
 # The speaker layout the games are told (BB_SPEAKERS; from drakolordx7's upstream change, PR #392).
 SPEAKERS = [('auto', 'Automatic (the Windows speaker setup)'), ('2', 'Stereo'), ('6', '5.1 surround'),
             ('8', '7.1 surround')]
+XBOX_STYLES = [('antik', 'antikmewzik (hand-drawn, coloured halos)'), ('bilal', 'BilalReloaded (dark buttons, coloured letters)')]
 BUTTON_PROMPTS = [('auto', 'Automatic (follows the device you used last)'),
                   ('keyboard', 'Keyboard and mouse keys'), ('xbox', 'Xbox buttons'), ('nintendo', 'Nintendo buttons (B A Y X)'),
                   ('0', "PlayStation buttons (the game's own)")]
@@ -230,12 +233,13 @@ TK_KEYS = {'space': 'Space', 'Return': 'Return', 'Escape': 'Escape', 'Tab': 'Tab
 # Tk on Windows names numpad keys like the main ones ("8", "plus"), only the keycode tells them apart (#224).
 WIN_NUMPAD = {**{0x60 + n: f'Keypad {n}' for n in range(10)},
               0x6A: 'Keypad *', 0x6B: 'Keypad +', 0x6D: 'Keypad -', 0x6E: 'Keypad .', 0x6F: 'Keypad /'}
-MOUSE_SENS_MIN, MOUSE_SENS_MAX = 0.1, 10.0  # the Controls page slider (the game's default pace is 1)
+MOUSE_SENS_MIN, MOUSE_SENS_MAX = 0.1, 10.0  # the Controls page slider (default 1.0: the community build's mouse camera)
 # Times the sensitivity while aiming, and for up and down (1 = the same as looking / sideways).
 MOUSE_RATIO_MIN, MOUSE_RATIO_MAX = 0.25, 4.0
 # Controls page: the games' aim assist (the aim slows down on and follows the enemy under the reticle;
 # drakolordx7's community build, runtime_pad.c BB_AIM_ASSIST).
 AIM_ASSIST_CHOICES = [('on', "On (the game's own)"), ('off', 'Off')]
+CAMERA_VERTICAL_MAX = 8.0   # the normal camera's up / down (its arc is 1.3-5x slower than sideways)
 # Insert opens the in-game settings menu; Left Alt frees the mouse cursor.
 RESERVED_KEYS = {'Insert': 'Insert opens the in-game settings menu.',
                  'Alt_L': 'Left Alt frees the mouse cursor while held.'}
@@ -279,19 +283,20 @@ FIX_CHOICES = [('auto', 'Automatic'), ('on', 'On'), ('off', 'Off')]
 BACKUP_KEEP = [(n, n) for n in ('3', '5', '10', '20', '50')]
 
 APP_DEFAULTS = {'game_dir': '', 'game_dir_u1': '', 'game_dir_u2': '', 'game_dir_u3': '', 'user_dir': '', 'start': 'u1', 'language': '1', 'ui_language': '', 'player_name': '',
-                'fullscreen': False, 'present_mode': 'Mailbox', 'frame_rate': '60', 'fps_limit': '0', 'show_fps': False, 'bloom': True, 'depth_of_field': '1', 'skip_intro': False, 'job_threads': 'auto', 'unlock_chapters': False, 'unlock_rewards': False, 'prep_unknown_versions': False, 'skip_friends_notice': True, 'anisotropy': '0',
+                'fullscreen': False, 'pause_in_background': False, 'present_mode': 'Mailbox', 'frame_rate': '60', 'fps_limit': '0', 'show_fps': False, 'bloom': True, 'depth_of_field': '1', 'skip_intro': False, 'job_threads': 'auto', 'unlock_chapters': False, 'unlock_rewards': False, 'prep_unknown_versions': False, 'skip_friends_notice': True, 'anisotropy': '0', 'full_res_textures': False, 'hires_shadows': False,
                 'window_size': '1920x1080', 'render_resolution': '1080', 'ultrawide': 'auto', 'fov': '100', 'scaler': 'fsr1', 'sharpening': '500',
                 'anti_aliasing': 'off', 'dlss_model': 'default', 'aa_sharpness': '0.2', 'frame_generation': 'off', 'low_latency': '0',
                 'frame_gen_multiplier': '2', 'speakers': 'auto', 'extra_env': '', 'close_on_play': False,
                 'shader_preparation': 'before', 'preparation_speed': 'all',
                 'mouse_look': True, 'mouse_sensitivity': '1.0', 'mouse_invert_y': False,
-                'mouse_aim_sensitivity': '1.0', 'mouse_vertical': '1.0',
+                'mouse_aim_sensitivity': '1.0', 'mouse_vertical': '1.0', 'mouse_camera_vertical': '2.0',
                 'free_view_smoothing': False, 'key_icons': False, 'aim_assist': 'on',
-                'pad_invert_y': False, 'pad_background': False, 'pad_vibration': True, 'pad_vibration_strength': '100', 'walk_speed': '65', 'button_prompts': 'auto', 'key_bindings': {}, 'pad_bindings': {}, 'check_updates': True, 'notes_hide_after_update': False,
+                'pad_invert_y': False, 'pad_background': False, 'pad_vibration': True, 'pad_vibration_strength': '100', 'walk_speed': '65', 'button_prompts': 'auto', 'xbox_style': 'antik', 'key_bindings': {}, 'pad_bindings': {}, 'check_updates': True, 'notes_hide_after_update': False,
                 'auto_backup': True, 'backup_keep': '10', **{key: 'auto' for key in FIXES},
                 'trophy_game': 'u1', 'art_banner': '', 'art_u1': '', 'art_u2': '', 'art_u3': '', 'art_crops': {},
                 **{f'{game}_infinite_{cheat}': False for game, _t, _s, _e in GAMES for cheat in ('health', 'ammo')},
                 **{f'{game}_devmode': False for game, _t, _s, _e in GAMES},
+                **{f'{game}_devmode_text': True for game, _t, _s, _e in GAMES},
                 **{f'{game}_{cheat}': False for game, cheats in SWITCH_CHEATS.items() for cheat in cheats}}
 
 
@@ -494,14 +499,18 @@ def shader_cache_dirs(s, key):
 
 
 def shaders_prepared(s, key):
-    """True when the game left a marker for the current list (its size in it), False when not, None with no list."""
+    """True when the game left a marker for the current list (its size in it), False when not, None with no list.
+    The marker's line may go on after the size: AMD and Intel graphics write '<size> clip-jitter <version>' (the
+    upscaler jitter in the vertex shaders changes their pipelines). Comparing the whole line, the launcher said 'not
+    prepared yet' on those cards after every preparation while the game itself found the marker."""
     lists = shader_list(key)
     if not lists:
         return None
     stamp = str(lists[0].stat().st_size)
     for folder in shader_cache_dirs(s, key):
         try:
-            if (folder / f'prepared_{lists[0].stem}').read_text().split('\n')[0].strip() == stamp:
+            words = (folder / f'prepared_{lists[0].stem}').read_text().split('\n')[0].split()
+            if words and words[0] == stamp:
                 return True
         except OSError:
             pass
@@ -649,12 +658,12 @@ def mouse_sensitivity(s):
         return '1.00'
 
 
-def mouse_ratio(s, key):
+def mouse_ratio(s, key, top=MOUSE_RATIO_MAX):
     """A saved multiplier of the sensitivity (aiming, vertical) as the game reads it: in the slider's range."""
     try:
-        return f"{min(MOUSE_RATIO_MAX, max(MOUSE_RATIO_MIN, float(s.get(key)))):.2f}"
+        return f"{min(top, max(MOUSE_RATIO_MIN, float(s.get(key)))):.2f}"
     except (TypeError, ValueError):
-        return '1.00'
+        return f"{float(APP_DEFAULTS.get(key, '1.0')):.2f}"
 
 
 def vibration_strength(s):
@@ -833,6 +842,20 @@ def render_resolution(s):
     return sizes[0] if sizes else None
 
 
+FSR4_DIR = PORT_DIR / 'fsr4_shaders'
+
+
+def fsr4_tools():
+    """The folder with spirv-cross.exe and glslangValidator.exe: the package's bin, else (developers) MSYS2's
+    CLANG64 or the PATH. The Vulkan SDK's spirv-cross 1.4.341 cannot decompile the passes ('Cannot resolve
+    expression type'); the package ships MSYS2's."""
+    for folder in (PORT_DIR / 'bin', Path('C:/msys64/clang64/bin')):
+        if (folder / 'spirv-cross.exe').is_file() and (folder / 'glslangValidator.exe').is_file():
+            return folder
+    found = [shutil.which(name) for name in ('spirv-cross', 'glslangValidator')]
+    return Path(found[0]).parent if all(found) and Path(found[0]).parent == Path(found[1]).parent else None
+
+
 def fsr411_assets():
     """FSR 4.1.1 needs its model assets, built from AMD's DLL (docs/upscaler.md)."""
     return bool(os.environ.get('BB_FSR411_DIR')) or any(
@@ -863,6 +886,43 @@ def key_bindings(s):
     return keys
 
 
+# The first line of input.ini when the game's in-game menu wrote it (its Controls page, gpu/shim/bbport_overlay.cpp).
+GAME_CONTROLS_HEADER = "# Uncharted controls (written by the game's in-game menu, Controls page)"
+GAME_CONTROLS_VALUES = ('mouse_sensitivity', 'mouse_aim_sensitivity', 'mouse_vertical', 'mouse_camera_vertical', 'walk_speed')
+
+
+def import_game_controls(s):
+    """The in-game menu's Controls page writes input.ini itself (keys, mouse settings): those settings are taken into the
+    launcher's, so that the next write_input_ini keeps them. Returns the settings taken ([] when the launcher wrote the
+    file last)."""
+    try:
+        lines = input_ini_path().read_text(encoding='utf-8').splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    if not lines or lines[0].strip() != GAME_CONTROLS_HEADER:
+        return []
+    keys = dict(s.get('key_bindings') or {})
+    taken = []
+    for line in lines[1:]:
+        key, sep, value = line.partition('=')
+        key, value = key.strip(), value.strip()
+        if not sep:
+            continue
+        if key.startswith('key.') and key[4:] in DEFAULT_KEYS:
+            if value == DEFAULT_KEYS[key[4:]]:
+                keys.pop(key[4:], None)
+            else:
+                keys[key[4:]] = value
+        elif key in ('mouse_look', 'mouse_invert_y'):
+            s[key] = value == '1'
+            taken.append(key)
+        elif key in GAME_CONTROLS_VALUES:
+            s[key] = value
+            taken.append(key)
+    s['key_bindings'] = keys
+    return taken + ['key_bindings']
+
+
 def write_input_ini(s):
     """input.ini: the keyboard, mouse and controller bindings the game reads at start."""
     keys = key_bindings(s)
@@ -872,6 +932,7 @@ def write_input_ini(s):
              f"mouse_sensitivity={mouse_sensitivity(s)}",
              f"mouse_aim_sensitivity={mouse_ratio(s, 'mouse_aim_sensitivity')}",
              f"mouse_vertical={mouse_ratio(s, 'mouse_vertical')}",
+             f"mouse_camera_vertical={mouse_ratio(s, 'mouse_camera_vertical', CAMERA_VERTICAL_MAX)}",
              f"mouse_invert_y={1 if s.get('mouse_invert_y') else 0}",
              f"free_view_smoothing={1 if s.get('free_view_smoothing') else 0}",
              f"pad_invert_y={1 if s.get('pad_invert_y') else 0}",
@@ -917,6 +978,7 @@ def game_frame_cap(s):
 def game_environment(s, start=None):
     env = dict(os.environ)
     try:
+        import_game_controls(s)   # (the in-game menu changed them since: kept)
         env['BB_INPUT_CONFIG'] = str(write_input_ini(s))
     except OSError:
         pass
@@ -938,6 +1000,9 @@ def game_environment(s, start=None):
     if str(s['player_name']).strip():
         env['BB_USER_NAME'] = str(s['player_name']).strip()
     env['BB_FULLSCREEN'] = '1' if s['fullscreen'] else '0'
+    # The game stands still while its window is minimized or out of focus and opens its pause menu on return
+    # (an option, off by default).
+    env['BB_PAUSE_ON_FOCUS_LOST'] = '1' if s.get('pause_in_background') else '0'
     env['BB_PRESENT_MODE'] = s['present_mode']
     env['BB_VBLANK_HZ'] = str(s.get('frame_rate') or '60')
     cap = game_frame_cap(s)
@@ -969,6 +1034,10 @@ def game_environment(s, start=None):
     if job_threads != 'auto':
         env['BB_JOB_SLEEP'] = '0' if job_threads == 'spin' else '1'
     env['BB_ANISO'] = str(s.get('anisotropy') or '0')
+    if s.get('full_res_textures', False):
+        env['BB_FULL_RES_TEXTURES'] = '1'
+    if s.get('hires_shadows', False):
+        env['BB_HIRES_SHADOWS'] = '1'
     env['BB_FSR1'] = '1' if s.get('scaler', 'fsr1') == 'fsr1' else '0'
     sharpening = str(s.get('sharpening') or 'off')
     env['BB_RCAS'] = '0' if sharpening == 'off' else '1'
@@ -984,6 +1053,7 @@ def game_environment(s, start=None):
     if str(s.get('speakers') or 'auto') != 'auto':
         env['BB_SPEAKERS'] = str(s['speakers'])
     env['BB_BUTTON_PROMPTS'] = str(s.get('button_prompts') or 'auto')
+    env['BB_XBOX_STYLE'] = 'bilal' if s.get('xbox_style') == 'bilal' else 'antik'
     # The controller also while another window is in front (runtime_pad.c; keyboard and mouse never).
     if s.get('pad_background', False):
         env['BB_PAD_BACKGROUND'] = '1'
@@ -995,7 +1065,9 @@ def game_environment(s, start=None):
     env['BB_UI_LANGUAGE'] = uncharted_i18n.language_code(str(s.get('ui_language') or ''))
     env['BB_CHEATS'] = ','.join([f'{game}:{cheat}' for game, _t, _s, _e in GAMES for cheat in ('health', 'ammo')
                                  if s.get(f'{game}_infinite_{cheat}')] +
-                                [f'{game}:devmode' for game, _t, _s, _e in GAMES if s.get(f'{game}_devmode')] +
+                                # without its debug text: devmode_quiet (the same flags, the text block skipped)
+                                [f'{game}:devmode' + ('' if s.get(f'{game}_devmode_text', True) else '_quiet')
+                                 for game, _t, _s, _e in GAMES if s.get(f'{game}_devmode')] +
                                 [f'{game}:{cheat}' for game, cheats in SWITCH_CHEATS.items() for cheat in cheats
                                  if s.get(f'{game}_{cheat}')])
     # Developer mode also opens Naughty Dog's menus, which the games build but never open: F11 the Dev Menu, F8 the
@@ -1063,12 +1135,28 @@ TROPHY_COLORS = {'P': '#9fd0f5', 'G': GOLD, 'S': '#cfd3da', 'B': '#cf8548'}
 RUST, RUST_HI = GOLD, GOLD_HI
 
 
+def load_settings():
+    """The saved settings over the defaults. (Custom build: the mouse camera is the community build's, runtime_pad.c,
+    whose sensitivities keep their meaning; Mevlock's 0.3.6.51 rescaling of old settings, x2.8 look and x0.6 aim for
+    his new mouse look, is not applied. A missing 'mouse_camera_vertical' takes its default, 2.0.)"""
+    saved = load_json(CONFIG_FILE, {})
+    settings = {**APP_DEFAULTS, **saved}
+    if import_game_controls(settings):   # the in-game menu's Controls page changed them in the last game
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            write_atomic(CONFIG_FILE, json.dumps(settings, indent=2) + '\n')
+            write_input_ini(settings)   # (the launcher's again: the change is in its settings now)
+        except OSError:
+            pass
+    return settings
+
+
 class Launcher:
     def __init__(self, root, tk, ttk, filedialog, messagebox):
         global UI_LANGUAGE
         self.tk, self.ttk, self.filedialog, self.messagebox = tk, ttk, filedialog, messagebox
         self.root = root
-        self.app = {**APP_DEFAULTS, **load_json(CONFIG_FILE, {})}
+        self.app = load_settings()
         UI_LANGUAGE = uncharted_i18n.language_code(self.app.get('ui_language', ''))
         self.vars = {}
         self.process = self.job = None
@@ -1266,6 +1354,12 @@ class Launcher:
                 on_change()
         box.bind('<<ComboboxSelected>>', selected)
         var.trace_add('write', show)
+
+        def set_options(new_options):
+            values[:] = [v for v, _t in new_options]
+            box.configure(values=[_(t) for _v, t in new_options])
+            show()
+        box.set_options = set_options
         return box
 
     def next_row(self, parent):
@@ -1308,11 +1402,11 @@ class Launcher:
                 row=r + 1, column=1, sticky='w', pady=(3, 4))
         return widget
 
-    def check(self, parent, key, title, hint=None):
+    def check(self, parent, key, title, hint=None, indent=0):
         parent = self.target(parent)
         r = self.next_row(parent)
         line = self.tk.Frame(parent, bg=CARD)
-        line.grid(row=r, column=0, columnspan=2, sticky='w', pady=(7, 0))
+        line.grid(row=r, column=0, columnspan=2, sticky='w', pady=(7, 0), padx=(self.px(indent), 0))
         self.toggle(line, self.var(key)).pack(side='left')
         label = self.tk.Label(line, text=title, bg=CARD, fg=TEXT, font=self.font_ui, cursor='hand2')
         label.pack(side='left', padx=(self.px(12), 0))
@@ -1922,6 +2016,9 @@ class Launcher:
     def build_display(self):
         f = self.page('display', _('Display'), _('How the game window is shown.'))
         self.check(f, 'fullscreen', _('Fullscreen'), _('Alt+Enter switches between window and fullscreen while you play.'))
+        self.check(f, 'pause_in_background', _('Pause in the background'),
+                   _('The game stands still while its window is minimized or another window has the focus, and its '
+                     'pause menu opens when you come back to gameplay.'))
         self.row(f, _('Presentation'), self.choice(f, 'present_mode', PRESENT_MODES, 34),
                  _('Mailbox shows each frame as soon as it is ready without tearing; FIFO waits for the display.'))
         refresh = display_refresh_rate()
@@ -1935,8 +2032,8 @@ class Launcher:
                    'lowers the rate: a limit at or above what the frame rate (and frame generation) give '
                    'changes nothing. Lower it for a steadier picture on a slower PC or to save power.'))
         self.row(f, _('Idle game threads'), self.choice(f, 'job_threads', JOB_THREADS, 34),
-                 _('Spinning keeps the camera turn smooth but uses several CPU cores. Sleeping saves them '
-                   '(best for 4-8 thread CPUs) but the camera judders slightly when turning.'))
+                 _('Spinning keeps several CPU cores busy while the game waits for work. Sleeping saves them '
+                   '(best for 4-8 thread CPUs) and is just as smooth.'))
         self.section(f, _('Resolution'))
         self.row(f, _('Window size'), self.choice(f, 'window_size', WINDOW_SIZES, 34),
                  _('The window\'s size in windowed mode. With Render resolution at 1920 × 1080, a larger '
@@ -1966,6 +2063,13 @@ class Launcher:
         self.row(f, _('Texture filtering'), self.choice(f, 'anisotropy', ANISOTROPY, 34),
                  _('Anisotropic filtering: floors, roads and walls seen at a shallow angle stay sharp '
                    'into the distance. In Uncharted 3 with DLSS it makes the picture softer, so it is off by default.'))
+        self.check(f, 'full_res_textures', _('Full resolution textures'),
+                   _('Uncharted 2 and 3: every texture at its full size from the start, as the developers’ '
+                     'debug switch does, instead of the smaller versions the games stream in first: trees, leaves and far '
+                     'buildings stay sharp. Uses more video memory; about 1% slower. From BilalReloaded’s port.'))
+        self.check(f, 'hires_shadows', _('Hi-res lamp and flashlight shadows'),
+                   _('Uncharted 2 and 3: a bigger shadow map for lamps and the flashlight, sharper shadow '
+                     'edges (the developers’ debug switch). From BilalReloaded’s port.'))
         self.check(f, 'bloom', _('Bloom'),
                    _('The soft glow around bright lights and glints (all three games share the effect); '
                      'turn it off for a crisper, flatter picture.'))
@@ -1977,10 +2081,9 @@ class Launcher:
         self.row(f, _('Upscaling'), self.choice(f, 'scaler', SCALERS, 34),
                  _('FSR 1 keeps edges sharp when the image is enlarged; bilinear is softer.'))
         self.row(f, _('Sharpening'), self.choice(f, 'sharpening', SHARPENING, 34),
-                 _('AMD RCAS after FSR 1 (only while the image is enlarged).'))
+                 _('AMD RCAS on the final picture (after FSR 1 when the image is enlarged, also at native size).'))
         self.section(f, _('Anti-aliasing'))
-        modes = ANTI_ALIASING + ([FSR411] if fsr411_assets() else []) + ([XESS] if xess_available() else [])
-        self.row(f, _('Anti-aliasing'), self.choice(f, 'anti_aliasing', modes, 34),
+        self.aa_box = self.row(f, _('Anti-aliasing'), self.choice(f, 'anti_aliasing', self.aa_modes(), 34),
                  _('Temporal anti-aliasing with the games\' own motion vectors: smoother edges and less '
                    'shimmering than the games\' own. At Native render resolution DLSS is DLAA; with '
                    'Quality, Balanced or Performance DLSS or FSR also rebuilds the full size. DLSS needs '
@@ -1988,6 +2091,25 @@ class Launcher:
                    'first time FSR 4 starts (and after a graphics driver update) the game can pause for '
                    'about 10 seconds while the driver prepares it. Intel XeSS runs on any GPU (best on '
                    'Intel Arc).'))
+        # FSR 4 v07 is not part of the package: the player can download it (fsr4_opt.py).
+        card = self.target(f)
+        r = self.next_row(card)
+        self.ttk.Label(card, text=_('AMD FSR 4 files')).grid(row=r, column=0, sticky='nw', padx=(0, 24), pady=(9, 0))
+        holder = self.tk.Frame(card, bg=CARD)
+        holder.grid(row=r, column=1, sticky='w', pady=(5, 0))
+        self.fsr4_button = self.pill(holder, _('Download FSR 4 files'), self.download_fsr4)
+        self.fsr4_button.pack(side='left')
+        self.fsr4_status = self.tk.Label(holder, text='', bg=CARD, fg=TEXT, font=self.font_ui, justify='left')
+        self.fsr4_status.pack(side='left', padx=(12, 0))
+        self.ttk.Label(card, text=_(
+            'FSR 4 is not included with the port. The button downloads the FSR 4 files published by FireBurn/Q2RTX '
+            "on GitHub (about 33 MB) into the fsr4_shaders folder, then builds the port's faster versions of two "
+            'of their passes on this PC. The files come from that third party, not from this port, and AMD has '
+            'not licensed them for this use: download them only if you are fine with that. Nothing is downloaded '
+            'unless you press the button.'), style='Muted.TLabel', wraplength=self.px(560), justify='left').grid(
+            row=r + 1, column=1, sticky='w', pady=(3, 4))
+        self.fsr4_busy = False
+        self.refresh_fsr4()
         self.row(f, _('DLSS model'), self.choice(f, 'dlss_model', DLSS_MODELS, 34),
                  _('With NVIDIA DLSS: the AI model it uses. K is NVIDIA\'s choice for this (DLAA) mode; '
                    'L and M are the newer DLSS 4.5 models, made for heavier upscaling. Compare them '
@@ -2044,6 +2166,12 @@ class Launcher:
                         0.05, COLORS, self.px, self.font_ui_md, width=300, log=True, entry=True),
                  _('Times the sensitivity for moving the mouse up and down, looking and aiming: 1.00 is the '
                    'same as sideways.'))
+        self.row(f, _('Camera up and down'),
+                 Slider(self.tk, self.target(f), self.var('mouse_camera_vertical'), MOUSE_RATIO_MIN, CAMERA_VERTICAL_MAX,
+                        0.05, COLORS, self.px, self.font_ui_md, width=300, log=True, entry=True),
+                 _('Times the up and down speed of the normal camera only (not while aiming). That camera moves '
+                   'up and down along the game’s own arc, as with the right stick, which is slower than turning '
+                   'sideways; 2 to 4 brings it close. The in-game menu (Insert) changes it while you play.'))
         self.check(f, 'mouse_invert_y', _('Invert the mouse vertically'))
         self.check(f, 'free_view_smoothing', _('Smooth the free camera (game smoothing)'),
                    _('Uncharted 1: off by default, the walking camera follows the mouse at once. Turn it on for the '
@@ -2059,6 +2187,9 @@ class Launcher:
         self.check(f, 'key_icons', _('Uncharted 1: keys painted into the button pictures'),
                    _('The older Uncharted 1 key pictures: the buttons of the prompts become the keys and mouse '
                      'buttons set below. Leave it off with the pictures above.'))
+        self.row(f, _('Xbox button style'), self.choice(f, 'xbox_style', XBOX_STYLES, 40),
+                 _("With the key pictures above on: how the Xbox buttons look: antikmewzik's hand-drawn pictures with coloured halos, or "
+                   "BilalReloaded's dark buttons with coloured letters and a softer glow. Takes effect at the next start."))
 
         self.section(f, _('Keyboard and mouse buttons'))
         self.note(f, _('Click a box, then press a key or a mouse button (the wheel counts too). '
@@ -2231,6 +2362,15 @@ class Launcher:
     def captured_wheel(self, event):
         self.set_key(*self.capturing, 'Wheel Up' if event.delta > 0 else 'Wheel Down')
         return 'break'
+
+    def show_imported_controls(self):
+        """After game_environment took the in-game menu's controls in (import_game_controls): the Controls page shows
+        them, so a later collect() keeps them."""
+        for key in ('mouse_look', 'mouse_invert_y') + GAME_CONTROLS_VALUES:
+            if key in self.vars:
+                self.vars[key].set(self.app[key])
+        if getattr(self, 'key_buttons', None):
+            self.show_keys()
 
     def reset_keys(self):
         self.app['key_bindings'] = {}
@@ -2631,6 +2771,7 @@ class Launcher:
             for cheat in SWITCH_CHEATS.get(game, ()):
                 self.check(f, f'{game}_{cheat}', _(SWITCH_CHEAT_TITLES[cheat]))
             self.check(f, f'{game}_devmode', _("Developer mode: Naughty Dog's debug text; F11 Dev Menu, F8 Quick Menu"))
+            self.check(f, f'{game}_devmode_text', _('Show the debug text (FPS, timings, memory) in developer mode; F7 in play'), indent=40)
 
     def build_advanced(self):
         f = self.page('advanced', _('Advanced'), _('Maintenance and options for testing.'))
@@ -2890,6 +3031,49 @@ class Launcher:
             status = _('Connected · Vibration supported')
         self.controller_status.configure(text=status)
 
+    def aa_modes(self):
+        """The anti-aliasing choices: FSR 4 once its files are in fsr4_shaders (Display page download)."""
+        modes = [m for m in ANTI_ALIASING if m[0] != 'fsr4' or not fsr4_opt.missing(FSR4_DIR)]
+        return modes + ([FSR411] if fsr411_assets() else []) + ([XESS] if xess_available() else [])
+
+    def refresh_fsr4(self, text=None):
+        files, opt = fsr4_opt.missing(FSR4_DIR), fsr4_opt.opt_missing(FSR4_DIR)
+        if text is None:
+            text = (_('Installed') if not files and not opt else
+                    _('Downloaded; the faster passes are not built yet') if not files else
+                    _('Not installed') if len(files) == len(fsr4_opt.files()) else
+                    _('{} of {} files missing').format(len(files), len(fsr4_opt.files())))
+        self.fsr4_status.configure(text=text)
+        self.fsr4_button.configure(state='normal' if (files or opt) and not self.fsr4_busy else 'disabled')
+
+    def download_fsr4(self):
+        if self.fsr4_busy:
+            return
+        self.fsr4_busy = True
+        self.refresh_fsr4(_('Downloading…'))
+
+        def work():
+            error = None
+            try:
+                fsr4_opt.download(FSR4_DIR, lambda done, total: self.ui_calls.put(
+                    lambda: self.refresh_fsr4(_('Downloading… {} of {}').format(done, total))))
+                tools = fsr4_tools()
+                if not tools:
+                    raise OSError(_('spirv-cross.exe and glslangValidator.exe are missing from the bin folder'))
+                fsr4_opt.build_opt(FSR4_DIR, tools, lambda done, total: self.ui_calls.put(
+                    lambda: self.refresh_fsr4(_('Building the faster passes… {} of {}').format(done, total))))
+            except Exception as failure:  # any failure (a dropped connection is http.client.IncompleteRead): report, re-enable
+                error = failure
+
+            def done():
+                self.fsr4_busy = False
+                self.refresh_fsr4()
+                self.aa_box.set_options(self.aa_modes())
+                if error:
+                    self.messagebox.showerror('FSR 4', _('FSR 4 download failed: {}').format(error))
+            self.ui_calls.put(done)
+        threading.Thread(target=work, daemon=True).start()
+
     def update_prep_status(self):
         """The Shader preparation line for the selected game."""
         if not getattr(self, 'prep_status', None) or self.preparing:
@@ -2949,6 +3133,7 @@ class Launcher:
             except (OSError, uncharted_saves.SaveError) as error:
                 self.append(_('Automatic backup failed: {}').format(error) + '\n')
         env = game_environment(self.app)
+        self.show_imported_controls()
         if prepare:
             # No window and no game (BB_PREPARE_ONLY): the progress comes back as PREP lines for the bar.
             env['BB_PREPARE_ONLY'] = '1'
@@ -2980,6 +3165,7 @@ class Launcher:
                 log.close()  # the game has its own handle
         self.job = GameJob(self.process)
         self.entered, self.last_problem, self.stopping = False, '', False
+        self.prep_shown = False
         if not closing:
             self.reader = threading.Thread(target=self.read_output, args=(self.process,), daemon=True)
             self.reader.start()
@@ -3049,6 +3235,13 @@ class Launcher:
                     if prepared:
                         self.prep_bar.pack_forget()
                     self.refresh()
+                    if import_game_controls(self.app):   # changed in the game's menu: shown here, kept
+                        self.show_imported_controls()
+                        self.save_settings()
+                        try:
+                            write_input_ini(self.app)   # (the launcher's again: a change made here now is not taken back)
+                        except OSError:
+                            pass
                     self.detect_controller()
                     if prepared and code == 0 and not self.stopping:
                         self.status.configure(text=_('Shaders prepared.'), fg=GOLD)
@@ -3062,6 +3255,7 @@ class Launcher:
                         self.show('log')
                 elif item.startswith('PREP '):
                     self.show_preparation(item)
+                    self.prep_shown = True
                 else:
                     stripped = item.strip()
                     if stripped.startswith(('STOP:', 'ERROR', 'GPU crash: the', 'Fault:')) or \
@@ -3072,6 +3266,14 @@ class Launcher:
                     if 'Entering original x86-64 code' in item:
                         self.entered = True
                         self.status.configure(text=_('The game is running.'), fg=GOLD)
+                        # The preparation page closed before the game code starts: its last progress line (sent
+                        # 4 a second, so often short of 100 %) stood on the Shaders page all session ("Step 2 of
+                        # 2 ... 60 %" on an Intel laptop, 2026-11-09). The marker follows a moment later, behind
+                        # the game, so the page's end is what says the shaders are prepared.
+                        if getattr(self, 'prep_shown', False) and not self.preparing:
+                            self.prep_shown = False
+                            title = next(t for k, t, _s, _e in GAMES if k == self.app['start'])
+                            self.prep_status.configure(text=_('{}: shaders prepared.').format(title), fg=GOLD)
                     elif item.startswith('Switching to '):
                         self.status.configure(text=_('Starting the next game of the collection…'), fg=GOLD)
                     self.append(item)
@@ -3079,17 +3281,26 @@ class Launcher:
             pass
 
     def show_preparation(self, line):
-        """A 'PREP <percent> <done> <total> <step>|<time left>' line from the game into the bar and status."""
+        """A 'PREP <percent> <done> <total> <step> [<steps>]|<time left>' line from the game into the bar and status
+        (<steps>: 3 when the preparation saves at the end, 2 when not; older builds send none: 2)."""
         head, _bar, left = line.rstrip('\r\n').partition('|')
+        fields = head.split()[1:]
         try:
-            percent, done, total, step = (int(v) for v in head.split()[1:5])
+            percent, done, total, step = (int(v) for v in fields[:4])
+            three = len(fields) > 4 and int(fields[4]) == 3
         except ValueError:
             return
         self.prep_bar['value'] = percent
-        steps = {0: _('Starting…'), 1: _('Step 1 of 2: reading the shaders'),
-                 2: _('Step 2 of 2: compiling them for your graphics card'), 3: _('Finishing…'),
-                 4: _('Saving the prepared shaders'),
-                 5: _('Step 1 of 2: finding the shaders in your game files (only this once)')}
+        if three:
+            steps = {0: _('Starting…'), 1: _('Step 1 of 3: reading the shaders'),
+                     2: _('Step 2 of 3: compiling them for your graphics card'), 3: _('Finishing…'),
+                     4: _('Step 3 of 3: saving the prepared shaders'),
+                     5: _('Step 1 of 3: finding the shaders in your game files (only this once)')}
+        else:
+            steps = {0: _('Starting…'), 1: _('Step 1 of 2: reading the shaders'),
+                     2: _('Step 2 of 2: compiling them for your graphics card'), 3: _('Finishing…'),
+                     4: _('Saving the prepared shaders'),
+                     5: _('Step 1 of 2: finding the shaders in your game files (only this once)')}
         text = f'{steps.get(step, "")}   {percent} %'
         if step == 5 and total:
             text += f'   ({done / 1024:.1f} / {total / 1024:.1f} GB)'  # the scan counts MiB
@@ -3590,7 +3801,7 @@ def main():
         sys.exit(install_update(args[1], args[2]))
     if FROZEN and UPDATE_DIR not in PORT_DIR.parents:
         shutil.rmtree(UPDATE_DIR, ignore_errors=True)  # what a finished update left behind
-    settings = {**APP_DEFAULTS, **load_json(CONFIG_FILE, {})}
+    settings = load_settings()
     # The community build's shortcuts: Uncharted.exe --u1/--u2/--u3 (or --game u2) also starts that game
     # without the window.
     if '--play' not in args and any(arg.lstrip('/-').lower() in ('u1', 'u2', 'u3') for arg in args):

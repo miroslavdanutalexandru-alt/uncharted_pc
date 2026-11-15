@@ -6,6 +6,7 @@
  * Metadata lives beside the directory so the guest's own files are untouched. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "gpu/bbgpu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -346,6 +347,12 @@ static ABI int32_t save_terminate(void) {
 static int32_t last_user=1;
 void bbport_saves_apply_pending(void);
 void bbport_saves_closed(const char *host_dir);
+void bbport_saves_before_mount(const char *dir, int read_only);
+void bbport_saves_mounted(const char *dir, int read_only);
+/* A request from before the restart (a Load from the overlay's Saves page, Keep this progress), applied once before
+ * the game first looks at its saves: its first search (what Continue starts) or its first mount. */
+static pthread_once_t pending_once=PTHREAD_ONCE_INIT;
+static void apply_pending_once(void) { pthread_once(&pending_once,bbport_saves_apply_pending); }
 int runtime_savedata_dir(char *out, size_t size) { root(last_user,NULL,out,size); return 0; }
 int runtime_savedata_mounted(void) {
     pthread_mutex_lock(&lock);
@@ -354,17 +361,27 @@ int runtime_savedata_mounted(void) {
     pthread_mutex_unlock(&lock);
     return n;
 }
-/* Practice mode (checkpoint jumps, runtime_checkpoint.c): the campaign save of the running game (SAVEDATA0<game>0)
- * is the practice copy the overlay made before the first jump, for mounting and for deleting alike (a game deleting
- * its campaign save, on New Game say, must not delete the player's own). */
+/* Practice mode (checkpoint jumps, runtime_checkpoint.c): each campaign save of the running game (SAVEDATA0<game>0
+ * to 9) is the practice copy the overlay made before the first jump (BbSaves::StartPractice), for mounting and for
+ * deleting alike (a game deleting its campaign save, on New Game say, must not delete the player's own). Not only
+ * the first: a game playing on its second campaign save (0.3.6.52's Chapter Select made one; Continue picks the
+ * newest) wrote the jumps into the player's save there. The profile saves (SAVEDATA0<game>P, CC) stay as they are. */
+/* The running game (1-3) while practice mode is on, else 0. */
+static int practice_game(void) {
+    if (!runtime_checkpoint_practice()) return 0;
+    const char *exe=getenv("BB_EXE");
+    return !exe ? 0 : strstr(exe,"big3") ? 3 : strstr(exe,"big2") ? 2 : !strcmp(exe,"eboot.bin") ? 1 : 0;
+}
+/* SAVEDATA0<game>0 to 9: a campaign save of `game`. */
+static int campaign_name(const char *name, int game) {
+    char campaign[16];
+    snprintf(campaign,sizeof(campaign),"SAVEDATA0%d",game);
+    return game && strlen(name)==11 && !strncmp(name,campaign,10) && name[10]>='0' && name[10]<='9';
+}
 static void practice_redirect(const char *base, const char *name, char *host, size_t host_size, char *meta,
                               size_t meta_size) {
-    if (!runtime_checkpoint_practice()) return;
-    const char *exe=getenv("BB_EXE");
-    const int game=!exe ? 0 : strstr(exe,"big3") ? 3 : strstr(exe,"big2") ? 2 : !strcmp(exe,"eboot.bin") ? 1 : 0;
-    char campaign[16];
-    snprintf(campaign,sizeof(campaign),"SAVEDATA0%d0",game);
-    if (game && !strcmp(name,campaign)) {
+    const int game=practice_game();
+    if (campaign_name(name,game)) {
         snprintf(host,host_size,"%s.backups/u%d/practice/%s",base,game,name);
         snprintf(meta,meta_size,"%s.backups/u%d/practice/%s.sce_sys",base,game,name);
     }
@@ -372,10 +389,10 @@ static void practice_redirect(const char *base, const char *name, char *host, si
 static int32_t mount_impl(int32_t user, const char *title, const DirName *dir, uint32_t mode, MountResult *result) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     if (user<0) return ERR_INVALID_USER;
-    static pthread_once_t pending_once=PTHREAD_ONCE_INIT;
     last_user=user;
-    pthread_once(&pending_once,bbport_saves_apply_pending);
+    apply_pending_once();
     if (!dir || !result || !valid_name(dir->data,sizeof(dir->data))) return ERR_PARAMETER;
+    bbport_saves_before_mount(dir->data,(mode & MODE_RDONLY)!=0);   /* an Undo picked in the Load list, put back now */
     char base[600], host[640], meta[680];
     root(user,title,base,sizeof(base));
     snprintf(host,sizeof(host),"%s/%s",base,dir->data);
@@ -413,6 +430,8 @@ static int32_t mount_impl(int32_t user, const char *title, const DirName *dir, u
     pthread_mutex_unlock(&lock);
     printf("Runtime: save data '%s' mounted at %s (%s%s)\n",dir->data,result->point.data,
            exists ? "existing" : "created",(mode & MODE_RDONLY) ? ", read-only" : "");
+    /* Open now: a campaign save is the one the game plays on (a probe of a save that is not there changes nothing). */
+    bbport_saves_mounted(dir->data,(mode & MODE_RDONLY)!=0);
     return 0;
 }
 static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32_t mode, MountResult *result) {
@@ -437,13 +456,18 @@ static ABI int32_t save_umount(const MountPoint *point) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     pthread_mutex_lock(&lock);
     int slot=slot_of(point);
-    char host[700]="";
+    char host[700]="", picture[720]="";
     if (slot>=0) {
         if (trace_calls()) printf("Save trace: umount %s (%s)\n",point->data,slots[slot].host);
+        /* (BilalReloaded, PR #349 by the-best-is-best) a save the game wrote gets the last picture of the game in
+         * play as thumb.png beside its param, shown in the save list (bbport_thumbnail.cpp). */
+        if (slots[slot].writable) snprintf(picture,sizeof(picture),"%s/thumb.png",slots[slot].meta);
         runtime_file_unmount(point->data); slots[slot].used=slots[slot].writable=0;
         snprintf(host,sizeof(host),"%s",slots[slot].host);
     }
     pthread_mutex_unlock(&lock);
+    /* No picture for it (none of its game's play yet, or not saved by hand yet): it keeps the one it has. */
+    if (picture[0] && bbgpu_thumbnail_save(picture)) printf("Runtime: save picture written (%s)\n",picture);
     /* A save closed: its files with data are backed up (save auto-repair), and the overlay's story save
      * follows the game's campaign saves (bbport_saves.cpp). */
     if (slot>=0) save_backup(host);
@@ -529,6 +553,122 @@ int runtime_savedata_pick(int32_t user, const char *title, const char (*names)[3
     if (param_out) memcpy(param_out,&best_param,sizeof(best_param));
     return 1;
 }
+/* ---- The save list (runtime_services.c, the overlay's list for sceSaveDataDialog), ported from BilalReloaded's
+ * port (PR #349 by the-best-is-best; GPL-2.0-or-later): a save's host folders as the game would mount them (the
+ * practice copy in practice mode), its picture, its label, and a delete that moves it to a trash folder. ---- */
+static void list_paths(int32_t user, const char *title, const char *dir, char *base, size_t base_size, char host[640],
+                       char meta[680]) {
+    root(user,title,base,base_size);
+    snprintf(host,640,"%s/%s",base,dir);
+    snprintf(meta,680,"%s/%s.sce_sys",base,dir);
+    practice_redirect(base,dir,host,640,meta,680);
+}
+int runtime_savedata_exists(int32_t user, const char *title, const char *dir) {
+    if (!valid_name(dir,32)) return 0;
+    char base[600], host[640], meta[680];
+    list_paths(user,title,dir,base,sizeof(base),host,meta);
+    struct stat st;
+    return !stat(host,&st) && S_ISDIR(st.st_mode);
+}
+/* Host path of a save's picture: thumb.png (the game in play when it was written) when there is one, else the
+ * game's icon0.png; -1 when neither. */
+int runtime_savedata_icon(int32_t user, const char *title, const char *dir, char *out, size_t size) {
+    if (!valid_name(dir,32)) return -1;
+    char base[600], host[640], meta[680];
+    list_paths(user,title,dir,base,sizeof(base),host,meta);
+    struct stat st;
+    snprintf(out,size,"%s/thumb.png",meta);
+    if (!stat(out,&st) && st.st_size>0) return 0;
+    snprintf(out,size,"%s/icon0.png",meta);
+    return !stat(out,&st) && st.st_size>0 ? 0 : -1;
+}
+/* A param text field, at most `max` bytes, cut at a whole UTF-8 character (a cut inside one showed U+FFFD and
+ * swallowed the line break after it). Arabic titles come in presentation forms (U+FE70..U+FEFF, already in display
+ * order) with '_' for some spaces: those show as spaces. Trailing line breaks go. (the-best-is-best, PR #349) */
+static void list_text(char *out, size_t size, const char *field, size_t max) {
+    size_t n=strnlen(field,max);
+    if (n>=size) n=size-1;
+    if (n<strnlen(field,max+1)) {
+        size_t start=n;
+        while (start>0 && ((unsigned char)field[start-1]&0xc0)==0x80) --start;
+        if (start>0) {
+            const unsigned char lead=(unsigned char)field[start-1];
+            const size_t need=lead>=0xf0 ? 4 : lead>=0xe0 ? 3 : lead>=0xc0 ? 2 : 1;
+            if (n-(start-1)<need) n=start-1;
+        }
+    }
+    memcpy(out,field,n);
+    out[n]=0;
+    int arabic=0;
+    for (size_t i=0;i+1<n;++i)
+        if ((unsigned char)out[i]==0xef && (unsigned char)out[i+1]>=0xb9 && (unsigned char)out[i+1]<=0xbb) { arabic=1; break; }
+    if (arabic) for (size_t i=0;i<n;++i) if (out[i]=='_') out[i]=' ';
+    while (n && (out[n-1]=='\n' || out[n-1]=='\r' || out[n-1]==' ')) out[--n]=0;
+}
+/* Title, subtitle (chapter and progress), detail (play time, treasures) and the date on lines of their own. */
+void runtime_savedata_label(int32_t user, const char *title_in, const char *dir, char *out, size_t size) {
+    char base[600], host[640], meta[680];
+    Param p;
+    if (!valid_name(dir,32)) { snprintf(out,size,"?"); return; }
+    list_paths(user,title_in,dir,base,sizeof(base),host,meta);
+    if (read_param(meta,&p)) { snprintf(out,size,"%s",dir); return; }
+    time_t t=(time_t)p.mtime; struct tm tm;
+#ifdef _WIN32
+    localtime_s(&tm,&t);
+#else
+    localtime_r(&t,&tm);
+#endif
+    char when[32]; strftime(when,sizeof(when),"%Y-%m-%d %H:%M",&tm);
+    char title[128], subtitle[128], detail[320];
+    list_text(title,sizeof(title),p.title,127);
+    list_text(subtitle,sizeof(subtitle),p.subtitle,127);
+    list_text(detail,sizeof(detail),p.detail,1023);
+    snprintf(out,size,"%s\n%s%s%s%s%s",title[0] ? title : dir,subtitle,subtitle[0] ? "\n" : "",detail,
+             detail[0] ? "\n" : "",when);
+}
+/* Deleting a save from the save list: its folders (and its auto backup) move to
+ * <user dir>/savedata-deleted/<user>/<title>/<dir>-<time>, never removed, so a mistake can be undone by moving them
+ * back. 0 when moved; an open (mounted) save is refused. */
+int runtime_savedata_trash(int32_t user, const char *title, const char *dir) {
+    if (!valid_name(dir,32)) return -1;
+    char base[600], host[640], meta[680], backup[800], trash[760], to[840];
+    list_paths(user,title,dir,base,sizeof(base),host,meta);
+    {
+        const char *slash=strrchr(host,'/');
+        char hbase[700]; snprintf(hbase,sizeof(hbase),"%.*s",slash ? (int)(slash-host) : 0,host);
+        backup_path(hbase,dir,backup,sizeof(backup));
+    }
+    pthread_mutex_lock(&lock);
+    for (int i=0;i<SLOTS;++i)
+        if (slots[i].used && !strcmp(slots[i].host,host)) {
+            pthread_mutex_unlock(&lock);
+            printf("Runtime: save data '%s' is open: not deleted\n",dir);
+            return -1;
+        }
+    char stamp[32]; time_t now=time(NULL); struct tm tm;
+#ifdef _WIN32
+    localtime_s(&tm,&now);
+#else
+    localtime_r(&now,&tm);
+#endif
+    strftime(stamp,sizeof(stamp),"%Y%m%d-%H%M%S",&tm);
+    snprintf(trash,sizeof(trash),"%s/savedata-deleted/%d/%s/%s-%s",runtime_file_user_dir(),user,
+             title && *title ? title : title_id,dir,stamp);
+    struct stat st;
+    int r=stat(host,&st) || make_dirs(trash) ? -1 : 0;
+    if (!r) { snprintf(to,sizeof(to),"%s/%s",trash,dir); r=rename(host,to) ? -1 : 0; }
+    if (!r && !stat(meta,&st)) { snprintf(to,sizeof(to),"%s/%s.sce_sys",trash,dir); rename(meta,to); }
+    pthread_mutex_unlock(&lock);
+    if (!r) {
+        pthread_mutex_lock(&backup_lock);
+        if (!stat(backup,&st)) { snprintf(to,sizeof(to),"%s/backup",trash); rename(backup,to); }
+        pthread_mutex_unlock(&backup_lock);
+    }
+    printf("Runtime: save data '%s' %s %s\n",dir,r ? "could not be moved to" : "moved to",trash);
+    return r;
+}
+/* The overlay's Saves page (bbport_saves.cpp): a save of the running game deleted as from the save list. */
+int runtime_savedata_trash_save(const char *dir) { return runtime_savedata_trash(last_user,NULL,dir); }
 /* SQL-LIKE pattern: % any run, _ one character. */
 static int like(const char *s, const char *p) {
     if (!*p) return !*s;
@@ -547,21 +687,34 @@ static int compare(const void *a, const void *b) {
 static ABI int32_t save_search(const SearchCond *cond, SearchResult *result) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     if (!cond || !result) return ERR_PARAMETER;
+    if (cond->user>=0) last_user=cond->user;
+    apply_pending_once();
     char base[600];
     root(cond->user,cond->title ? cond->title->data : NULL,base,sizeof(base));
     Entry *entries=NULL; size_t count=0, capacity=0;
-    DIR *d=opendir(base);
-    for (struct dirent *e; d && (e=readdir(d));) {
-        size_t n=strlen(e->d_name);
-        if (e->d_name[0]=='.' || n>=32 || (n>8 && !strcmp(e->d_name+n-8,".sce_sys"))) continue;
-        if (cond->dir && cond->dir->data[0] && !like(e->d_name,cond->dir->data)) continue;
-        if (count==capacity) { capacity=capacity ? capacity*2 : 16; entries=realloc(entries,capacity*sizeof(*entries)); }
-        snprintf(entries[count].name,32,"%s",e->d_name);
-        char meta[680]; snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,e->d_name);
-        read_param(meta,&entries[count].param);
-        ++count;
+    /* Practice mode: the campaign saves are the practice copies, as for mounting and deleting (practice_redirect):
+     * the player's own are left out and the practice folder's listed, so a campaign save the game creates while
+     * practising (Chapter Select or New Game onto New save) is found right after, and one only in the player's
+     * folder is not offered for a mount that would not find it. */
+    const int game=practice_game();
+    char practice[640];
+    snprintf(practice,sizeof(practice),"%s.backups/u%d/practice",base,game);
+    for (int pass=0;pass<(game ? 2 : 1);++pass) {
+        const char *folder=pass ? practice : base;
+        DIR *d=opendir(folder);
+        for (struct dirent *e; d && (e=readdir(d));) {
+            size_t n=strlen(e->d_name);
+            if (e->d_name[0]=='.' || n>=32 || (n>8 && !strcmp(e->d_name+n-8,".sce_sys"))) continue;
+            if (game && campaign_name(e->d_name,game)!=pass) continue;
+            if (cond->dir && cond->dir->data[0] && !like(e->d_name,cond->dir->data)) continue;
+            if (count==capacity) { capacity=capacity ? capacity*2 : 16; entries=realloc(entries,capacity*sizeof(*entries)); }
+            snprintf(entries[count].name,32,"%s",e->d_name);
+            char meta[680]; snprintf(meta,sizeof(meta),"%s/%s.sce_sys",folder,e->d_name);
+            read_param(meta,&entries[count].param);
+            ++count;
+        }
+        if (d) closedir(d);
     }
-    if (d) closedir(d);
     sort_key=cond->key; sort_order=cond->order;
     if (count) qsort(entries,count,sizeof(*entries),compare);
     result->hits=(uint32_t)count;

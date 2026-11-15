@@ -1,6 +1,7 @@
 #include "bbport_write_log.h"
 // bbport: glue between the C loader and the vendored shadPS4 video core.
 #include "bbport_overlay.h"
+#include "bbport_thumbnail.h"
 #include "bbport_settings.h"
 #include "bbport_copy.h"
 #ifndef _WIN32
@@ -21,6 +22,9 @@
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include <cstring>
 #include <mutex>
+#include <map>
+#include <unordered_map>
+#include <fmt/format.h>
 #include <string>
 #include <chrono>
 #include <thread>
@@ -119,9 +123,16 @@ u64 MemoryManager::ClampRangeSize(VAddr virtual_addr, u64 size) {
 extern "C" bool BbEopTraceOn();
 extern "C" void BbEopTraceRead(u64 address, u64 size, const char* path);
 extern "C" void BbHleReadCheck(u64 address, u64 size, const char* what); // diagnosis, vk_rasterizer.cpp
+extern "C" bool BbHleReadWatchOn();
 static void CopySparseSerial(VAddr source, u8* dest, u64 size) {
-    BbHleReadCheck(source, size, "a guest memory copy");
-    if (BbEopTraceOn()) {
+    // perf11: both diagnoses are normally off but cost two calls into other files per copy (~8% of the ring
+    // collector's time in U3's crowd, which makes many small copies); their switches are read once here.
+    static const bool hle_check = BbHleReadWatchOn();
+    static const bool eop_trace = BbEopTraceOn();
+    if (hle_check) {
+        BbHleReadCheck(source, size, "a guest memory copy");
+    }
+    if (eop_trace) {
         BbEopTraceRead(source, size, "guest copy");
     }
     while (size) {
@@ -359,7 +370,69 @@ extern "C" uintptr_t bbgpu_resolve(const char* scoped_nid) {
     return 0;
 }
 
+#ifdef _WIN32
+extern "C" uintptr_t runtime_image_base(void); // probe.c
+// bbport diagnosis (perf12): BB_FAULT_RIPS=1 — the guest code that causes handled write faults: every 5 s the 25 image
+// offsets with the most fault time, each with the 1 MiB region it wrote most, its faults per second and the time they
+// stopped it.
+static void NoteFaultRip(void* ucontext, void* address, s64 us) {
+    struct Site {
+        u64 count = 0, us = 0;
+        std::map<u64, u64> regions;
+    };
+    static std::mutex mutex;
+    static std::unordered_map<u64, Site> sites;
+    static auto window = std::chrono::steady_clock::now();
+    const auto* context = static_cast<EXCEPTION_POINTERS*>(ucontext)->ContextRecord;
+    const uintptr_t base = runtime_image_base();
+    const u64 rip = context->Rip;
+    const u64 offset = base && rip >= base && rip - base < (1ull << 32) ? rip - base : rip | (1ull << 63);
+    std::scoped_lock lock{mutex};
+    Site& site = sites[offset];
+    ++site.count;
+    site.us += u64(std::max<s64>(us, 0));
+    ++site.regions[reinterpret_cast<uintptr_t>(address) >> 20];
+    const auto now = std::chrono::steady_clock::now();
+    if (now - window < std::chrono::seconds(5)) {
+        return;
+    }
+    window = now;
+    std::vector<std::pair<u64, const Site*>> order;
+    for (const auto& [where, s] : sites) {
+        order.emplace_back(where, &s);
+    }
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.second->us > b.second->us; });
+    std::string line;
+    for (size_t i = 0; i < order.size() && i < 25; ++i) {
+        const Site& s = *order[i].second;
+        const auto top = std::max_element(s.regions.begin(), s.regions.end(),
+                                          [](const auto& a, const auto& b) { return a.second < b.second; });
+        line += fmt::format(" {}{:#x}:{:.0f}/s,{:.1f}ms/s@{:#x}", order[i].first >> 63 ? "host:" : "",
+                            order[i].first & ~(1ull << 63), s.count / 5.0, s.us / 5000.0, top->first << 20);
+    }
+    std::printf("Fault sites (5 s, by time):%s\n", line.c_str());
+    sites.clear();
+}
+#endif
+
 extern "C" int bbgpu_handle_fault(void* ucontext, void* address) {
+#ifdef _WIN32
+    static const bool fault_rips = [] {
+        const char* env = std::getenv("BB_FAULT_RIPS");
+        return env && env[0] == '1';
+    }();
+    if (fault_rips) {
+        const auto start = std::chrono::steady_clock::now();
+        const bool handled = Core::Signals::Instance()->DispatchAccessViolation(ucontext, address);
+        if (handled) {
+            NoteFaultRip(ucontext, address,
+                         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                               start)
+                             .count());
+        }
+        return handled ? 1 : 0;
+    }
+#endif
     // bbport diagnosis: BB_FAULT_TIMES=1 — how long handled faults stop the faulting thread,
     // as a histogram every 5 s.
     static const bool fault_times = [] {
@@ -426,11 +499,15 @@ static void KernelServiceThread(std::stop_token stoken) {
         {
             std::unique_lock lock{m_asio_req};
             cv_asio_req.wait(lock, stoken, [] { return asio_requests != 0; });
+            // bbport (from iannitram/Uncharted-Universal #35, 6c42c4d6): the requests are taken here, before the
+            // timers run. Cleared after run() as before, a request (a timer armed) landing between run() returning
+            // and the clear was lost: its timer waited for the next request (U3's Load Game hung on a handheld).
+            // One that lands while run() works keeps the count above 0, and the loop runs again.
+            asio_requests = 0;
         }
         if (stoken.stop_requested()) break;
         io_context.run();
         io_context.restart();
-        asio_requests = 0;
     }
 }
 
@@ -483,6 +560,10 @@ extern "C" int bbgpu_overlay_captures_input(void) {
     return BbOverlay::CapturesInput() ? 1 : 0;
 }
 
+extern "C" void bbgpu_open_controls(void) {
+    BbOverlay::OpenControls();
+}
+
 extern "C" int bbgpu_preparation_screen(void) {
     return BbOverlay::PreparationScreenActive() ? 1 : 0;
 }
@@ -499,6 +580,46 @@ extern "C" int bbgpu_text_input_begin(const char* initial, const char* prompt) {
     if (!g_window) return 0;
     g_window->BeginTextInput(initial ? initial : "", prompt ? prompt : "Text");
     return 1;
+}
+
+// The game's save list (sceSaveDataDialog, runtime_services.c), shown by the overlay. Ported from BilalReloaded's
+// port (gow3gpu_choice_begin/poll, PR #349 by the-best-is-best; GPL-2.0-or-later). The pictures are read here, on
+// the game's thread, before the list is shown.
+extern "C" int bbgpu_choice_begin(const char* title, const char* const* labels, const char* const* pictures,
+                                  const char* const* sections, int count, int focus, int deletable_from) {
+    if (!g_window || count <= 0 || !labels) return 0;
+    std::vector<std::string> items(static_cast<size_t>(count)), headings(static_cast<size_t>(count));
+    std::vector<std::vector<unsigned char>> pngs(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        items[i] = labels[i] ? labels[i] : "";
+        headings[i] = sections && sections[i] ? sections[i] : "";
+        if (!pictures || !pictures[i]) continue;
+        if (FILE* f = std::fopen(pictures[i], "rb")) {
+            std::fseek(f, 0, SEEK_END);
+            const long size = std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            if (size > 0 && size < (8l << 20)) {
+                pngs[i].resize(size_t(size));
+                if (std::fread(pngs[i].data(), 1, pngs[i].size(), f) != pngs[i].size()) pngs[i].clear();
+            }
+            std::fclose(f);
+        }
+    }
+    if (title && std::strcmp(title, "Save game") == 0) {
+        BbThumbnail::NoteSaveList();
+    }
+    return BbOverlay::BeginChoice(title ? title : "", std::move(items), std::move(pngs), std::move(headings), focus,
+                                  deletable_from)
+               ? 1
+               : 0;
+}
+
+extern "C" int bbgpu_choice_poll(void) {
+    return BbOverlay::PollChoice();
+}
+
+extern "C" void bbgpu_choice_cancel(void) {
+    BbOverlay::CancelChoice();
 }
 
 extern "C" int bbgpu_text_input_poll(char* out, uint64_t size) {

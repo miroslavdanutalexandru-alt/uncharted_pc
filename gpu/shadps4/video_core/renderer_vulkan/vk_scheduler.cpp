@@ -405,6 +405,10 @@ void Scheduler::EndRendering() {
     });
 }
 
+#ifdef _WIN32
+extern "C" char __ImageBase;
+#endif
+
 void Scheduler::TraceDirectRecording(void* caller) {
     static const bool enabled = [] {
         const char* env = std::getenv("BB_RECORDER_TRACE");
@@ -428,15 +432,16 @@ void Scheduler::TraceDirectRecording(void* caller) {
     std::ranges::sort(top, std::greater{});
     for (size_t i = 0; i < std::min<size_t>(top.size(), 8); ++i) {
 #ifdef _WIN32
-        struct { const char* dli_fname; void* dli_fbase; } info{nullptr, nullptr};
+        // perf11: exe offsets (llvm-symbolizer --relative-address); was the low half of the address.
+        struct { const char* dli_fname; void* dli_fbase; } info{"bb-probe.exe", &__ImageBase};
 #else
         Dl_info info{};
         dladdr(top[i].second, &info);
 #endif
-        std::printf("Recorder sync caller: %llu x %s+0x%lx\n",
+        std::printf("Recorder sync caller: %llu x %s+0x%llx\n",
                     static_cast<unsigned long long>(top[i].first),
                     info.dli_fname ? info.dli_fname : "?",
-                    static_cast<unsigned long>(reinterpret_cast<uintptr_t>(top[i].second) -
+                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(top[i].second) -
                                                reinterpret_cast<uintptr_t>(info.dli_fbase)));
     }
     callers.clear();
@@ -453,11 +458,12 @@ std::unique_ptr<RecordChunk> Scheduler::AcquireChunk() {
 }
 
 bool Scheduler::RawFencesOn() {
-    // Off by default (2026-11-03 market route ABBA): fence task 0.35 -> 0.27-0.30 us, CPU-bound +2.8% mean /
-    // +1.0% crowd, but slow CPU +3.5% mean / -4.4% crowd (both pairs): not proven, needs another slow round.
+    // On by default since perf11 (2026-11-09, U3 market ABBA vs off, same exe): CPU-bound +2.0% / +0.7%, slow CPU
+    // -1.9% / +0.9% / +3.2% (market dip better in all three), usual +0.3%. (2026-11-03: CPU-bound +2.8%, slow crowd
+    // -4.4%.) BB_RAW_FENCE=0: the std::function path.
     static const bool on = [] {
         const char* env = std::getenv("BB_RAW_FENCE");
-        return env && env[0] == '1';
+        return !(env && env[0] == '0');
     }();
     return on;
 }

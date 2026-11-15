@@ -88,6 +88,12 @@ void *runtime_image_map(size_t size, int prot);
 uintptr_t runtime_image_base(void);
 /* Its size in bytes (0 before it is mapped). */
 size_t runtime_image_size(void);
+/* 1 once the image is loaded, patched and protected (its code readable). */
+int runtime_image_ready(void);
+/* Two bytes of the game's code swapped in one locked write (expect -> value); 0 done. */
+int runtime_code_swap16(void *at, uint16_t expect, uint16_t value);
+/* Developer mode's debug text: 1 shown, 0 hidden, -1 no developer mode (runtime_pad.c). */
+int runtime_dev_text_shown(void);
 /* Windows: reserves the PS4 user address range as a placeholder (no-op elsewhere). */
 void runtime_memory_reserve(void);
 uintptr_t runtime_ajm_resolve(const char *name);
@@ -117,6 +123,19 @@ void __attribute__((ms_abi)) runtime_exit_menu_u1_eu_handler(uint64_t rdi, uint6
                                                              const uint64_t *regs);
 void __attribute__((ms_abi)) runtime_exit_menu_u1_us_handler(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
                                                              const uint64_t *regs);
+void runtime_menumouse_u2_host(uint64_t host);   /* runtime_menumouse.c: U2's menu host, from the menu builder */
+/* The "Keyboard / Mouse" row of Options > Controls (antikmewzik's; runtime_exit_menu.c adds it, runtime_menumouse.c gives it its
+ * label): only with BB_KBM_ROW=1 (custom build). */
+int runtime_kbm_row_on(void);
+/* The row's label in the game's language (BB_LANGUAGE) that fits `room` bytes, written over `host` (the game text it borrows:
+ * its current text, to tell whether the bank has the label's letters); NULL: none fits. */
+const char *runtime_kbm_label(const char *host, size_t room);
+/* U2/U3: the text lookup hook that gives the row its label is installed (the row is added only then). */
+int runtime_menumouse_kbm_label_hook(void);
+/* Writes guest memory that may not be writable (a game text): 0 when it could not. */
+int runtime_menumouse_write(uint64_t dst, const void *src, size_t size);
+/* The row was picked: the overlay's Controls page opens (gpu/shim/bbport_overlay.cpp). */
+void bbgpu_open_controls(void);
 void __attribute__((ms_abi)) runtime_exit_menu_u2_data(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
     const uint64_t *regs);
 void __attribute__((ms_abi)) runtime_exit_menu_u3_data(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
@@ -144,8 +163,21 @@ void __attribute__((ms_abi)) runtime_checkpoint_frame_u2_eu(uint64_t rdi, uint64
                                                            const uint64_t *regs);
 void __attribute__((ms_abi)) runtime_checkpoint_frame_u2_us(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
                                                            const uint64_t *regs);
+/* runtime_onehit.c: Uncharted 2 Npc::ComputeArmorDamage (One Hit Kills; BB_ONEHIT_LOG=1 prints each attack). */
+void __attribute__((ms_abi)) runtime_u2_npc_damage(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                          const uint64_t *regs);
+void __attribute__((ms_abi)) runtime_u1_jetski_skill(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                     const uint64_t *regs);
+void __attribute__((ms_abi)) runtime_u1_respond_to_attack(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                          const uint64_t *regs);
 int runtime_savedata_pick(int32_t user, const char *title, const char (*names)[32], uint32_t count,
                           int which, const char *focus, char out[32], void *param_out);
+/* The save list (runtime_services.c): a save as the game would mount it exists; its picture (thumb.png, else
+ * icon0.png; -1 none); its label (title, subtitle, detail, date); moved to <user dir>/savedata-deleted (0 moved). */
+int runtime_savedata_exists(int32_t user, const char *title, const char *dir);
+int runtime_savedata_icon(int32_t user, const char *title, const char *dir, char *out, size_t size);
+void runtime_savedata_label(int32_t user, const char *title, const char *dir, char *out, size_t size);
+int runtime_savedata_trash(int32_t user, const char *title, const char *dir);
 void runtime_thread_attach_host(const char *name);
 uintptr_t runtime_fiber_resolve(const char *name);
 void runtime_fiber_report(void);
@@ -196,6 +228,8 @@ int runtime_guest_callback_wanted(const RuntimeGuestCallback *c, uint64_t offset
 /* Before the search: verified[i] is 1 where entry i has a fixed offset whose code equals its signature in this image
  * (runtime_pad.c picks each game's mouse camera from it). */
 void runtime_guest_callbacks_verified(const uint8_t *verified, size_t count);
+/* A callback's view of the guest's saved xmm register `x` (0-7; 4 floats), written back when the callback returns. */
+float *runtime_callback_xmm(const uint64_t *regs, int x);
 /* BB_PAD_TIMING=1 (diagnosis): blocking waits noted per thread (name, start, duration); the pad
  * read prints the ones since the last read. runtime_wait_begin returns 0 when off. */
 double runtime_wait_begin(void);

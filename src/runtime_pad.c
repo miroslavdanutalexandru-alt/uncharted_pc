@@ -30,6 +30,9 @@
 #include "gpu/bbgpu.h"
 #include <math.h>
 #include <stdatomic.h>
+#include "runtime_mouselook.h"
+#include "runtime_menumouse.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -185,9 +188,6 @@ done:;
         __atomic_store_n(&pad_taps,0ull,__ATOMIC_RELAXED);
     return gamepad;
 }
-/* Degrees of camera turn per mouse pixel at sensitivity 1 (0.08 felt "very slow", issue #18; the
- * launcher's slider and box go from 0.1 to 10 times this). */
-#define MOUSE_DEGREES_PER_PIXEL 0.15f
 
 /* ---- bindings (input.ini) ---------------------------------------------------------------- */
 /* BIND_KEY: a physical key (SDL scancode, US position). BIND_LAYOUT: a character key the player
@@ -220,6 +220,9 @@ static struct {
     int free_view_smoothing;   /* 1: keep the game's own smoothing of the walking camera (U1) */
     int aim_raw;               /* 1: no smoothing of the mouse while aiming / looking around (U1) */
     volatile float mouse_sensitivity, mouse_aim_sensitivity, mouse_vertical; /* (the in-game menu changes them: runtime_mouse_set) */
+    /* Times the up / down speed of the cameras that move up and down along the game's own arc (Mevlock's mouse look,
+     * runtime_mouselook.c, BB_MOUSELOOK=1); input.ini mouse_camera_vertical, the in-game menu's "Camera up and down". */
+    volatile float mouse_camera_vertical;
 } input;
 
 /* Whether `name` is one of the keys in `defaults` ("Escape|Return"). */
@@ -299,13 +302,14 @@ static void load_input(void) {
         if (a<16) input.pad[a]=parse_pad(actions[a].pad);
     }
     input.mouse_look=1; input.mouse_sensitivity=1.0f; input.mouse_aim_sensitivity=1.0f; input.mouse_vertical=1.0f;
-    input.free_view_smoothing=0; input.aim_raw=0;
+    input.free_view_smoothing=0; input.aim_raw=0; input.mouse_camera_vertical=2.0f;
     input.pad_vibration=1; input.pad_vibration_strength=100; input.walk_speed=65;
     {   /* BB_WALK_MIN=<percent>: the least deflection the walk key gives (run.py sets it for Uncharted 1) */
         const char *m=getenv("BB_WALK_MIN");
         const int v=m ? atoi(m) : 0;
         input.walk_min=v<0 ? 0 : v>100 ? 100 : v;
     }
+    input.mouse_invert_y=0; input.pad_invert_y=0;   /* (read again: runtime_input_reload) */
     const char *path=getenv("BB_INPUT_CONFIG");
     FILE *f=path && *path ? fopen(path,"r") : NULL;
     if (f) {
@@ -322,6 +326,7 @@ static void load_input(void) {
             else if (!strcmp(key,"mouse_vertical")) input.mouse_vertical=(float)atof(value);
             else if (!strcmp(key,"free_view_smoothing")) input.free_view_smoothing=atoi(value)!=0;
             else if (!strcmp(key,"aim_raw")) input.aim_raw=atoi(value)!=0;
+            else if (!strcmp(key,"mouse_camera_vertical")) input.mouse_camera_vertical=(float)atof(value);
             else if (!strcmp(key,"mouse_invert_y")) input.mouse_invert_y=atoi(value)!=0;
             else if (!strcmp(key,"pad_invert_y")) input.pad_invert_y=atoi(value)!=0;
             else if (!strcmp(key,"pad_vibration")) input.pad_vibration=atoi(value)!=0;
@@ -344,6 +349,7 @@ static void load_input(void) {
     if (input.mouse_sensitivity<=0.0f) input.mouse_sensitivity=1.0f;
     if (input.mouse_aim_sensitivity<=0.0f) input.mouse_aim_sensitivity=1.0f;
     if (input.mouse_vertical<=0.0f) input.mouse_vertical=1.0f;
+    if (!(input.mouse_camera_vertical>0.0f)) input.mouse_camera_vertical=2.0f;
     if (input.pad_vibration_strength<0) input.pad_vibration_strength=0;
     if (input.pad_vibration_strength>100) input.pad_vibration_strength=100;
     bbgpu_mouse_configure(input.mouse_look);
@@ -377,6 +383,11 @@ static uint8_t mouse_axis(float rate) {
     int x=(int)(128.0f+(rate<0 ? -out : out)*127.5f);
     return (uint8_t)(x<0 ? 0 : x>255 ? 255 : x);
 }
+/* The overlay's Controls page wrote input.ini (gpu/shim/bbport_overlay.cpp): the pad read takes it in again before its next
+ * read (sample_host, the thread that reads the bindings), so a new binding works at once. */
+static volatile int input_reload;
+static int layout_logged;   /* the layout keys were logged (log_layout_keys), again after a reload */
+void runtime_input_reload(void) { __atomic_store_n(&input_reload,1,__ATOMIC_RELEASE); }
 static int bind_down(const Bind *b, const bool *k, uint32_t mouse, uint64_t now) {
     switch (b->kind) {
     case BIND_KEY:
@@ -452,7 +463,7 @@ static uint64_t sticks_hook_us;       /* last joypad callback: the mouse is a ri
 static float camera_test_rate=-1.0f;  /* BB_MOUSE_CAMERA_TEST=<degrees per frame>: constant turn */
 static int mouse_debug(void) {
     static int on=-1;
-    if (on<0) on=getenv("BB_MOUSE_DEBUG")!=NULL;
+    if (on<0) { const char *e=getenv("BB_MOUSE_DEBUG"); on=e && e[0]=='1'; }
     return on;
 }
 static int camera_stopped(uint64_t image, uint32_t offset) {
@@ -5519,6 +5530,15 @@ static const unsigned char u1_menu_update_code[]={0x55,0x48,0x89,0xe5,0x41,0x57,
                                                   0x80,0x00,0x00,0x00,0x49,0x89,0xfe,0x4c,0x8b,0x3d};
 static const unsigned char u2_menu_update_eu_code[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
                                                      0x48,0x83,0xec,0x78,0x49,0x89,0xfe,0x4c,0x8b,0x25};
+/* Uncharted 2 Npc::ComputeArmorDamage (runtime_onehit.c), where an attack's damage reaches the NPC's health (before
+ * RespondToAttack, which only reacts): push rbp; mov rbp,rsp; push r15/r14/r13/r12/rbx; sub rsp,.. (EU 0x30430: 0x88,
+ * 1.02 0x244ef0: 0x40f8). */
+/* Uncharted 1 Npc::RespondToAttack (runtime_onehit.c), EU and 1.02 alike: push rbp ... sub rsp,0xa8. */
+static const unsigned char u1_respond_attack[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0xa8,0x00,0x00,0x00};
+/* Uncharted 1 BuddyJetskiSkill update (runtime_onehit.c), all four code versions: push rbp ... sub rsp,0xb8; mov r14,rsi. */
+static const unsigned char u1_jetski_skill[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0xb8,0x00,0x00,0x00,0x49,0x89,0xf6,0x48};
+static const unsigned char u2_armor_damage_eu[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0x88,0x00,0x00,0x00};
+static const unsigned char u2_armor_damage_us[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0xf8,0x40,0x00,0x00};
 static const unsigned char u2_menu_update_us_code[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
                                                      0x48,0x81,0xec,0xd8,0x00,0x00,0x00,0x49,0x89,0xfd,0x4c,0x8b,0x25};
 /* "Quit" in Uncharted 1's main menu (runtime_exit_menu.c): AddToPage (the same bytes in both code versions; the
@@ -5575,16 +5595,57 @@ static void __attribute__((ms_abi)) u3_platdelta(uint64_t rdi, uint64_t rsi, uin
     const uint64_t owner=oslot>0x10000 ? *(const uint64_t *)(uintptr_t)oslot : 0;
     if (owner<0x10000 || !oid || *(const uint32_t *)(uintptr_t)(owner+0x7c)!=oid) return;
     const uint64_t pslot=*(const uint64_t *)(uintptr_t)(owner+0xb8); const uint32_t pid=*(const uint32_t *)(uintptr_t)(owner+0xc0);
-    /* the last platform per owner id (owners move in memory; their id does not) */
-    static struct { uint32_t oid, pid; uint64_t pslot; } last[64];
-    int i=0, free_i=-1;
-    for (;i<64;++i) { if (last[i].oid==oid) break; if (!last[i].oid && free_i<0) free_i=i; }
-    if (i==64) { if (free_i<0) free_i=(int)(oid%64u); i=free_i; last[i].oid=oid; last[i].pid=pid; last[i].pslot=pslot; return; }
+    /* The last platform per owner id (owners move in memory; their id does not). 2026-11-13: the table was 64 entries
+     * that were never freed, and a full table shared slots: two characters in one slot saw a platform change every
+     * frame, their platform motion was zeroed every frame and they hopped across the screen in busy moving-platform
+     * scenes (the ship's container yard). Now 512 entries, the one seen longest ago is reused, and only a delta no
+     * platform can make is zeroed: stepping between moving platforms keeps its real motion. */
+    enum { SLOTS=512 };
+    static struct { uint32_t oid, pid; uint64_t pslot, seen; } last[SLOTS];
+    static uint64_t stamp;
+    static uint64_t zeroed, changes, window_start;
+    ++stamp;
+    int i=0, oldest=0;
+    for (;i<SLOTS;++i) {
+        if (last[i].oid==oid) break;
+        if (last[i].seen<last[oldest].seen) oldest=i;
+    }
+    if (i==SLOTS) {
+        i=oldest;
+        last[i].oid=oid; last[i].pid=pid; last[i].pslot=pslot; last[i].seen=stamp;
+        return;
+    }
+    last[i].seen=stamp;
     const int changed=last[i].pid!=pid || last[i].pslot!=pslot;
     last[i].pid=pid; last[i].pslot=pslot;
+    /* every ~20000 calls (a few seconds in a busy scene): how many platform changes and how many were zeroed */
+    if (stamp-window_start>=20000) {
+        if (changes) {
+            printf("U3 platform delta: %llu platform changes, %llu impossible jumps zeroed\n",
+                   (unsigned long long)changes,(unsigned long long)zeroed);
+            fflush(stdout);
+        }
+        changes=zeroed=0;
+        window_start=stamp;
+    }
     if (!changed) return;
+    ++changes;
     float *d=(float *)(uintptr_t)(ctrl+0x90), *q=(float *)(uintptr_t)(ctrl+0xa0);
-    d[0]=d[1]=d[2]=0.0f; q[0]=q[1]=q[2]=0.0f; q[3]=1.0f;
+    /* +0x90 is displacement / dt (m/s): the restart glitch was ~3000 m/s and a 40 degree turn; the ship and its
+     * containers move at most ~25 m/s and turn far less than a degree per frame */
+    const float speed2=d[0]*d[0]+d[1]*d[1]+d[2]*d[2];
+    const float w=q[3]<0.0f ? -q[3] : q[3];
+    const int implausible=speed2>200.0f*200.0f || w<0.9962f; /* cos(5 deg): a turn over 10 degrees in one frame */
+    if (implausible) {
+        ++zeroed;
+        static int told;
+        if (told++ < 40) {
+            printf("U3 platform delta: owner %08x changed platform with %.0f m/s, turn w %.4f: zeroed\n",oid,
+                   (double)sqrtf(speed2),(double)w);
+            fflush(stdout);
+        }
+        d[0]=d[1]=d[2]=0.0f; q[0]=q[1]=q[2]=0.0f; q[3]=1.0f;
+    }
 }
 /* "Quit" in Uncharted 2's and 3's main menus (runtime_exit_menu.c): the store of the menu data's pointer after its
  * lookup (7 bytes moved) and the menu handler (13 push bytes moved), per game and code version. */
@@ -5644,6 +5705,21 @@ static int ours_camera_entry(const RuntimeGuestCallback *c) {
 /* The pattern entries leave flat_regs out (0: the RuntimeGuestRegs block). */
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wmissing-field-initializers"
+/* BB_NPC_LOG diagnosis (runtime_npcdiag.c): inside U2 1.02 NpcLog, after its va_list is built (mov rdi,[rbx+0x21b0]). */
+static const unsigned char u2_npclog_102[]={0x48,0x8b,0xbb,0xb0,0x21,0x00,0x00,0x48,0x85,0xff,0x74,0x0f};
+void __attribute__((ms_abi)) runtime_npclog_line(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14, const uint64_t *regs);
+/* U2 companions jitter after reaching their combat spot (runtime_buddyzone.c; BB_U2_BUDDY_ZONE=0: off): 1.02 the in-zone
+ * test inlined in BuddyOpenCombatSkill (vmulss xmm1,xmm1,xmm1; vpermilps xmm1,xmm1,0 moved; then vcmpltps, vmovmskps,
+ * cmp eax,0xf, jne), 1.00 Npc::IsInZone after Zone::Contains (mov rcx,[r14]; cmp rcx,[rbp-0x18] moved; jne; add rsp). */
+static const unsigned char u2_buddy_zone_102[]={0xc5,0xf2,0x59,0xc9,0xc4,0xe3,0x79,0x04,0xc9,0x00,0xc5,0xf0,0xc2,0xc0,0x01,
+                                               0xc5,0xf8,0x50,0xc0,0x83,0xf8,0x0f,0x0f,0x85};
+static const unsigned char u2_buddy_zone_100[]={0x49,0x8b,0x0e,0x48,0x3b,0x4d,0xe8,0x75,0x09,0x48,0x83,0xc4,0x40};
+void __attribute__((ms_abi)) runtime_u2_buddy_zone_102(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14, const uint64_t *regs);
+static const unsigned char u2_buddy_move_100[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0x68,0x01,0x00,0x00,0x41,0x89,0xcf};
+void __attribute__((ms_abi)) runtime_u2_buddy_move_100(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14, const uint64_t *regs);
+void __attribute__((ms_abi)) runtime_u2_buddy_zone_100(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14, const uint64_t *regs);
+static const unsigned char u2_navcmd_102[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0xa8,0x00,0x00,0x00,0x49,0x89,0xf4};
+void __attribute__((ms_abi)) runtime_npclog_command(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14, const uint64_t *regs);
 static const RuntimeGuestCallback guest_callbacks[]={
     O_GUEST_CALLBACKS
     /* U1 script native pad-get-gesture-interval (1.00 at 0x2f3130, 1.02 at 0x2f37c0) */
@@ -5828,6 +5904,17 @@ static const RuntimeGuestCallback guest_callbacks[]={
     MV("U3 platform change is not platform motion (1.00)",0x7e0df8,u3_platdelta_code_100,8,8,u3_platdelta,NULL),
     MV("U3 menu music into the London Underground (1.00)",0x69b13d,u3_menu_music_code_100,sizeof(u3_menu_music_code_100),7, u3_menu_music_into_level,NULL),
 
+    /* Mevlock 0.3.6.53-0.3.6.56: U2 buddy zone (Siege #257, BB_U2_BUDDY_ZONE=0: off), its diagnosis hooks (BB_NPC_LOG=1 /
+     * BB_BUDDY_ZONE_TRACE=1 only, see probe.c), and the One-Hit Kills cheats (runtime_onehit.c, off unless chosen). */
+    MV("U2 buddy zone: Siege #257 Tenzin (1.02)",0x30d4a3,u2_buddy_zone_102,sizeof(u2_buddy_zone_102),10,runtime_u2_buddy_zone_102,NULL),
+    MV("U2 buddy zone: Siege #257 Tenzin (1.00)",0x2c393,u2_buddy_zone_100,sizeof(u2_buddy_zone_100),7,runtime_u2_buddy_zone_100,NULL),
+    MV("U2 buddy move trace (diagnosis, 1.00)",0x11180,u2_buddy_move_100,sizeof(u2_buddy_move_100),6,runtime_u2_buddy_move_100,NULL),
+    MV("U2 NPC navigation command (diagnosis, 1.02)",0x383ef0,u2_navcmd_102,sizeof(u2_navcmd_102),6,runtime_npclog_command,NULL),
+    MV("U2 NPC debug log (diagnosis, 1.02)",0x214c50,u2_npclog_102,sizeof(u2_npclog_102),7,runtime_npclog_line,NULL),
+    MV("U1 NPC respond to attack",0x13ed0,u1_respond_attack,sizeof(u1_respond_attack),6,runtime_u1_respond_to_attack,NULL),
+    MV("U1 jet ski buddy (One Hit Kills)",0x4bf80,u1_jetski_skill,sizeof(u1_jetski_skill),6,runtime_u1_jetski_skill,NULL),
+    MV("U2 NPC armor damage (EU)",0x30430,u2_armor_damage_eu,sizeof(u2_armor_damage_eu),6,runtime_u2_npc_damage,NULL),
+    MV("U2 NPC armor damage (1.02)",0x244ef0,u2_armor_damage_us,sizeof(u2_armor_damage_us),6,runtime_u2_npc_damage,NULL),
 };
 #pragma clang diagnostic pop
 void runtime_guest_callbacks_verified(const uint8_t *verified, size_t count) {
@@ -8301,6 +8388,7 @@ static void sample_host(PadData *d) {
     d->timestamp=runtime_guest_monotonic_us(); /* the game's clock (BB_TIME_SCALE) */
     static int loaded;
     if (!loaded) { load_input(); loaded=1; }
+    else if (__atomic_exchange_n(&input_reload,0,__ATOMIC_ACQ_REL)) { load_input(); layout_logged=0; }
     SDL_Gamepad *g=current_gamepad();
     const unsigned long long taps=__atomic_exchange_n(&pad_taps,0ull,__ATOMIC_RELAXED);
     float mdx=0, mdy=0;
@@ -8340,7 +8428,6 @@ static void sample_host(PadData *d) {
     if (wheel>0) wheel_until_us[0]=now+80000;
     if (wheel<0) wheel_until_us[1]=now+80000;
     const bool *k=SDL_WasInit(SDL_INIT_VIDEO) && !pad_only && !background ? SDL_GetKeyboardState(NULL) : NULL;
-    static int layout_logged;
     if (k && !layout_logged) { layout_logged=1; log_layout_keys(); }
     if (g) {
         for (int a=0;a<16;++a) {
@@ -8631,7 +8718,23 @@ static void sample_host(PadData *d) {
  * options touchpad touchpad_left touchpad_right up down left right) are held while listed;
  * touchpad defaults to a left-side click; touch_ul touch_ur touch=X,Y click with the finger at that point; lx= ly= rx= ry= (0..255) override
  * the sticks; rot_ccw rot_cw turn the left stick round (the rotate keys). An empty file releases everything. */
-static struct { uint32_t buttons; int stick[4]; int touch_side; float mouse[2]; int touch_x, touch_y; int rotate; } injected={0,{-1,-1,-1,-1},-1,{0,0},-1,-1,0};
+static struct { uint32_t buttons; int stick[4]; int touch_side; float mouse[2]; int touch_x, touch_y; int rotate; float cursor[2]; uint32_t mouse_buttons; int wheel; } injected={0,{-1,-1,-1,-1},-1,{0,0},-1,-1,0,{-1,-1},0,0};
+/* Mevlock's mouse look (runtime_mouselook.c, BB_MOUSELOOK=1): the pad's state it reads. */
+int runtime_pad_aim_held(void) { return __atomic_load_n(&aim_held,__ATOMIC_RELAXED); }
+int runtime_pad_scripted_mouse(float *rate_x, float *rate_y) {   /* BB_PAD_FILE mx= my=: the scripted mouse in place of the window's */
+    if (injected.mouse[0]==0.0f && injected.mouse[1]==0.0f) return 0;
+    *rate_x=injected.mouse[0];
+    *rate_y=injected.mouse[1];
+    return 1;
+}
+void runtime_pad_mouse_settings(float *sensitivity, float *aim, float *vertical, int *invert_y) {
+    *sensitivity=input.mouse_sensitivity;
+    *aim=input.mouse_aim_sensitivity;
+    *vertical=input.mouse_vertical;
+    *invert_y=input.mouse_invert_y;
+}
+float runtime_mouse_camera_vertical(void) { return input.mouse_camera_vertical>0.0f ? input.mouse_camera_vertical : 2.0f; }
+void runtime_mouse_camera_vertical_set(float v) { if (v>0.0f) input.mouse_camera_vertical=v; }
 static int replay_armed;      /* 1 while a BB_PAD_REPLAY recording plays, 2 once it ended */
 static uint64_t replay_start; /* 0: (re)start at the next sample */
 static void read_inject(void) {
@@ -8666,6 +8769,8 @@ static void read_inject(void) {
     for (int i=0;i<4;++i) injected.stick[i]=-1;
     injected.mouse[0]=injected.mouse[1]=0.0f;
     injected.rotate=0;
+    injected.cursor[0]=injected.cursor[1]=-1.0f;
+    injected.mouse_buttons=0;
     char token[64];
     while (fscanf(f,"%63s",token)==1) {
         if (!strcmp(token,"rot_ccw")) injected.rotate=-1; /* the rotate keys, scripted */
@@ -8682,6 +8787,13 @@ static void read_inject(void) {
         for (size_t i=0;i<sizeof(names)/sizeof(*names);++i) if (!strcmp(token,names[i].name)) injected.buttons|=names[i].ps;
         for (int i=0;i<4;++i) if (!strncmp(token,sticks[i],3)) { int v=atoi(token+3); injected.stick[i]=v<0 ? 0 : v>255 ? 255 : v; }
         if (!strncmp(token,"mx=",3)) injected.mouse[0]=(float)atof(token+3); /* mouse motion, pixels/s */
+        /* the menu mouse (runtime_menumouse.c): the cursor (0..1 of the 16:9 menu picture), its buttons, wheel notches */
+        if (!strncmp(token,"cx=",3)) injected.cursor[0]=(float)atof(token+3);
+        if (!strncmp(token,"cy=",3)) injected.cursor[1]=(float)atof(token+3);
+        if (!strcmp(token,"click")) injected.mouse_buttons|=1u;
+        if (!strcmp(token,"rclick")) injected.mouse_buttons|=2u;
+        if (!strcmp(token,"back")) injected.mouse_buttons|=8u;
+        if (!strncmp(token,"wheel=",6)) injected.wheel=atoi(token+6);   /* a running count of notches: each change scrolls by the difference */
         if (!strncmp(token,"my=",3)) injected.mouse[1]=(float)atof(token+3);
     }
     fclose(f);
@@ -8760,25 +8872,68 @@ static void replay_sample(PadData *d) {
 /* BB_DEV_MENU=1 (experiment, all three games 1.02, EU and US): F11 opens and closes Naughty Dog's developer menu,
  * which the retail games build but give no way to open: the menu's "open" byte (the game's code checks it) is
  * flipped. Per build, the root pointers of the menus, where their names lie (the names tell which build this
- * is; any other game or release is left alone) and the open byte. Uncharted 1 has no Quick Menu (quick_name 0).
+ * is; any other game or release is left alone) and the open byte. Uncharted 1's Quick Menu (Invincible Player,
+ * Infinite Ammo, ...) is built by a function of its own right after the Dev Menu (EU 0x2a3da0, US 0x2a4390), the
+ * same menu class (0xb0 bytes, open byte +0x88), its name copied from a packed string table.
  * US = CUSA02320 / CUSA02344 (one executable per game). */
 static const struct { uintptr_t dev_name, quick_name, dev_root, quick_root; unsigned open; } dev_menu_builds[]={
     {0xf60a72,0xfacfe0,0x142ee88,0x196cdd0,0x90},   /* Uncharted 3 EU CUSA02343 */
     {0x1458d8a,0x1470aa3,0x17b4a38,0x1ae9ef8,0x90}, /* Uncharted 3 US */
     {0xb4eeab,0xb9700b,0xebbdc8,0xfaf1c0,0x90},     /* Uncharted 2 EU */
     {0xe7cf5c,0xe96390,0x11160c8,0x1161ef8,0x90},   /* Uncharted 2 US */
-    {0x79eaf5,0,0xa8dbf0,0,0x88},                   /* Uncharted 1 EU */
-    {0x7962c5,0,0xa51af0,0,0x88},                   /* Uncharted 1 US */
+    {0x79eaf5,0x7d2020,0xa8dbf0,0xaf7920,0x88},     /* Uncharted 1 EU */
+    {0x7962c5,0x7c97f0,0xa51af0,0xabb820,0x88},     /* Uncharted 1 US */
 };
 static int dev_menu_name_at(uintptr_t base, size_t size, uintptr_t at, const char *name) {
     const size_t n=strlen(name)+1;
     return at && at+n<=size && !memcmp((const void *)(base+at),name,n);
 }
+/* Developer mode's debug text (FPS, ms Game/Rend/GPU, memory, PlayGo), on and off while the game runs: a 2-byte
+ * switch in the developer-mode patch (scripts/cheats.py: eb 05 = into the text block, 66 90 = past it), at the
+ * image address BB_DEV_TEXT_SWITCH (run.py). Swapped in one locked write, so the game's thread runs one form or the
+ * other, never half of each. */
+/* Looked up once the image is ready (runtime_image_ready; reading it before faults: it is reserved, unreadable),
+ * then until found: the window and the controllers (F7, the FPS counter) start before the code is loaded.
+ * `report`: say why there is none (on F7). */
+static unsigned char *dev_text_switch(int report) {
+    static int parsed;
+    static uintptr_t offset;
+    static unsigned char *at;
+    if (!parsed) {
+        parsed=1;
+        const char *e=getenv("BB_DEV_TEXT_SWITCH");
+        offset=e && *e ? (uintptr_t)strtoull(e,NULL,16) : 0;
+    }
+    if (!at && offset) {
+        const uintptr_t base=runtime_image_base();
+        unsigned char *p=base && runtime_image_ready() && offset+2<=runtime_image_size() ? (unsigned char *)(base+offset)
+                                                                                         : NULL;
+        if (p && ((p[0]==0xeb && p[1]==0x05) || (p[0]==0x66 && p[1]==0x90))) at=p;
+        else if (report) printf("Runtime: developer text switch not found at %#llx (%s): F7 does nothing\n",
+                                (unsigned long long)offset, p ? "other code there" : "the game is not loaded yet");
+    }
+    return at;
+}
+/* 1 shown, 0 hidden, -1 no developer mode (the overlay's FPS counter shows DEV MODE while it is hidden). */
+int runtime_dev_text_shown(void) {
+    const unsigned char *p=dev_text_switch(0);
+    return p ? p[0]==0xeb : -1;
+}
+static void dev_text_toggle(void) {
+    unsigned char *p=dev_text_switch(1);
+    if (!p) return;
+    const uint16_t on=0xeb|0x05<<8, off=0x66|0x90<<8, now=p[0]==0xeb ? on : off;
+    if (runtime_code_swap16(p,now,now==on ? off : on)) printf("Runtime: developer text switch could not be changed\n");
+    else printf("Runtime: developer text %s (F7)\n",p[0]==0xeb ? "shown" : "hidden");
+}
 static void dev_menu_key(void) {
-    static int checked, on, f11_was_down, f8_was_down;
+    static int checked, on, f11_was_down, f8_was_down, f7_was_down;
     if (!checked) { const char *e=getenv("BB_DEV_MENU"); on=e && e[0]=='1'; checked=1; }
     if (!on || !sdl_ready) return;
     const bool *k=SDL_GetKeyboardState(NULL);
+    const int f7=k && k[SDL_SCANCODE_F7];
+    if (f7 && !f7_was_down) dev_text_toggle();
+    f7_was_down=f7;
     const int f11=k && k[SDL_SCANCODE_F11], f8=k && k[SDL_SCANCODE_F8];
     /* F8: the "Quick Menu" (player and actor tools: Invincible Player, Reset Actors, ...), the game's second
      * debug menu, built at the same start-up step (root pointers in dev_menu_builds). (Shift is a game
@@ -8835,6 +8990,18 @@ static void sample(PadData *d) {
     mouse_inject_us=inject_now;
     replay_sample(d);
     d->buttons|=injected.buttons;
+    {
+        /* BB_PAUSE_ON_FOCUS_LOST=1 (from El Dorado 2bc14455): back from the background while it was in gameplay
+         * (window.cpp; the game stood still meanwhile), Options is held 150 ms so the game's pause menu is up. */
+        static uint64_t options_until_us;
+        const uint64_t t=now_us();
+        if (bbgpu_take_back_request()) {
+            options_until_us=t+150000u;
+            printf("Pause: back from the background: the game's pause menu\n");
+            fflush(stdout);
+        }
+        if (t<options_until_us) d->buttons|=BTN_OPTIONS;
+    }
     /* L2 aims; L1 (grenade) aims with the same zoom camera, but only once that camera runs (L1 without a grenade does nothing) */
     l2_held=(d->buttons & BTN_L2)!=0;
     aim_held=l2_held || ((d->buttons & BTN_L1) && zoom_camera_us && now_us()-zoom_camera_us<100000) || (u2_zoom_top_us && now_us()-u2_zoom_top_us<100000) || (u3_turret_us && now_us()-u3_turret_us<100000);
@@ -8889,6 +9056,12 @@ static void sample(PadData *d) {
         if (d->buttons) d->buttons=0;
         else hold_after_capture=0;
     }
+    /* (BilalReloaded, PR #349 by the-best-is-best) a save made from the pause menu's save list gets the picture of
+     * the game from before Options was pressed (the camera hooks keep running behind that menu). */
+    static int options_held;
+    const int options=(d->buttons&BTN_OPTIONS)!=0;
+    if (options && !options_held) bbgpu_thumbnail_pause();
+    options_held=options;
 }
 
 static ABI int32_t pad_init(void) { pthread_mutex_lock(&lock); initialized=1; pthread_mutex_unlock(&lock); return 0; }

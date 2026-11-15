@@ -1,4 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Keyboard, mouse and Xbox button prompts by antikmewzik (github.com/antikmewzik/uncharted_pc_controls_qol, branch
+// u2-mkb-qol 65522a6): his key and mouse templates, the game's own font for the legends, his hand-drawn Xbox pictures
+// and halos. Ported into this port in 0.3.6.51 with these changes (marked "port:"): on by default (BB_KEY_ICONS=0
+// gives our older pictures, button_prompts.cpp); the device comes from bbgpu_prompts_controller (launcher choice,
+// BB_BUTTON_PROMPTS); the 1.00 data (EU CUSA02343 1.00 / US 1.00) has other small mips, so its textures are known by
+// their 1.02 hash (CanonicalHash); more in-world pictures (issue #27: square, U1/U2 cross and circle, U1/U2/U3 L1 L2
+// R1 R2, their masks) and a log line the first time each one is drawn.
 #include "bbport_keyicons.h"
 
 #include <algorithm>
@@ -17,6 +24,8 @@
 #include <vector>
 
 #include <miniz.h>
+
+#include "bbport_xbox_bilal.h"
 
 // stb_truetype from Dear ImGui, private to this file (static functions).
 #define STBTT_STATIC
@@ -82,7 +91,7 @@ constexpr Action Actions[] = {
     {"ls_down", "S"},         {"ls_left", "A"},         {"ls_right", "D"},     {"rs_up", "I"},
     {"rs_down", "K"},         {"rs_left", "J"},         {"rs_right", "L"},     {"options", "Escape|Return"},
     {"up", "Up"},             {"down", "Down"},         {"left", "Left|Wheel Up"},
-    {"right", "Right|Wheel Down"},
+    {"right", "Right|Wheel Down"}, // port: this port's defaults (src/runtime_pad.c)
 };
 constexpr int ActionCount = sizeof(Actions) / sizeof(Actions[0]);
 
@@ -1471,6 +1480,8 @@ void EncodeBc1Block(const uint8_t* rgba, int width, int height, int bx, int by, 
 } // namespace
 
 bool Enabled() {
+    // custom build: off unless BB_KEY_ICONS=1 (launcher Controls: "Uncharted 1: keys painted into the button pictures");
+    // otherwise the port's pictures (button_prompts.cpp) draw every style, as in the community build
     static const bool on = [] {
         const char* env = std::getenv("BB_KEY_ICONS");
         return env && std::atoi(env) != 0;
@@ -2430,6 +2441,14 @@ static bool XBlitTile(const XPic& dst, uint32_t id, float cx, float cy) {
 /// The atlas (the game's original in rgba) with the Xbox glyphs: A B X Y on the face buttons, LB RB, LT RT, LS RS, MENU for Options,
 /// View for the touchpad. The sticks' own icons ("L", "R"), the d-pad frames and everything around the glyphs are the game's.
 static bool PaintAtlasXbox(uint8_t* rgba) {
+    if (BbXboxBilal::Active()) { // port: BilalReloaded's Xbox buttons in the atlas cells (BB_XBOX_STYLE=antik: the pictures below)
+        const bool painted = BbXboxBilal::PaintAtlas(rgba);
+        if (painted) {
+            std::printf("KeyIcons: atlas with Xbox buttons drawn as BilalReloaded's port draws them\n");
+            RequestHintPatch();
+        }
+        return painted;
+    }
     const Font& font = GetFont();
     if (!font.ok) {
         return false;
@@ -2936,6 +2955,73 @@ constexpr KeyTarget KeyTargets[] = {
     {0x75acc5a4dbcdc36full, 0x90a2254d1a6d063cull, 0xe7ee4ecd41676109ull, 256, 256, 128.0f, 126.0f, 80.0f, 80.0f, "up", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, DpadKeyScale, true, false, true},
     // The journal (512x256, the button where it is in U1 and U2; its mask is left as it is).
     {0x47dc0f9c27f1919bull, 0, 0, 512, 256, 216.0f, 142.0f, 70.5f, 70.5f, "touchpad", 0.0f, 169.0f, 105.0f, true, 135, 93, 298, 192, 0, 0, 1.0f, false, false, true},
+
+    // port (issue #27): the in-world pictures neither list had (BilalReloaded's gow3_prompts.cpp names them by the hash of
+    // their first mip; here by the whole texture as above, 1.02 data, CanonicalHash maps 1.00). The flat face buttons are
+    // the triangle's picture with another symbol and share its masks (same disc, same halo): square, cross, circle.
+    // U1 (particle.pak)
+    {0x1a48654003e29c98ull, 0x1d9e47b4448b1f34ull, 0xa893d1356e196b09ull, 256, 256, 128.5f, 126.5f, 70.5f, 70.5f, "square", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale},
+    {0x9d4281bd6e87c231ull, 0x1d9e47b4448b1f34ull, 0xa893d1356e196b09ull, 256, 256, 128.5f, 126.5f, 70.5f, 70.5f, "cross", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale},
+    {0x9b0a8cbc05ecf2a8ull, 0x1d9e47b4448b1f34ull, 0xa893d1356e196b09ull, 256, 256, 128.5f, 126.5f, 70.5f, 70.5f, "circle", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale},
+    // U2 (hud.pak), and U2's sRGB copy of the triangle
+    {0x3275d05d617efea6ull, 0x28097479d1e0fdd3ull, 0xa5f8293a037fa06eull, 256, 256, 128.5f, 126.5f, 70.5f, 70.5f, "square", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale},
+    {0x26b6de0e097c1f4full, 0x28097479d1e0fdd3ull, 0xa5f8293a037fa06eull, 256, 256, 128.5f, 126.5f, 70.5f, 70.5f, "cross", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale},
+    {0xeaef272f45c742abull, 0x28097479d1e0fdd3ull, 0xa5f8293a037fa06eull, 256, 256, 128.5f, 126.5f, 70.5f, 70.5f, "circle", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale},
+    {0xd3aa196b56f33b5cull, 0x28097479d1e0fdd3ull, 0xa5f8293a037fa06eull, 256, 256, 128.5f, 126.5f, 70.5f, 70.5f, "triangle", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale},
+    // U3 (hud.pak): the square (cross and circle are above)
+    {0xd9ea4ff8b4a3f8dbull, 0x6119b944b20126d7ull, 0xbe8319885328ef21ull, 256, 256, 128.5f, 126.5f, 70.5f, 70.5f, "square", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale, false, false, true},
+    // The shoulder buttons (256x256, stored upside down): L1/R1 a half disc, L2/R2 a trigger, each pair with a mask of its
+    // shape (the halo: the background seen through it). The key takes the place of the button and the mask takes the key's
+    // shape, as for the face buttons; both buttons of a pair are centered on their mask, so the two keys add up to one shape.
+    // The Xbox look keeps the game's shoulder and writes LB RB LT RT in its lettering (as the icon sheet does).
+    // U1
+    {0x68c82b4c3d2dd054ull, 0x52323b7d41a606eeull, 0, 256, 256, 127.5f, 131.5f, 70.5f, 70.5f, "l1", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale},
+    {0x3088cabc28c64407ull, 0x52323b7d41a606eeull, 0, 256, 256, 127.5f, 131.5f, 70.5f, 70.5f, "r1", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale},
+    {0x6bc64bf89cedb394ull, 0xe98ff1393e3e0da6ull, 0, 256, 256, 124.0f, 127.5f, 70.5f, 70.5f, "l2", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale},
+    {0x5c37b566874ea092ull, 0xe98ff1393e3e0da6ull, 0, 256, 256, 124.0f, 127.5f, 70.5f, 70.5f, "r2", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale},
+    // U2
+    {0xbb9876dcb7411382ull, 0x03bb6ceaa8f83b20ull, 0, 256, 256, 127.5f, 131.5f, 70.5f, 70.5f, "l1", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale},
+    {0x959aedb0dd685549ull, 0x03bb6ceaa8f83b20ull, 0, 256, 256, 127.5f, 131.5f, 70.5f, 70.5f, "r1", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale},
+    {0xa951be65dd3ef9a9ull, 0xc8c012c730b22939ull, 0, 256, 256, 124.0f, 127.5f, 70.5f, 70.5f, "l2", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale},
+    {0x7b69dab8a0f2f8e9ull, 0xc8c012c730b22939ull, 0, 256, 256, 124.0f, 127.5f, 70.5f, 70.5f, "r2", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale},
+    // U3 (BC1 masks)
+    {0x432493a7a5c8f56cull, 0x9ea6a5f017075f83ull, 0, 256, 256, 127.5f, 128.0f, 70.5f, 70.5f, "l1", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale, false, false, true},
+    {0x2ae94c14c98413ddull, 0x9ea6a5f017075f83ull, 0, 256, 256, 127.5f, 128.0f, 70.5f, 70.5f, "r1", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale, false, false, true},
+    {0x00819ae8a6c820e0ull, 0x6f02c3d302e6661aull, 0, 256, 256, 128.0f, 127.5f, 70.5f, 70.5f, "l2", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale, false, false, true},
+    {0x0f8719aea33016abull, 0x6f02c3d302e6661aull, 0, 256, 256, 128.0f, 127.5f, 70.5f, 70.5f, "r2", 0.0f, 170.0f, 150.0f, false, 0, 0, 0, 0, 0, 0, BigKeyScale, false, false, true},
+};
+
+// port: the names of the pictures added for issue #27 (and the U3 cross and hold triangle the issue was about), with the
+// hash of their first mip (the same in 1.00 and 1.02; BilalReloaded's list names them so), for the log line of their first
+// draw (NoteKeyDraw): the player's log then tells where each one shows.
+struct NewPicture {
+    uint64_t hash, mip0;
+    const char* name;
+};
+constexpr NewPicture NewPictures[] = {
+    {0x1a48654003e29c98ull, 0x9edd4f2f0f64f6e5ull, "U1 square"},
+    {0x3275d05d617efea6ull, 0x9edd4f2f0f64f6e5ull, "U2 square"},
+    {0xd9ea4ff8b4a3f8dbull, 0x9edd4f2f0f64f6e5ull, "U3 square"},
+    {0x9d4281bd6e87c231ull, 0x2bf5d90eb864162full, "U1 cross"},
+    {0x26b6de0e097c1f4full, 0x2bf5d90eb864162full, "U2 cross"},
+    {0x7d3273d9fcd75b58ull, 0x305c2c731ec227e6ull, "U3 cross"},
+    {0xca555bf12dd7402bull, 0x4181f3ae6bd1efffull, "U3 hold triangle (pressed)"},
+    {0xde6288d2b457da2aull, 0x07ff3d0e4090be85ull, "U3 hold triangle"},
+    {0x9b0a8cbc05ecf2a8ull, 0x7af1abf688d8c824ull, "U1 circle"},
+    {0xeaef272f45c742abull, 0x7af1abf688d8c824ull, "U2 circle"},
+    {0xd3aa196b56f33b5cull, 0x5db884aa1bae54f9ull, "U2 triangle (sRGB copy)"},
+    {0x68c82b4c3d2dd054ull, 0xb88838d137123548ull, "U1 L1"},
+    {0x3088cabc28c64407ull, 0x4999c8b20a45cd6dull, "U1 R1"},
+    {0x6bc64bf89cedb394ull, 0x539b560401a1ac83ull, "U1 L2"},
+    {0x5c37b566874ea092ull, 0xe2c351d65c6a63f1ull, "U1 R2"},
+    {0xbb9876dcb7411382ull, 0xb88838d137123548ull, "U2 L1"},
+    {0x959aedb0dd685549ull, 0x4999c8b20a45cd6dull, "U2 R1"},
+    {0xa951be65dd3ef9a9ull, 0x539b560401a1ac83ull, "U2 L2"},
+    {0x7b69dab8a0f2f8e9ull, 0xe2c351d65c6a63f1ull, "U2 R2"},
+    {0x432493a7a5c8f56cull, 0x6c3fc301ede4114aull, "U3 L1"},
+    {0x2ae94c14c98413ddull, 0xbd74a617a879f120ull, "U3 R1"},
+    {0x00819ae8a6c820e0ull, 0x2e8ae3386e2a91ddull, "U3 L2"},
+    {0x0f8719aea33016abull, 0x784278339a5a55bfull, "U3 R2"},
 };
 
 enum class Role { Color, Halo, Disc };
@@ -3449,7 +3535,10 @@ bool PatchXboxHud(const KeyTarget& t, Role role, uint8_t* data, size_t size, uin
     const bool triangle = !std::strcmp(t.action, "triangle"), journal = !std::strcmp(t.action, "touchpad");
     // U3's other face buttons (A, B, X): only the pictures drawn by hand
     const bool circle = !std::strcmp(t.action, "circle") || !std::strcmp(t.action, "cross") || !std::strcmp(t.action, "square");
-    if (role != Role::Color || (!triangle && !journal && !circle)) {
+    // port: the shoulder buttons: the game's shoulder with LB RB LT RT in its lettering
+    const char* shoulder = !std::strcmp(t.action, "l1") ? "LB" : !std::strcmp(t.action, "r1") ? "RB"
+                           : !std::strcmp(t.action, "l2") ? "LT" : !std::strcmp(t.action, "r2") ? "RT" : nullptr;
+    if (role != Role::Color || (!triangle && !journal && !circle && !shoulder)) {
         return false;
     }
     const Levels layout = LayoutLevels(t.width, t.height, levels);
@@ -3460,6 +3549,36 @@ bool PatchXboxHud(const KeyTarget& t, Role role, uint8_t* data, size_t size, uin
     std::vector<uint8_t> level(size_t(t.width) * size_t(t.height) * 4);
     DecodeBc1(data, t.width, t.height, level.data());
     const XPic pic{level.data(), t.width, t.height};
+    // port: BilalReloaded's look (the default; BB_XBOX_STYLE=antik keeps the pictures below): the game's face button with its
+    // symbol replaced by the Xbox letter and the glow in the button's colour, U3's dark shoulders lettered LB RB LT RT. U1's and
+    // U2's grey shoulders (his port leaves them) and the journal keep the drawing below.
+    if (BbXboxBilal::Active() && !journal && (!shoulder || t.bc1_masks)) {
+        const char* label = shoulder ? (!std::strcmp(shoulder, "LB") ? "#LB" : !std::strcmp(shoulder, "RB") ? "#RB"
+                                        : !std::strcmp(shoulder, "LT") ? "#LT" : "#RT")
+                            : triangle                           ? "#Y"
+                            : !std::strcmp(t.action, "cross")    ? "#A"
+                            : !std::strcmp(t.action, "circle")   ? "#B"
+                                                                 : "#X";
+        const bool drawn = shoulder ? BbXboxBilal::RedrawShoulderPicture(level.data(), t.width, t.height, true, label)
+                                    : BbXboxBilal::RedrawFacePicture(level.data(), t.width, t.height, true, label);
+        if (drawn) {
+            ReencodeChain(std::move(level), t.width, t.height, Codec::Bc1, layout, data, 0.0f, 0.0f, float(t.width), float(t.height));
+            std::printf("KeyIcons: HUD button %s redrawn as %s, BilalReloaded's look (%dx%d)\n", t.action, label + 1, t.width, t.height);
+            return true;
+        }
+        std::printf("KeyIcons: HUD button %s: BilalReloaded's redraw found no button, antikmewzik's drawing\n", t.action);
+    }
+    if (shoulder) {
+        // (U3: cream lettering on the dark button; U1 and U2 letter it dark on grey: their buttons stay the game's)
+        const int x0 = int(t.cx) - 66, x1 = int(t.cx) + 66, y0 = int(t.cy) - 40, y1 = int(t.cy) + 44;
+        if (!XReplaceText(pic, font, std::max(x0, 0), std::max(y0, 0), std::min(x1, t.width), std::min(y1, t.height), 160.0f,
+                          shoulder, true)) {
+            return false;
+        }
+        ReencodeChain(std::move(level), t.width, t.height, Codec::Bc1, layout, data, 0.0f, 0.0f, float(t.width), float(t.height));
+        std::printf("KeyIcons: HUD button %s redrawn as %s (%dx%d)\n", t.action, shoulder, t.width, t.height);
+        return true;
+    }
     // the pictures drawn by hand, when they are there and of the right size
     uint32_t asset_id = 0;
     if (journal) {
@@ -3474,11 +3593,15 @@ bool PatchXboxHud(const KeyTarget& t, Role role, uint8_t* data, size_t size, uin
         case 0xd281f68d0ca6b604ull: asset_id = 21; break;
         case 0x0f2aa3306cf47da1ull: asset_id = 33; break;
         case 0x7d3273d9fcd75b58ull: asset_id = 30; break;
+        // port: U1's and U2's flat B and A are the same pictures as U3's (same first mip): the same hand-drawn ones
+        case 0x9b0a8cbc05ecf2a8ull: case 0xeaef272f45c742abull: asset_id = 33; break;
+        case 0x9d4281bd6e87c231ull: case 0x26b6de0e097c1f4full: asset_id = 30; break;
         case 0x2e8f1a37800214a7ull: asset_id = 36; break;
         case 0xcdde88dd024eeabeull: asset_id = 37; break;
         default: break;
         }
-    } else if (t.hash == 0xac68a6ce1c1540adull || t.hash == 0xc6e03b00d234a7cdull || t.hash == 0x7e16e7522ff5748full) {
+    } else if (t.hash == 0xac68a6ce1c1540adull || t.hash == 0xc6e03b00d234a7cdull || t.hash == 0x7e16e7522ff5748full ||
+               t.hash == 0xd3aa196b56f33b5cull) {
         asset_id = 1;
     } else if (t.hash == 0x4ae942741bdae0d1ull || t.hash == 0x07fabd1a89bf9ddbull) {
         asset_id = 2;
@@ -3502,6 +3625,19 @@ bool PatchXboxHud(const KeyTarget& t, Role role, uint8_t* data, size_t size, uin
         }
         ReencodeChain(std::move(level), t.width, t.height, Codec::Bc1, layout, data, 0.0f, 0.0f, float(t.width), float(t.height));
         std::printf("KeyIcons: HUD button %s: the Xbox picture (%dx%d)\n", t.action, t.width, t.height);
+        return true;
+    }
+    if (circle && !std::strcmp(t.action, "square") && t.width == 256) {
+        // port: the flat square (no picture drawn by hand): its symbol becomes a blue X, as the triangle's becomes a Y, and the
+        // halo takes the blue of the Xbox X
+        static const Color BlueX{76.0f, 148.0f, 240.0f}, HaloX{44.0f, 124.0f, 236.0f};
+        if (!XReplaceSymbol(pic, font, t.cx, t.cy, t.rx * 1.05f, t.ry * 1.5f, 16, 7, "X", t.rx * 1.0f, t.ry / t.rx, true, 4, true,
+                            &BlueX, 6)) {
+            return false;
+        }
+        XRecolorHalo(level, t.width, t.height, HaloX);
+        ReencodeChain(std::move(level), t.width, t.height, Codec::Bc1, layout, data, 0.0f, 0.0f, float(t.width), float(t.height));
+        std::printf("KeyIcons: HUD button square redrawn with its Xbox glyph (%dx%d)\n", t.width, t.height);
         return true;
     }
     if (circle) {
@@ -3737,6 +3873,127 @@ void NoteUnknownTexture(uint64_t hash, uint32_t width, uint32_t height, const ui
     if (noted.size() < 200 && noted.insert(hash).second) {
         std::printf("KeyIcons: HUD button texture not handled yet? hash %016llx, %ux%u, flat color (%d, %d, %d)\n",
                     (unsigned long long)hash, width, height, r, g, b);
+    }
+}
+
+namespace {
+// port: the 1.00 data (EU CUSA02343 1.00 = US CUSA02320 1.00) has the same first mip as 1.02 for every picture here, but
+// other small mips, so another hash of the whole texture: each 1.00 hash with the 1.02 one the tables use (from the paks:
+// u1data particle.pak, u2data/u3data hud.pak; a 1.00 texture whose bytes are another 1.02 texture is left out).
+constexpr uint64_t DataAliases[][2] = {
+    {0x5d43ae363706e879ull, 0xcf2985e2610ea662ull}, // U1 controller-image-color.tga
+    {0x82c52f850531c61full, 0x371acfb9c43daff0ull}, // U1 bp-up-button-up-trans.tga
+    {0xff6afc64d345526cull, 0x29d7777ccc66f17full}, // U1 bp-up-button-down-trans.tga
+    {0x0527bd042fd2be1eull, 0x31c161abb7d34b52ull}, // U1 bp-up-button.tga
+    {0x2280e374da59a4dcull, 0xac68a6ce1c1540adull}, // U1 triangle-button-color.tga
+    {0x3cb6027c8337ca84ull, 0x9d4281bd6e87c231ull}, // U1 x-button-color.tga
+    {0x29a2ef8aeeafe58dull, 0x2eacb0f28b9cc750ull}, // U1 Rotate-Analog-FRAME1-Trans.tga
+    {0xc72bb6733a34bf52ull, 0x6701a8a3c205d247ull}, // U1 Rotate-Analog-FRAME1.tga
+    {0x254de19e9879addaull, 0x54f1fc42fcf8c7f9ull}, // U1 Rotate-Analog-FRAME2-Trans.tga
+    {0x087f1dabfe3d9db2ull, 0x54d8148ace999c94ull}, // U1 Rotate-Analog-FRAME2.tga
+    {0x20ce112749905b96ull, 0x620fd1ff5352f5c7ull}, // U1 Rotate-Analog-FRAME3-Trans.tga
+    {0x18d65ae85dbebfceull, 0xf319078dc634e6d0ull}, // U1 Rotate-Analog-FRAME3.tga
+    {0x18eef87dd9cd56d9ull, 0xb4b1cbe8238a286bull}, // U1 Rotate-Analog-FRAME4-Trans.tga
+    {0x15470327d0c63780ull, 0x430b51bcdea8c965ull}, // U1 Rotate-Analog-FRAME4.tga
+    {0xa6575fb1bba910c7ull, 0x9b0a8cbc05ecf2a8ull}, // U1 circle-button-color.tga
+    {0x4698d96423b1dfdaull, 0xa893d1356e196b09ull}, // U1 button-small-trans.tga
+    {0xf9f0b42e2eb56a55ull, 0x1d9e47b4448b1f34ull}, // U1 button-large-trans.tga
+    {0xaad0bc7c485858ccull, 0x1a48654003e29c98ull}, // U1 square-button-color.tga
+    {0x4d2d4a3c26ddebb1ull, 0x6bc64bf89cedb394ull}, // U1 L2-button.tga
+    {0x97e69043fa3d0021ull, 0xd3aa196b56f33b5cull}, // U2 triangle-button-color.tga
+    {0x88a681e9e2a58d71ull, 0xe5ffdae4c88ca07dull}, // U2 button-DOWN-TRANS-ROUND.tga
+    {0xbea7eb91077d201cull, 0xf2829d9b5230cb2bull}, // U2 triangle-button-DOWN.tga
+    {0xd3a39f2121569c62ull, 0x96eef6ee07602555ull}, // U2 button-UP-TRANS-ROUND.tga
+    {0x07b20294207b5ed9ull, 0x07fabd1a89bf9ddbull}, // U2 triangle-button-UP.tga
+    {0x0e32d530f9576b65ull, 0xa5557ee8c3c38870ull}, // U2 journal-select-trans.tga
+    {0x3bed4971230ae119ull, 0x10ee44c6ce616ee4ull}, // U2 journal-select-color.tga
+    {0x21735d8085f26946ull, 0xc6e03b00d234a7cdull}, // U2 triangle-button-color.tga
+    {0x665118ff757997eeull, 0x26b6de0e097c1f4full}, // U2 x-button-color.tga
+    {0x5bba8a229c594ea1ull, 0xbb9876dcb7411382ull}, // U2 L1-button.tga
+    {0x4b7c6e2cd481383bull, 0x03bb6ceaa8f83b20ull}, // U2 button-TRANS-SHOULDER1.tga
+    {0x358aaa185b65cb38ull, 0x959aedb0dd685549ull}, // U2 R1-button.tga
+    {0xc9e3c36698a19e0aull, 0xc8c012c730b22939ull}, // U2 button-TRANS-SHOULDER2.tga
+    {0x3883c1bd872c327full, 0x7b69dab8a0f2f8e9ull}, // U2 R2-button.tga
+    {0x3be2f5ad62ac14a8ull, 0xeaef272f45c742abull}, // U2 circle-button-color.tga
+    {0xbe440042613ab698ull, 0xa5f8293a037fa06eull}, // U2 button-small-trans.tga
+    {0x85fa259c3f1ce353ull, 0x28097479d1e0fdd3ull}, // U2 button-large-trans.tga
+    {0xd75251f2e8123eb5ull, 0x3275d05d617efea6ull}, // U2 square-button-color.tga
+    {0xdbcf9a49eb2b6aeaull, 0xa951be65dd3ef9a9ull}, // U2 L2-button.tga
+    {0xff8591d13a24f8b0ull, 0x54c5ae40a5cb6d4eull}, // U2 up-button-down-trans.tga
+    {0xdf9cb3bd88afd013ull, 0xbe699cb5e4c57461ull}, // U2 up-button-up-trans.tga
+    {0xf3a3873b5bec3ab2ull, 0x2e528a3cffaf0059ull}, // U2 up-button.tga
+    {0x1151e319f44ccae6ull, 0xff11e0c8da8cf736ull}, // U3 controller-image-trans.tga
+    {0xe3ea53350d53ee03ull, 0x7d3273d9fcd75b58ull}, // U3 x-button-color.tga
+    {0x0b8fd145bd09a6deull, 0xe7ee4ecd41676109ull}, // U3 up-button-up-trans.tga
+    {0x7b1f8423207ccec7ull, 0x90a2254d1a6d063cull}, // U3 up-button-down-trans.tga
+    {0x4cab1c29c5e2e2a1ull, 0x75acc5a4dbcdc36full}, // U3 up-button.tga
+    {0x8761ad6fa09f8415ull, 0xe56cc1b653d4967bull}, // U3 button-UP-TRANS-ROUND.tga
+    {0x2bf664f950f38137ull, 0xde6288d2b457da2aull}, // U3 triangle-button-UP.tga
+    {0x7532ed1998c790b0ull, 0x7e16e7522ff5748full}, // U3 triangle-button-color.tga
+    {0xd82a8e3c8dbf7f3aull, 0xca555bf12dd7402bull}, // U3 triangle-button-DOWN.tga
+    {0xe9718935e7284835ull, 0x25d2534cfad65b5dull}, // U3 toward-analog-trans.tga
+    {0x36eb0ff521cc0044ull, 0xd5517ab261f4e90cull}, // U3 toward-analog-color.tga
+    {0xb7a13e53f169fb72ull, 0x08a9ae4743d4fb58ull}, // U3 away-analog-trans.tga
+    {0x6d2ef87c03b2b096ull, 0x2f20dd1ea3c43f82ull}, // U3 away-analog-color.tga
+    {0xfbf84a6bf5600425ull, 0x412777c1c2c78246ull}, // U3 middle-analog-trans.tga
+    {0xcd34574b3e4e113dull, 0xf3dfe70ef1fde14bull}, // U3 middle-analog-color.tga
+    {0x9ffef98a14a8091eull, 0x2e8f1a37800214a7ull}, // U3 square-button-up.tga
+    {0x2a5fa47b461dbd19ull, 0xd9ea4ff8b4a3f8dbull}, // U3 square-button-color.tga
+    {0xa1e0a8da44279a0eull, 0x6e70a93320e446a4ull}, // U3 button-down-trans-round.tga
+    {0xd02a2562a263c001ull, 0xcdde88dd024eeabeull}, // U3 square-button-down.tga
+    {0x1843f35b5d47827dull, 0x0f8719aea33016abull}, // U3 R2-button.tga
+    {0x5e6ffdeb214f6843ull, 0x2ae94c14c98413ddull}, // U3 R1-button.tga
+    {0xdf2ad78ebac855a9ull, 0x6f02c3d302e6661aull}, // U3 button-TRANS-SHOULDER2.tga
+    {0x318de8ce32581d3aull, 0x00819ae8a6c820e0ull}, // U3 L2-button.tga
+    {0xe2a77cbc2c9ab02bull, 0x9ea6a5f017075f83ull}, // U3 button-TRANS-SHOULDER1.tga
+    {0xcef2de72eb575203ull, 0x432493a7a5c8f56cull}, // U3 L1-button.tga
+    {0x6609237d9f9369f2ull, 0xddc72d271d3f1b61ull}, // U3 journal-select-trans.tga
+    {0x2083f51b192712bbull, 0x47dc0f9c27f1919bull}, // U3 journal-select-color.tga
+    {0x444f2b32ab2af83full, 0xbe8319885328ef21ull}, // U3 button-small-trans.tga
+    {0xbf08adf5e7d1bc52ull, 0x6119b944b20126d7ull}, // U3 button-large-trans.tga
+    {0xef5befd1c6b24663ull, 0x0f2aa3306cf47da1ull}, // U3 circle-button-color.tga
+    {0x55c9e9599bdc0837ull, 0xae75f527bc070bf0ull}, // U3 circle-button-up-trans.tga
+    {0x415d736a4f4caa98ull, 0xbda57268c785fa75ull}, // U3 circle-button-up.tga
+    {0xa997201417d89119ull, 0x35f9e8ad273591c5ull}, // U3 circle-button-down-trans.tga
+    {0xab41fac540be66d7ull, 0xd281f68d0ca6b604ull}, // U3 circle-button-down.tga
+};
+} // namespace
+
+uint64_t CanonicalHash(uint64_t hash) {
+    for (const auto& a : DataAliases) {
+        if (a[0] == hash) {
+            return a[1];
+        }
+    }
+    return hash;
+}
+
+void NoteKeyDraw(uint64_t hash) {
+    static std::mutex mutex;
+    static std::set<uint64_t> seen;
+    {
+        std::lock_guard<std::mutex> lock{mutex};
+        if (seen.size() > 256 || !seen.insert(hash).second) {
+            return;
+        }
+    }
+    const char* name = nullptr;
+    uint64_t mip0 = 0;
+    for (const NewPicture& n : NewPictures) {
+        if (n.hash == hash) {
+            name = n.name;
+            mip0 = n.mip0;
+        }
+    }
+    Role role = Role::Color;
+    const KeyTarget* t = FindKeyTarget(hash, &role);
+    if (name) {
+        std::printf("KeyIcons: first draw of the %s picture (texture %016llx, first mip %016llx), shown as %s\n", name,
+                    static_cast<unsigned long long>(hash), static_cast<unsigned long long>(mip0),
+                    g_input_mode == 0 ? "the bound key" : g_input_mode == 2 ? "the Xbox button" : "the game's button");
+    } else {
+        std::printf("KeyIcons: first draw of HUD button texture %016llx (%s%s)\n", static_cast<unsigned long long>(hash),
+                    t ? t->action : "stick or journal", role == Role::Color ? "" : role == Role::Halo ? ", halo mask" : ", disc mask");
     }
 }
 

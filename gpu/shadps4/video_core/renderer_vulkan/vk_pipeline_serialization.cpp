@@ -215,10 +215,25 @@ void RegisterShaderMeta(const Shader::Info& info,
                                        fmt::format("{:#018x}", perm_hash), ar.TakeOff());
 }
 
+/// bbport: a full preparation in play saves what it prepared under the page (BB_PREP_PAGE_SAVE=0: behind the game).
+static bool PageSavesShaders() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_PREP_PAGE_SAVE");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
 /// The shader cache name of a translated variant. Shaders whose translation depends on a switch
 /// without a cache version bit (BB_EFFECT_LOOP_CLAMP) get a suffix: binaries saved before it (or
 /// with it off) are not taken for it, and the rest of the cache is kept.
 static std::string BinaryName(u64 pgm_hash, size_t perm_idx) {
+    // _bs1 (BB_SCOPE_SPLIT_BARRIER): the shaders whose barriers it moves out of a branch. Shader
+    // preparation of all three games' lists with BB_BARRIER_CHECK=1 found one: U3's shadow-filter
+    // prefix sum cs f8fa9165 (the Intel GPU hang). Only it is translated again, not the whole cache.
+    if (pgm_hash == 0xf8fa9165 && Shader::Gcn::ScopeSplitBarrier()) {
+        return fmt::format("{:#018x}_{}_bs1", pgm_hash, perm_idx);
+    }
     // _lc2: pixel shader 689d1af9 (its first clamp builds patched nothing; not to be taken).
     // _lds4 (BilalReloaded): shaders that gained barriers between the halves of a 64-lane wave.
     const char* lds = Shader::Optimization::MultiwaveLdsBarriers(pgm_hash) ? "_lds4" : "";
@@ -1622,6 +1637,11 @@ void PipelineCache::WarmUpThread() {
         const std::filesystem::path list_path{ship_list};
         prepared_marker = db.Directory() / ("prepared_" + list_path.stem().string());
         prepared_stamp = std::to_string(std::filesystem::file_size(list_path, ec));
+        // The jitter in the vertex shaders (non-NVIDIA, runtime_info.h ClipJitter) changes every vertex pipeline:
+        // a cache prepared without it is prepared again once.
+        if (Shader::ClipJitter::enabled) {
+            prepared_stamp += " clip-jitter " + std::to_string(Shader::ClipJitter::Version);
+        }
     }
     // BB_PREPARE_ONLY=1 (the launcher's Prepare shaders button): no window and no game, the progress goes to the
     // launcher (PrepareShadersWithoutWindow); preparation runs at full speed as on the page.
@@ -1652,6 +1672,7 @@ void PipelineCache::WarmUpThread() {
     } prep_screen_off;
     if (prep_screen) {
         BbOverlay::SetPreparationScreen(true);
+        BbOverlay::SetPreparationSaves(ship_list != nullptr && PageSavesShaders());
     }
 
     if (const char* dump = std::getenv("BB_SPEC_DUMP")) {
@@ -2373,6 +2394,7 @@ void PipelineCache::WarmUpThread() {
         std::array<vk::ShaderModule, MaxShaderStages> modules{};
         std::optional<Shader::Gcn::FetchShaderData> fetch_shader;
         std::array<u32, MaxShaderStages> starts{}, counts{};
+        bool clip_jitter = false;
         for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
             const auto hash = entry.gkey.stage_hashes[stage];
             if (!hash) {
@@ -2394,6 +2416,18 @@ void PipelineCache::WarmUpThread() {
             modules[stage] = it->second->module;
             starts[stage] = it->second->spec.start.unified;
             const auto& own_spec = it->second->spec;
+            clip_jitter |= own_spec.runtime_info.hw_stage == Shader::HwStage::Vertex &&
+                           own_spec.runtime_info.hw.vs.clip_jitter != 0;
+            // (runtime_info.h, ClipJitter) A stored vertex shader from before the jitter moved into the shaders: left
+            // to the game, which builds it with the jitter code. Mixed with new ones, the depth pre-pass and the main
+            // pass of the same geometry would take the jitter two ways and could miss each other's depth. Its
+            // key goes (no use to this driver again; the preparation, run again by the stamp, builds the new ones).
+            if (Shader::ClipJitter::enabled && own_spec.runtime_info.hw_stage == Shader::HwStage::Vertex &&
+                !own_spec.runtime_info.hw.vs.clip_disable && own_spec.runtime_info.hw.vs.clip_jitter == 0) {
+                ++stale_no_stage;
+                remove_key(i, removed_stale);
+                return;
+            }
             counts[stage] = u32(own_spec.buffers.size() + own_spec.images.size() + own_spec.samplers.size());
             if (it->second->fetch_shader) {
                 fetch_shader = it->second->fetch_shader;
@@ -2452,6 +2486,7 @@ void PipelineCache::WarmUpThread() {
             return;
         }
         pipeline->RebindStages(program_infos);
+        pipeline->SetClipJitter(clip_jitter);
         bool added = false;
         {
             std::unique_lock lock{pipelines_mutex};
@@ -2925,8 +2960,40 @@ void PipelineCache::WarmUpThread() {
                 t_ready);
     // bbport: preparation is done: the game's frames may go out; a variant list's first launch leaves the
     // "prepared" marker, so later launches load in the background with the corner box only.
+    // bbport: a full preparation in play (the page) also saves what it prepared before the game goes on: the ~13,000
+    // shader files of a first U3 launch were written behind the game, which ran slowly for a minute or two on an
+    // Intel laptop until they were on disk (and every time after clearing the shaders; a restart was smooth).
+    // BB_PREP_PAGE_SAVE=0: they are written behind the game, as before.
+    // A very slow disk (a player's: ~1.1 s per write with 4 writers, 1584 queued = minutes) would keep the page up
+    // for that long: once 2 s of saving say the rest would take more than 20 s, the page closes and the rest is
+    // written behind the game, as before.
+    if (prep_screen && ship_list && PageSavesShaders()) {
+        const double t_save = elapsed_ms();
+        const u32 total = db.PendingWrites();
+        const auto start = std::chrono::steady_clock::now();
+        const auto end = start + std::chrono::seconds(60);
+        bool too_slow = false;
+        while (db.PendingWrites() != 0 && std::chrono::steady_clock::now() < end) {
+            const u32 left = db.PendingWrites();
+            BbOverlay::SetShaderPreparation(4, total > left ? total - left : 0, total);
+            const double spent = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            const u32 saved = total > left ? total - left : 0;
+            if (spent >= 2.0 && (saved == 0 || spent / saved * left > 20.0)) {
+                too_slow = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        BbOverlay::SetShaderPreparation(0, 0, 0);
+        const u32 left = db.PendingWrites();
+        std::printf("Preparation: %u of %u shader files saved under the page in %.0f ms%s\n", total - std::min(left, total),
+                    total, elapsed_ms() - t_save,
+                    left ? (too_slow ? " (the disk is slow: the rest behind the game)" : " (the rest behind the game)")
+                         : "");
+    }
     if (prep_screen) {
         BbOverlay::SetPreparationScreen(false);
+        BbOverlay::SetPreparationSaves(false);
         std::printf("Preparation screen: shown for %.0f ms\n", elapsed_ms());
     }
     if (ship_list) {

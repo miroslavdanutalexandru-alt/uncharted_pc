@@ -11,6 +11,10 @@ void bbgpu_mouse_configure(int look) { (void)look; }
 void bbgpu_overlay_key_configure(int slot, int kind, int code) { (void)slot; (void)kind; (void)code; }
 void bbgpu_share_key_configure(int slot, int kind, int code) { (void)slot; (void)kind; (void)code; }
 void bbgpu_mouse_rate(double window_s, float *rate_x, float *rate_y) { (void)window_s; *rate_x=*rate_y=0.0f; }
+int runtime_mouselook_enabled(void) { return 1; }
+unsigned runtime_mouselook_calls(void) { return 0; }
+void runtime_mouselook_pause(int paused) { (void)paused; }
+void runtime_mouselook_trace_pad(int direct, float stick_x, float stick_y) { (void)direct; (void)stick_x; (void)stick_y; }
 int bbgpu_mouse_sample(float *dx, float *dy, uint32_t *buttons, int *wheel) {
     *dx=*dy=0; *buttons=0; *wheel=0;
     return 0;
@@ -27,6 +31,12 @@ void bbgpu_open_controls(void) {}
 int bbgpu_controls_changed(void) { return 0; }
 int bbgpu_input_mode(void) { return 0; }
 uint32_t bbgpu_active_gamepad(void) { return 0; }
+void bbgpu_menu_cursor(int open) { (void)open; }
+int runtime_menumouse_active(void) { return 0; }
+uint32_t runtime_menumouse_buttons(const bool *keys, uint32_t mouse, int wheel, int scripted, float sx, float sy) {
+    (void)keys; (void)mouse; (void)wheel; (void)scripted; (void)sx; (void)sy;
+    return 0;
+}
 uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *name) {
     (void)table; (void)count; (void)name;
     return 0;

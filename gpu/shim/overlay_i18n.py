@@ -13,6 +13,89 @@ def L(es, pt, fr, de, it, ja):
 
 
 TRANSLATIONS = {
+    # ---- Controls page (keyboard and mouse; texts shared with the launcher's Controls page) ---------------------
+    'Cross ✕': L(
+        'Cruz ✕', 'Cruz ✕', 'Croix ✕', 'Kreuz ✕', 'Croce ✕', 'バツ ×'),
+    'Circle ○': L(
+        'Círculo ○', 'Círculo ○', 'Rond ○', 'Kreis ○', 'Cerchio ○', 'マル ○'),
+    'Square □': L(
+        'Cuadrado □', 'Quadrado □', 'Carré □', 'Quadrat □', 'Quadrato □', 'シカク'),
+    'Triangle △': L(
+        'Triángulo △', 'Triângulo △', 'Triangle △', 'Dreieck △', 'Triangolo △', 'サンカク △'),
+    'L2 (aim)': L(
+        'L2 (apuntar)', 'L2 (mirar)', 'L2 (viser)', 'L2 (zielen)', 'L2 (mira)', 'L2（照準）'),
+    'R2 (fire)': L(
+        'R2 (disparar)', 'R2 (atirar)', 'R2 (tirer)', 'R2 (schießen)', 'R2 (spara)', 'R2（ショット）'),
+    'Options': L(
+        'Options', 'Options', 'Options', 'Options', 'Options', 'OPTIONS'),
+    'Touchpad': L(
+        'Panel táctil', 'Touchpad', 'Pavé tactile', 'Touchpad', 'Touchpad', 'タッチパッド'),
+    'D-pad up': L(
+        'Cruceta arriba', 'Direcional para cima', 'Croix directionnelle haut', 'Steuerkreuz oben', 'Croce direzionale su', '方向キー上'),
+    'D-pad down': L(
+        'Cruceta abajo', 'Direcional para baixo', 'Croix directionnelle bas', 'Steuerkreuz unten', 'Croce direzionale giù', '方向キー下'),
+    'D-pad left': L(
+        'Cruceta izquierda', 'Direcional para a esquerda', 'Croix directionnelle gauche', 'Steuerkreuz links', 'Croce direzionale sinistra', '方向キー左'),
+    'D-pad right': L(
+        'Cruceta derecha', 'Direcional para a direita', 'Croix directionnelle droite', 'Steuerkreuz rechts', 'Croce direzionale destra', '方向キー右'),
+    'Move forward': L(
+        'Avanzar', 'Mover para frente', 'Avancer', 'Vorwärts gehen', 'Muoviti avanti', '前に移動'),
+    'Move back': L(
+        'Retroceder', 'Mover para trás', 'Reculer', 'Rückwärts gehen', 'Muoviti indietro', '後ろに移動'),
+    'Move left': L(
+        'Moverse a la izquierda', 'Mover para a esquerda', 'Aller à gauche', 'Nach links gehen', 'Muoviti a sinistra', '左に移動'),
+    'Move right': L(
+        'Moverse a la derecha', 'Mover para a direita', 'Aller à droite', 'Nach rechts gehen', 'Muoviti a destra', '右に移動'),
+    'Look up': L(
+        'Mirar arriba', 'Olhar para cima', 'Regarder en haut', 'Nach oben schauen', 'Guarda in alto', '上を見る'),
+    'Look down': L(
+        'Mirar abajo', 'Olhar para baixo', 'Regarder en bas', 'Nach unten schauen', 'Guarda in basso', '下を見る'),
+    'Look left': L(
+        'Mirar a la izquierda', 'Olhar para a esquerda', 'Regarder à gauche', 'Nach links schauen', 'Guarda a sinistra', '左を見る'),
+    'Look right': L(
+        'Mirar a la derecha', 'Olhar para a direita', 'Regarder à droite', 'Nach rechts schauen', 'Guarda a destra', '右を見る'),
+    'Turn valve / wheel counter-clockwise (hold)': L(
+        'Girar válvula / rueda en sentido antihorario (mantener)', 'Girar válvula / roda no sentido anti-horário (segurar)', 'Tourner une vanne / roue dans le sens antihoraire (maintenir)', 'Ventil / Rad gegen den Uhrzeigersinn drehen (halten)', 'Girare valvola / ruota in senso antiorario (tenere premuto)', 'バルブ／ハンドルを左回りに回す（押したまま）'),
+    'Turn valve / wheel clockwise (hold)': L(
+        'Girar válvula / rueda en sentido horario (mantener)', 'Girar válvula / roda no sentido horário (segurar)', 'Tourner une vanne / roue dans le sens horaire (maintenir)', 'Ventil / Rad im Uhrzeigersinn drehen (halten)', 'Girare valvola / ruota in senso orario (tenere premuto)', 'バルブ／ハンドルを右回りに回す（押したまま）'),
+    'Walk (hold with the movement keys)': L(
+        'Caminar (mantener con las teclas de movimiento)', 'Andar (segurar com as teclas de movimento)', 'Marcher (maintenir avec les touches de déplacement)', 'Gehen (mit den Bewegungstasten halten)', 'Camminare (tenere premuto con i tasti di movimento)', 'あるく（移動キーと同時に押したまま）'),
+    'The game was not started from the launcher (no input.ini): changes are not saved.': L(
+        'El juego no se inició desde el launcher (no hay input.ini): los cambios no se guardan.', 'O jogo não foi iniciado pelo launcher (sem input.ini): as mudanças não são salvas.', 'Le jeu n’a pas été lancé depuis le launcher (pas d’input.ini) : les changements ne sont pas enregistrés.', 'Das Spiel wurde nicht über den Launcher gestartet (keine input.ini): Änderungen werden nicht gespeichert.', 'Il gioco non è stato avviato dal launcher (nessun input.ini): le modifiche non vengono salvate.', 'ゲームがランチャーから起動されていません（input.ini がありません）。変更は保存されません。'),
+    'Could not write input.ini.': L(
+        'No se pudo escribir input.ini.', 'Não foi possível gravar o input.ini.', 'Impossible d’écrire input.ini.', 'input.ini konnte nicht geschrieben werden.', 'Impossibile scrivere input.ini.', 'input.ini を書き込めませんでした。'),
+    'binding removed': L(
+        'asignación quitada', 'atribuição removida', 'touche retirée', 'Belegung entfernt', 'assegnazione rimossa', 'キーの設定を削除しました'),
+    'Cancelled.': L(
+        'Cancelado.', 'Cancelado.', 'Annulé.', 'Abgebrochen.', 'Annullato.', 'キャンセルしました。'),
+    'Insert opens the in-game settings menu.': L(
+        'Insert abre el menú de ajustes del juego.', 'Insert abre o menu de configurações dentro do jogo.', 'Insert ouvre le menu des paramètres en jeu.', 'Insert öffnet das Einstellungsmenü im Spiel.', 'Insert apre il menu delle impostazioni nel gioco.', 'Insert でゲーム内の設定メニューが開きます。'),
+    'Left Alt frees the mouse cursor while held.': L(
+        'Alt izquierdo libera el cursor del ratón mientras lo mantienes pulsado.', 'Alt esquerdo libera o cursor do mouse enquanto você o segura.', 'Alt gauche libère le curseur de la souris tant que vous le maintenez.', 'Linkes Alt gibt den Mauszeiger frei, solange du es hältst.', 'Alt sinistro libera il cursore del mouse finché lo tieni premuto.', '左 Alt を押している間はマウスカーソルを使えます。'),
+    "Keyboard and mouse: the same settings as the launcher's Controls page, saved in input.ini. Changes work at once; the launcher takes them over the next time it starts.": L(
+        'Teclado y ratón: los mismos ajustes que la página Controles del launcher, guardados en input.ini. Los cambios funcionan al instante; el launcher los adopta la próxima vez que se inicie.', 'Teclado e mouse: as mesmas configurações da página Controles do launcher, salvas no input.ini. As mudanças valem na hora; o launcher as adota na próxima vez que iniciar.', 'Clavier et souris : les mêmes réglages que la page Commandes du launcher, enregistrés dans input.ini. Les changements s’appliquent tout de suite ; le launcher les reprend à son prochain démarrage.', 'Tastatur und Maus: dieselben Einstellungen wie auf der Seite Steuerung des Launchers, gespeichert in input.ini. Änderungen wirken sofort; der Launcher übernimmt sie beim nächsten Start.', 'Tastiera e mouse: le stesse impostazioni della pagina Comandi del launcher, salvate in input.ini. Le modifiche valgono subito; il launcher le adotta al prossimo avvio.', 'キーボードとマウス: ランチャーの Controls ページと同じ設定で、input.ini に保存されます。変更はすぐに反映され、ランチャーは次回の起動時にそれを使います。'),
+    'Look around with the mouse': L(
+        'Mover la cámara con el ratón', 'Mover a câmera com o mouse', 'Orienter la caméra avec la souris', 'Mit der Maus umsehen', 'Guarda intorno con il mouse', 'マウスでカメラを動かす'),
+    'The cursor stays in the game window; hold Left Alt (or switch windows) to free it.': L(
+        'El cursor se queda en la ventana del juego; mantén Alt izquierdo (o cambia de ventana) para liberarlo.', 'O cursor fica na janela do jogo; segure Alt esquerdo (ou troque de janela) para liberá-lo.', 'Le curseur reste dans la fenêtre du jeu ; maintenez Alt gauche (ou changez de fenêtre) pour le libérer.', 'Der Mauszeiger bleibt im Spielfenster; halte linkes Alt (oder wechsle das Fenster), um ihn freizugeben.', 'Il cursore resta nella finestra del gioco; tieni premuto Alt sinistro (o cambia finestra) per liberarlo.', 'カーソルはゲームのウィンドウ内にとどまります。左 Alt を押している間（またはウィンドウを変えると）使えます。'),
+    'Invert the mouse vertically': L(
+        'Invertir verticalmente el ratón', 'Inverter o mouse verticalmente', 'Inverser verticalement la souris', 'Maus vertikal umkehren', 'Inverti verticalmente il mouse', 'マウスの上下を反転'),
+    'Keyboard and mouse buttons': L(
+        'Teclado y botones del ratón', 'Teclado e botões do mouse', 'Clavier et boutons de la souris', 'Tastatur- und Maustasten', 'Tasti di tastiera e mouse', 'キーボードとマウスのボタン'),
+    'Click a box, then press a key or a mouse button (the wheel counts too); Esc cancels. x removes a binding. Each action can have two.': L(
+        'Haz clic en una casilla y pulsa una tecla o un botón del ratón (la rueda también cuenta); Esc cancela. x quita una asignación. Cada acción puede tener dos.', 'Clique em uma caixa e pressione uma tecla ou um botão do mouse (a roda também conta); Esc cancela. x remove uma atribuição. Cada ação pode ter duas.', 'Cliquez sur une case, puis appuyez sur une touche ou un bouton de la souris (la molette compte aussi) ; Échap annule. x retire une touche. Chaque action peut en avoir deux.', 'Klicke auf ein Feld und drücke dann eine Taste oder Maustaste (das Mausrad zählt auch); Esc bricht ab. x entfernt eine Belegung. Jede Aktion kann zwei haben.', "Fai clic su una casella, poi premi un tasto o un pulsante del mouse (vale anche la rotellina); Esc annulla. x rimuove un'assegnazione. Ogni azione può averne due.", 'ボックスをクリックしてから、キーまたはマウスのボタンを押してください（ホイールも使えます）。Esc でキャンセルします。x でキーの設定を削除します。それぞれ2つまで設定できます。'),
+    'Press a key…': L(
+        'Pulsa una tecla…', 'Pressione uma tecla…', 'Appuyez sur une touche…', 'Drücke eine Taste…', 'Premi un tasto…', 'キーを押してください…'),
+    'Default keys': L(
+        'Teclas predeterminadas', 'Teclas padrão', 'Touches par défaut', 'Standardtasten', 'Tasti predefiniti', 'キーを元に戻す'),
+    'Walk speed': L(
+        'Velocidad al caminar', 'Velocidade ao andar', 'Vitesse de marche', 'Gehgeschwindigkeit', 'Velocità di camminata', 'あるくスピード'),
+    'How far the walk key pushes the stick. Default is 65%; below about 55% the games do not move the character.': L(
+        'Cuánto empuja el stick la tecla de caminar. El valor predeterminado es 65%; por debajo de un 55% los juegos no mueven al personaje.', 'Quanto a tecla de andar empurra o analógico. O padrão é 65%; abaixo de uns 55% os jogos não movem o personagem.', 'Jusqu’où la touche de marche pousse le stick. Par défaut 65 % ; en dessous d’environ 55 %, les jeux ne déplacent pas le personnage.', 'Wie weit die Gehtaste den Stick drückt. Standard ist 65 %; unter etwa 55 % bewegen die Spiele die Figur nicht.', 'Quanto il tasto per camminare spinge la levetta. Il predefinito è 65%; sotto circa il 55% i giochi non muovono il personaggio.', 'あるくキーでスティックをどこまで動かすか。初めは65%です。約55%未満ではキャラクターが動きません。'),
+    "The controller's buttons, vibration and the button pictures: in the launcher's Controls page.": L(
+        'Los botones del mando, la vibración y las imágenes de los botones: en la página Controles del launcher.', 'Os botões do controle, a vibração e as imagens dos botões: na página Controles do launcher.', 'Les boutons de la manette, les vibrations et les images des boutons : dans la page Commandes du launcher.', 'Die Tasten des Controllers, die Vibration und die Tastenbilder: auf der Seite Steuerung des Launchers.', 'I pulsanti del controller, la vibrazione e le immagini dei pulsanti: nella pagina Comandi del launcher.', 'コントローラーのボタン、バイブレーション、ボタンの画像: ランチャーの Controls ページで設定します。'),
+    'Controls': L(
+        'Controles', 'Controles', 'Commandes', 'Steuerung', 'Comandi', 'コントロール'),
     # ---- Settings page -------------------------------------------------------------------------------------------
     'Uncharted — settings  (Insert / L3+R3)': L(
         'Uncharted — ajustes  (Insert / L3+R3)', 'Uncharted — configurações  (Insert / L3+R3)',
@@ -319,58 +402,51 @@ TRANSLATIONS = {
         'I salti ai checkpoint non sono disponibili per questa versione del gioco.',
         'このバージョンのゲームではチェックポイントへのジャンプは利用できません。'),
     'Now: %s': L('Ahora: %s', 'Agora: %s', 'Actuellement : %s', 'Jetzt: %s', 'Ora: %s', '現在: %s'),
-    'Practice mode: the game saves to a practice copy until you restart it. Your own save and story save are not '
-    'touched.': L(
-        'Modo práctica: el juego guarda en una copia de práctica hasta que lo reinicies. Tu partida y tu partida de la '
-        'historia no se tocan.',
-        'Modo de treino: o jogo salva em uma cópia de treino até você reiniciá-lo. Seu jogo salvo e o jogo salvo da '
-        'história não são alterados.',
-        'Mode entraînement : le jeu sauvegarde dans une copie d’entraînement jusqu’à ce que vous le redémarriez. Votre '
-        'sauvegarde et votre sauvegarde de l’histoire ne sont pas modifiées.',
-        'Übungsmodus: Das Spiel speichert in eine Übungskopie, bis du es neu startest. Dein Spielstand und dein '
-        'Story-Spielstand bleiben unberührt.',
-        'Modalità pratica: il gioco salva su una copia di pratica finché non lo riavvii. Il tuo salvataggio e il '
-        'salvataggio della storia non vengono toccati.',
-        '練習モード: ゲームを再起動するまで、ゲームは練習用コピーにセーブします。あなたのセーブデータと'
-        'ストーリーセーブは変更されません。'),
+    'Practice mode: the game saves to a practice copy until you restart it. Your own games are not touched.': L(
+        'Modo práctica: el juego guarda en una copia de práctica hasta que lo reinicies. Tus partidas no se tocan.',
+        'Modo de treino: o jogo salva em uma cópia de treino até você reiniciá-lo. Seus jogos não são alterados.',
+        'Mode entraînement : le jeu sauvegarde dans une copie d’entraînement jusqu’à ce que vous le redémarriez. Vos '
+        'parties ne sont pas modifiées.',
+        'Übungsmodus: Das Spiel speichert in eine Übungskopie, bis du es neu startest. Deine Spiele bleiben unberührt.',
+        'Modalità pratica: il gioco salva su una copia di pratica finché non lo riavvii. Le tue partite non vengono '
+        'toccate.',
+        '練習モード: ゲームを再起動するまで、ゲームは練習用コピーにセーブします。あなたのゲームは変更されません。'),
     'Keep this progress': L('Conservar este progreso', 'Manter este progresso', 'Garder cette progression',
                             'Diesen Fortschritt behalten', 'Mantieni questi progressi', 'この進行状況を残す'),
-    'To carry on from here for real (for example past a place that does not work): the game restarts and Continue '
-    'starts at the practice save, which becomes your save and your story save. Your save from before is kept in Save '
-    'slots as "Before the last load".': L(
-        'Para seguir desde aquí de verdad (por ejemplo, tras un punto que no funciona): el juego se reinicia y '
-        'Continuar empieza en la partida de práctica, que pasa a ser tu partida y tu partida de la historia. Tu partida '
-        'anterior se conserva en Ranuras de guardado como “Antes de la última carga”.',
-        'Para continuar daqui de verdade (por exemplo, depois de um trecho que não funciona): o jogo reinicia e '
-        'Continuar começa no jogo salvo de treino, que passa a ser o seu jogo salvo e o jogo salvo da história. Seu '
-        'jogo salvo anterior fica em Slots de salvamento como “Antes do último carregamento”.',
-        'Pour continuer d’ici pour de bon (par exemple après un passage qui ne fonctionne pas) : le jeu redémarre et '
-        'Continuer reprend à la sauvegarde d’entraînement, qui devient votre sauvegarde et votre sauvegarde de '
-        'l’histoire. Votre sauvegarde précédente est conservée dans Emplacements de sauvegarde sous « Avant le dernier '
-        'chargement ».',
-        'Um von hier aus wirklich weiterzuspielen (etwa hinter einer Stelle, die nicht funktioniert): Das Spiel '
-        'startet neu und Fortsetzen beginnt beim Übungsspielstand, der dein Spielstand und dein Story-Spielstand wird. '
-        'Dein bisheriger Spielstand bleibt unter Speicherplätze als „Vor dem letzten Laden“ erhalten.',
-        "Per proseguire davvero da qui (ad esempio oltre un punto che non funziona): il gioco si riavvia e Continua "
-        "parte dal salvataggio di pratica, che diventa il tuo salvataggio e il salvataggio della storia. Il "
-        "salvataggio precedente resta in Slot di salvataggio come “Prima dell'ultimo caricamento”.",
-        'ここから本当に続ける場合(うまく動かない場所を越えた後など): ゲームが再起動し、コンティニューは'
-        '練習用セーブから始まります。それがあなたのセーブデータとストーリーセーブになります。以前のセーブデータは'
-        'セーブスロットに「前回のロード前」として残ります。'),
-    'Make the practice save your save? The game restarts and Continue starts there. Your save from before is kept as '
-    '"Before the last load".': L(
-        '¿Convertir la partida de práctica en tu partida? El juego se reinicia y Continuar empieza ahí. Tu partida '
-        'anterior se conserva como “Antes de la última carga”.',
-        'Tornar o jogo salvo de treino o seu jogo salvo? O jogo reinicia e Continuar começa ali. Seu jogo salvo '
-        'anterior fica como “Antes do último carregamento”.',
-        'Faire de la sauvegarde d’entraînement votre sauvegarde ? Le jeu redémarre et Continuer reprend là. Votre '
-        'sauvegarde précédente est conservée sous « Avant le dernier chargement ».',
-        'Den Übungsspielstand zu deinem Spielstand machen? Das Spiel startet neu und Fortsetzen beginnt dort. Dein '
-        'bisheriger Spielstand bleibt als „Vor dem letzten Laden“ erhalten.',
-        "Rendere il salvataggio di pratica il tuo salvataggio? Il gioco si riavvia e Continua parte da lì. Il "
-        "salvataggio precedente resta come “Prima dell'ultimo caricamento”.",
-        '練習用セーブをあなたのセーブデータにしますか？ゲームが再起動し、コンティニューはそこから始まります。'
-        '以前のセーブデータは「前回のロード前」として残ります。'),
+    'To carry on from here for real (for example past a place that does not work): the practice save becomes a new '
+    'game of its own, next to your other games, and the game restarts with Continue there. Your other games stay as '
+    'they are.': L(
+        'Para seguir desde aquí de verdad (por ejemplo, tras un punto que no funciona): la partida de práctica pasa a '
+        'ser una partida nueva, junto a tus otras partidas, y el juego se reinicia con Continuar ahí. Tus otras '
+        'partidas se quedan como están.',
+        'Para continuar daqui de verdade (por exemplo, depois de um trecho que não funciona): o jogo salvo de treino '
+        'vira um jogo novo, ao lado dos seus outros jogos, e o jogo reinicia com Continuar ali. Seus outros jogos '
+        'ficam como estão.',
+        'Pour continuer d’ici pour de bon (par exemple après un passage qui ne fonctionne pas) : la sauvegarde '
+        'd’entraînement devient une nouvelle partie, à côté de vos autres parties, et le jeu redémarre avec Continuer '
+        'là. Vos autres parties restent telles quelles.',
+        'Um von hier aus wirklich weiterzuspielen (etwa hinter einer Stelle, die nicht funktioniert): Der '
+        'Übungsspielstand wird ein eigenes neues Spiel neben deinen anderen Spielen, und das Spiel startet neu mit '
+        'Fortsetzen dort. Deine anderen Spiele bleiben, wie sie sind.',
+        "Per proseguire davvero da qui (ad esempio oltre un punto che non funziona): il salvataggio di pratica diventa "
+        "una nuova partita, accanto alle tue altre partite, e il gioco si riavvia con Continua da lì. Le tue altre "
+        "partite restano come sono.",
+        'ここから本当に続ける場合(うまく動かない場所を越えた後など): 練習用セーブが、ほかのゲームとは別の新しい'
+        'ゲームになり、ゲームが再起動してコンティニューはそこから始まります。ほかのゲームはそのままです。'),
+    'Keep the practice save as a new game? The game restarts and Continue starts there. Your other games stay as '
+    'they are.': L(
+        '¿Conservar la partida de práctica como una partida nueva? El juego se reinicia y Continuar empieza ahí. Tus '
+        'otras partidas se quedan como están.',
+        'Manter o jogo salvo de treino como um jogo novo? O jogo reinicia e Continuar começa ali. Seus outros jogos '
+        'ficam como estão.',
+        'Garder la sauvegarde d’entraînement comme nouvelle partie ? Le jeu redémarre et Continuer reprend là. Vos '
+        'autres parties restent telles quelles.',
+        'Den Übungsspielstand als neues Spiel behalten? Das Spiel startet neu und Fortsetzen beginnt dort. Deine '
+        'anderen Spiele bleiben, wie sie sind.',
+        "Mantenere il salvataggio di pratica come nuova partita? Il gioco si riavvia e Continua parte da lì. Le tue "
+        "altre partite restano come sono.",
+        '練習用セーブを新しいゲームとして残しますか？ゲームが再起動し、コンティニューはそこから始まります。'
+        'ほかのゲームはそのままです。'),
     'Yes, keep it': L('Sí, conservarla', 'Sim, manter', 'Oui, la garder', 'Ja, behalten', 'Sì, mantienilo',
                       'はい、残します'),
     'Jumping turns on practice mode: until the game restarts, it saves to a practice copy, not to your own save.': L(
@@ -667,6 +743,12 @@ TRANSLATIONS = {
         'Passo 2 di 2: compilazione per la tua scheda video', '手順 2/2: グラフィックカード向けにコンパイル中'),
     'Finishing...': L('Finalizando...', 'Finalizando...', 'Finalisation...', 'Wird abgeschlossen...',
                       'Completamento...', '完了処理中...'),
+    # "of 3": a full preparation in play also saves under the page (step 3).
+    'Step 1 of 3: finding the shaders in your game files (only this once)': L('Paso 1 de 3: buscando los shaders en los archivos del juego (solo esta vez)', 'Etapa 1 de 3: procurando os shaders nos arquivos do jogo (só desta vez)', 'Étape 1 sur 3 : recherche des shaders dans les fichiers du jeu (cette fois seulement)', 'Schritt 1 von 3: Shader in deinen Spieldateien suchen (nur dieses eine Mal)', 'Passo 1 di 3: ricerca degli shader nei file del gioco (solo questa volta)', '手順 1/3: ゲームファイルからシェーダーを検索中(初回のみ)'),
+    'Step 1 of 3: loading shaders': L('Paso 1 de 3: cargando los shaders', 'Etapa 1 de 3: carregando os shaders', 'Étape 1 sur 3 : chargement des shaders', 'Schritt 1 von 3: Shader werden geladen', 'Passo 1 di 3: caricamento degli shader', '手順 1/3: シェーダーを読み込み中'),
+    'Step 1 of 3: building shaders from your game files': L('Paso 1 de 3: creando los shaders a partir de los archivos del juego', 'Etapa 1 de 3: criando os shaders a partir dos arquivos do jogo', 'Étape 1 sur 3 : création des shaders à partir des fichiers du jeu', 'Schritt 1 von 3: Shader aus deinen Spieldateien erstellen', 'Passo 1 di 3: creazione degli shader dai file del gioco', '手順 1/3: ゲームファイルからシェーダーを作成中'),
+    'Step 2 of 3: compiling them for your graphics card': L('Paso 2 de 3: compilándolos para tu tarjeta gráfica', 'Etapa 2 de 3: compilando-os para sua placa de vídeo', 'Étape 2 sur 3 : compilation pour votre carte graphique', 'Schritt 2 von 3: Kompilieren für deine Grafikkarte', 'Passo 2 di 3: compilazione per la tua scheda video', '手順 2/3: グラフィックカード向けにコンパイル中'),
+    'Step 3 of 3: saving the prepared shaders': L('Paso 3 de 3: guardando los shaders preparados', 'Etapa 3 de 3: salvando os shaders preparados', 'Étape 3 sur 3 : enregistrement des shaders préparés', 'Schritt 3 von 3: Vorbereitete Shader werden gespeichert', 'Passo 3 di 3: salvataggio degli shader preparati', '手順 3/3: 準備したシェーダーを保存中'),
     'Starting...': L('Iniciando...', 'Iniciando...', 'Démarrage...', 'Wird gestartet...', 'Avvio...', '開始中...'),
     # The next two are one sentence over two centred lines.
     'If a large shader cache causes problems: in the launcher, clear the shader cache and turn off': L(
@@ -747,14 +829,6 @@ TRANSLATIONS = {
         'Tasto 2',
         'キー 2',
     ),
-    'Press a key…': L(
-        'Pulsa una tecla…',
-        'Pressione uma tecla…',
-        'Appuyez sur une touche…',
-        'Drücke eine Taste…',
-        'Premi un tasto…',
-        'キーを入力してください…',
-    ),
     '(none)': L(
         '(ninguna)',
         '(nenhuma)',
@@ -811,4 +885,217 @@ TRANSLATIONS = {
         'Valori predefiniti',
         'デフォルト',
     ),
+    # ---- The game's save list (sceSaveDataDialog, the overlay's list) ------------------------------------------
+    'Load game': L('Cargar partida', 'Carregar jogo', 'Charger une partie', 'Spiel laden', 'Carica partita',
+                   'ゲームをロード'),
+    'Save game': L('Guardar partida', 'Salvar jogo', 'Sauvegarder la partie', 'Spiel speichern', 'Salva partita',
+                   'ゲームをセーブ'),
+    'New save': L('Nueva partida guardada', 'Novo jogo salvo', 'Nouvelle sauvegarde', 'Neuer Spielstand',
+                  'Nuovo salvataggio', '新規セーブ'),
+    # ---- Saves page (your games and the Undo copy) ----------------------------------------------------------------
+    'Saves': L('Partidas', 'Jogos salvos', 'Sauvegardes', 'Spielstände', 'Salvataggi', 'セーブ'),
+    'Your games': L('Tus partidas', 'Seus jogos', 'Vos parties', 'Deine Spiele', 'Le tue partite', 'あなたのゲーム'),
+    'No games yet: they appear once the game has saved.': L(
+        'Aún no hay partidas: aparecen cuando el juego guarda.',
+        'Ainda não há jogos: eles aparecem quando o jogo salva.',
+        'Pas encore de partie : elles apparaissent dès que le jeu sauvegarde.',
+        'Noch keine Spiele: Sie erscheinen, sobald das Spiel speichert.',
+        'Ancora nessuna partita: compaiono quando il gioco salva.',
+        'まだゲームがありません。ゲームがセーブすると表示されます。'),
+    'Practice mode: load or delete your games once the game has restarted.': L(
+        'Modo práctica: carga o borra tus partidas cuando el juego se haya reiniciado.',
+        'Modo de treino: carregue ou apague seus jogos depois que o jogo reiniciar.',
+        'Mode entraînement : chargez ou supprimez vos parties une fois le jeu redémarré.',
+        'Übungsmodus: Lade oder lösche deine Spiele, sobald das Spiel neu gestartet ist.',
+        'Modalità pratica: carica o elimina le tue partite dopo il riavvio del gioco.',
+        '練習モード: ゲームの再起動後に、ゲームのロードや削除ができます。'),
+    'Load game {}? The game restarts and Continue starts there.': L(
+        '¿Cargar la partida {}? El juego se reinicia y Continuar empieza ahí.',
+        'Carregar o jogo {}? O jogo reinicia e Continuar começa ali.',
+        'Charger la partie {} ? Le jeu redémarre et Continuer reprend là.',
+        'Spiel {} laden? Das Spiel startet neu und Fortsetzen beginnt dort.',
+        'Caricare la partita {}? Il gioco si riavvia e Continua parte da lì.',
+        'ゲーム {} をロードしますか？ゲームが再起動し、コンティニューはそこから始まります。'),
+    'Delete game {}? It moves to the savedata-deleted folder (not erased).': L(
+        '¿Borrar la partida {}? Pasa a la carpeta savedata-deleted (no se elimina).',
+        'Apagar o jogo {}? Ele vai para a pasta savedata-deleted (não é apagado de vez).',
+        'Supprimer la partie {} ? Elle est déplacée dans le dossier savedata-deleted (pas effacée).',
+        'Spiel {} löschen? Es kommt in den Ordner savedata-deleted (nicht endgültig gelöscht).',
+        'Eliminare la partita {}? Viene spostata nella cartella savedata-deleted (non cancellata).',
+        'ゲーム {} を削除しますか？savedata-deleted フォルダーに移動します(完全には消えません)。'),
+    'Put game {} back as it was before it was saved over? The game restarts and Continue starts there. The save it '
+    'replaces becomes the next Undo.': L(
+        '¿Devolver la partida {} a como estaba antes de guardar encima? El juego se reinicia y Continuar empieza ahí. '
+        'La partida que reemplaza pasa a ser el siguiente Deshacer.',
+        'Voltar o jogo {} para como estava antes de salvar por cima? O jogo reinicia e Continuar começa ali. O jogo '
+        'salvo que ele substitui vira o próximo Desfazer.',
+        'Remettre la partie {} telle qu’elle était avant d’être écrasée ? Le jeu redémarre et Continuer reprend là. '
+        'La sauvegarde qu’elle remplace devient le prochain Annuler.',
+        'Spiel {} so zurückholen, wie es vor dem Überspeichern war? Das Spiel startet neu und Fortsetzen beginnt '
+        'dort. Der ersetzte Spielstand wird das nächste Rückgängig.',
+        'Riportare la partita {} com’era prima di salvarci sopra? Il gioco si riavvia e Continua parte da lì. Il '
+        'salvataggio che sostituisce diventa il prossimo Annulla.',
+        'ゲーム {} を上書きされる前の状態に戻しますか？ゲームが再起動し、コンティニューはそこから始まります。'
+        '置き換えられるセーブは次の「元に戻す」になります。'),
+    'Delete the Undo copy? It moves to the deleted folder (not erased).': L(
+        '¿Borrar la copia de Deshacer? Pasa a la carpeta deleted (no se elimina).',
+        'Apagar a cópia de Desfazer? Ela vai para a pasta deleted (não é apagada de vez).',
+        'Supprimer la copie Annuler ? Elle est déplacée dans le dossier deleted (pas effacée).',
+        'Die Rückgängig-Kopie löschen? Sie kommt in den Ordner deleted (nicht endgültig gelöscht).',
+        'Eliminare la copia di Annulla? Viene spostata nella cartella deleted (non cancellata).',
+        '「元に戻す」のコピーを削除しますか？deleted フォルダーに移動します(完全には消えません)。'),
+    "Your games, as in the game's own Save and Load lists. Treasures, unlocks and trophies are not changed.": L(
+        'Tus partidas, como en las listas de guardar y cargar del propio juego. Los tesoros, desbloqueos y trofeos no '
+        'cambian.',
+        'Seus jogos, como nas listas de salvar e carregar do próprio jogo. Tesouros, desbloqueios e troféus não mudam.',
+        'Vos parties, comme dans les listes Sauvegarder et Charger du jeu. Les trésors, déblocages et trophées ne '
+        'changent pas.',
+        'Deine Spiele, wie in den Speichern- und Laden-Listen des Spiels. Schätze, Freischaltungen und Trophäen '
+        'ändern sich nicht.',
+        'Le tue partite, come negli elenchi Salva e Carica del gioco. Tesori, sblocchi e trofei non cambiano.',
+        'ゲーム本来のセーブ・ロード一覧と同じ、あなたのゲームです。お宝、アンロック、トロフィーは変わりません。'),
+    'That game is not there any more.': L(
+        'Esa partida ya no está.', 'Esse jogo não está mais lá.', 'Cette partie n’existe plus.',
+        'Dieses Spiel gibt es nicht mehr.', 'Quella partita non c’è più.', 'そのゲームはもうありません。'),
+    'The game you are playing is not deleted.': L(
+        'La partida que estás jugando no se borra.', 'O jogo que você está jogando não é apagado.',
+        'La partie en cours n’est pas supprimée.', 'Das Spiel, das du gerade spielst, wird nicht gelöscht.',
+        'La partita che stai giocando non viene eliminata.', 'プレイ中のゲームは削除されません。'),
+    'Could not delete it.': L('No se pudo borrar.', 'Não foi possível apagar.', 'Suppression impossible.',
+                              'Konnte nicht gelöscht werden.', 'Impossibile eliminarla.', '削除できませんでした。'),
+    'Game {} deleted (moved to savedata-deleted).': L(
+        'Partida {} borrada (movida a savedata-deleted).', 'Jogo {} apagado (movido para savedata-deleted).',
+        'Partie {} supprimée (déplacée dans savedata-deleted).', 'Spiel {} gelöscht (nach savedata-deleted verschoben).',
+        'Partita {} eliminata (spostata in savedata-deleted).', 'ゲーム {} を削除しました(savedata-deleted に移動)。'),
+    'There is nothing to undo.': L('No hay nada que deshacer.', 'Não há nada para desfazer.',
+                                   'Il n’y a rien à annuler.', 'Es gibt nichts rückgängig zu machen.',
+                                   'Non c’è niente da annullare.', '元に戻すものはありません。'),
+    'The Undo copy is deleted (moved to the deleted folder).': L(
+        'La copia de Deshacer está borrada (movida a la carpeta deleted).',
+        'A cópia de Desfazer foi apagada (movida para a pasta deleted).',
+        'La copie Annuler est supprimée (déplacée dans le dossier deleted).',
+        'Die Rückgängig-Kopie ist gelöscht (in den Ordner deleted verschoben).',
+        'La copia di Annulla è stata eliminata (spostata nella cartella deleted).',
+        '「元に戻す」のコピーを削除しました(deleted フォルダーに移動)。'),
+    'Where to save': L('Dónde guardar', 'Onde salvar', 'Où sauvegarder', 'Wo speichern', 'Dove salvare',
+                       'セーブ先'),
+    'Game {}': L('Partida {}', 'Jogo {}', 'Partie {}', 'Spiel {}', 'Partita {}', 'ゲーム {}'),
+    'Game {} - the one you are playing': L(
+        'Partida {} - la que estás jugando', 'Jogo {} - o que você está jogando', 'Partie {} - celle en cours',
+        'Spiel {} - das du gerade spielst', 'Partita {} - quella che stai giocando', 'ゲーム {} - プレイ中のゲーム'),
+    'No picture': L('Sin imagen', 'Sem imagem', 'Pas d’image', 'Kein Bild', 'Nessuna immagine', '画像なし'),
+    'Undo - Game {} as it was before it was saved over': L(
+        'Deshacer - la partida {} como estaba antes de guardar encima',
+        'Desfazer - o jogo {} como estava antes de salvar por cima',
+        'Annuler - la partie {} telle qu’elle était avant d’être écrasée',
+        'Rückgängig - Spiel {}, wie es vor dem Überspeichern war',
+        'Annulla - la partita {} com’era prima di salvarci sopra',
+        '元に戻す - 上書きされる前のゲーム {}'),
+    'Kept {}': L('Conservada {}', 'Guardado {}', 'Conservée {}', 'Aufbewahrt {}', 'Conservata {}', '保存日時 {}'),
+    "There is no room for another game: delete one in the game's save list first.": L(
+        'No hay sitio para otra partida: primero borra una en la lista de partidas del juego.',
+        'Não há espaço para outro jogo: apague um na lista de jogos salvos do jogo primeiro.',
+        'Il n’y a pas de place pour une autre partie : supprimez-en d’abord une dans la liste des sauvegardes du jeu.',
+        'Kein Platz für ein weiteres Spiel: Lösche zuerst eines in der Spielstandliste des Spiels.',
+        'Non c’è spazio per un’altra partita: eliminane prima una nell’elenco dei salvataggi del gioco.',
+        'これ以上ゲームを追加できません。先にゲームのセーブ一覧でひとつ削除してください。'),
+    'OK': L('Aceptar', 'OK', 'OK', 'OK', 'OK', 'OK'),
+    'Delete': L('Borrar', 'Apagar', 'Supprimer', 'Löschen', 'Elimina', '削除'),
+    'Delete: press again': L('Borrar: pulsa otra vez', 'Apagar: pressione de novo', 'Supprimer : appuie encore',
+                             'Löschen: noch einmal drücken', 'Elimina: premi di nuovo', '削除: もう一度押してください'),
+    'Up/Down or D-pad: choose   Enter or Cross (A): OK   Esc or Circle (B): cancel': L(
+        'Arriba/Abajo o cruceta: elegir   Enter o Cruz (A): aceptar   Esc o Círculo (B): cancelar',
+        'Cima/Baixo ou direcional: escolher   Enter ou X (A): OK   Esc ou Círculo (B): cancelar',
+        'Haut/Bas ou croix directionnelle : choisir   Entrée ou Croix (A) : OK   Échap ou Rond (B) : annuler',
+        'Auf/Ab oder Steuerkreuz: wählen   Enter oder Kreuz (A): OK   Esc oder Kreis (B): abbrechen',
+        'Su/Giù o croce direzionale: scegli   Invio o Croce (A): OK   Esc o Cerchio (B): annulla',
+        '上下キーまたは方向キー: 選択   Enter または × (A): OK   Esc または ○ (B): キャンセル'),
+    'Mouse: point to choose, click = OK, right button = cancel': L(
+        'Ratón: señala para elegir, clic = aceptar, botón derecho = cancelar',
+        'Mouse: aponte para escolher, clique = OK, botão direito = cancelar',
+        'Souris : pointe pour choisir, clic = OK, bouton droit = annuler',
+        'Maus: zeigen zum Wählen, Klick = OK, rechte Taste = abbrechen',
+        'Mouse: punta per scegliere, clic = OK, tasto destro = annulla',
+        'マウス: ポイントで選択、クリック = OK、右ボタン = キャンセル'),
+    'Press Delete or Triangle (Y) AGAIN to delete this save (it goes to savedata-deleted)': L(
+        'Pulsa Supr o Triángulo (Y) OTRA VEZ para borrar esta partida (va a savedata-deleted)',
+        'Pressione Delete ou Triângulo (Y) DE NOVO para apagar este jogo salvo (vai para savedata-deleted)',
+        'Appuie ENCORE sur Suppr ou Triangle (Y) pour supprimer cette sauvegarde (elle va dans savedata-deleted)',
+        'Entf oder Dreieck (Y) NOCH EINMAL drücken, um diesen Spielstand zu löschen (er kommt nach savedata-deleted)',
+        'Premi DI NUOVO Canc o Triangolo (Y) per eliminare questo salvataggio (va in savedata-deleted)',
+        'もう一度 Delete または △ (Y) を押すとこのセーブを削除します（savedata-deleted に移動）'),
+    'Delete or Triangle (Y): delete this save': L(
+        'Supr o Triángulo (Y): borrar esta partida', 'Delete ou Triângulo (Y): apagar este jogo salvo',
+        'Suppr ou Triangle (Y) : supprimer cette sauvegarde', 'Entf oder Dreieck (Y): diesen Spielstand löschen',
+        'Canc o Triangolo (Y): elimina questo salvataggio', 'Delete または △ (Y): このセーブを削除'),
+    'Select a save, then Delete or Triangle (Y) to delete it': L(
+        'Elige una partida y luego Supr o Triángulo (Y) para borrarla',
+        'Escolha um jogo salvo e depois Delete ou Triângulo (Y) para apagá-lo',
+        'Choisis une sauvegarde, puis Suppr ou Triangle (Y) pour la supprimer',
+        'Spielstand wählen, dann Entf oder Dreieck (Y) zum Löschen',
+        'Scegli un salvataggio, poi Canc o Triangolo (Y) per eliminarlo',
+        'セーブを選んで Delete または △ (Y) で削除'),
+    'Your game': L('Tu partida', 'Seu jogo', 'Ta partie', 'Dein Spiel', 'La tua partita', 'あなたのゲーム'),
+    'Current save - where Continue starts': L(
+        'Partida actual - donde empieza Continuar', 'Jogo atual - onde Continuar começa',
+        'Sauvegarde actuelle - là où Continuer reprend', 'Aktueller Spielstand - hier setzt Fortsetzen an',
+        'Salvataggio attuale - da qui riparte Continua', '現在のセーブ - 「つづきから」の開始地点'),
+    'Your save slots (made with Save here: Insert > Save slots)': L(
+        'Tus ranuras (creadas con Guardar aquí: Insert > Ranuras de guardado)',
+        'Seus slots (criados com Salvar aqui: Insert > Slots de salvamento)',
+        'Tes emplacements (créés avec Sauvegarder ici : Insert > Emplacements de sauvegarde)',
+        'Deine Speicherplätze (mit Hier speichern angelegt: Insert > Speicherplätze)',
+        'I tuoi slot (creati con Salva qui: Insert > Slot di salvataggio)',
+        'あなたのセーブスロット（ここにセーブで作成: Insert > セーブスロット）'),
+    'Undo': L('Deshacer', 'Desfazer', 'Annuler', 'Rückgängig', 'Annulla', '元に戻す'),
+    'Slot {}': L('Ranura {}', 'Slot {}', 'Emplacement {}', 'Speicherplatz {}', 'Slot {}', 'スロット {}'),
+    'Saved {}': L('Guardada {}', 'Salvo {}', 'Sauvegardée {}', 'Gespeichert {}', 'Salvato {}', 'セーブ日時 {}'),
+    'Undo last load - back to your save from before it': L(
+        'Deshacer la última carga - vuelve a tu partida de antes',
+        'Desfazer o último carregamento - volta ao seu jogo salvo de antes',
+        'Annuler le dernier chargement - retour à ta sauvegarde d’avant',
+        'Letztes Laden rückgängig - zurück zu deinem Spielstand von davor',
+        "Annulla l'ultimo caricamento - torna al salvataggio di prima",
+        '最後のロードを取り消す - その前のセーブに戻る'),
+    'Undo the load of {} - back to your save from before it': L(
+        'Deshacer la carga del {} - vuelve a tu partida de antes',
+        'Desfazer o carregamento de {} - volta ao seu jogo salvo de antes',
+        'Annuler le chargement du {} - retour à ta sauvegarde d’avant',
+        'Laden vom {} rückgängig - zurück zu deinem Spielstand von davor',
+        "Annulla il caricamento del {} - torna al salvataggio di prima",
+        '{} のロードを取り消す - その前のセーブに戻る'),
+    # ---- Mouse look ------------------------------------------------------------------------------------------------
+    'Camera up and down': L('Cámara arriba y abajo', 'Câmera para cima e para baixo', 'Caméra haut et bas',
+                            'Kamera hoch und runter', 'Telecamera su e giù', 'カメラの上下'),
+    "Aiming: times the mouse sensitivity while aiming (1.00 the same as looking around). Vertical: times it for up "
+    "and down. Camera up and down: the normal camera's up and down only (it moves along the game's arc, slower than "
+    "sideways). Ctrl+click to type a value.": L(
+        'Apuntar: multiplica la sensibilidad del ratón al apuntar (1.00 igual que al mirar). Vertical: la multiplica '
+        'arriba y abajo. Cámara arriba y abajo: solo el arriba y abajo de la cámara normal (sigue el arco del juego, '
+        'más lento que hacia los lados). Ctrl+clic para escribir un valor.',
+        'Mirar: multiplica a sensibilidade do mouse ao mirar (1.00 igual a olhar em volta). Vertical: multiplica para '
+        'cima e para baixo. Câmera para cima e para baixo: só o cima e baixo da câmera normal (segue o arco do jogo, '
+        'mais lento que para os lados). Ctrl+clique para digitar um valor.',
+        'Visée : multiplie la sensibilité de la souris en visant (1.00 comme pour regarder). Vertical : la multiplie '
+        'pour le haut et le bas. Caméra haut et bas : seulement le haut et le bas de la caméra normale (elle suit '
+        "l'arc du jeu, plus lente que sur les côtés). Ctrl+clic pour saisir une valeur.",
+        'Zielen: Faktor der Mausempfindlichkeit beim Zielen (1.00 wie beim Umsehen). Vertikal: Faktor für hoch und '
+        'runter. Kamera hoch und runter: nur hoch und runter der normalen Kamera (sie folgt dem Bogen des Spiels, '
+        'langsamer als seitwärts). Strg+Klick, um einen Wert einzugeben.',
+        "Mira: moltiplica la sensibilità del mouse mentre miri (1.00 come quando ti guardi intorno). Verticale: la "
+        "moltiplica per su e giù. Telecamera su e giù: solo su e giù della telecamera normale (segue l'arco del "
+        "gioco, più lenta che di lato). Ctrl+clic per digitare un valore.",
+        'エイム: エイム中のマウス感度の倍率（1.00 で見回しと同じ）。縦: 上下の倍率。カメラの上下: 通常カメラの上下のみ'
+        '（ゲームの弧に沿って動き、左右より遅い）。Ctrl+クリックで値を入力。'),
+    'Save a copy into a slot as well': L(
+        'Guarda también una copia en una ranura', 'Salve também uma cópia em um slot',
+        'Sauvegarde aussi une copie dans un emplacement', 'Zusätzlich eine Kopie in einem Speicherplatz sichern',
+        'Salva anche una copia in uno slot', 'スロットにもコピーをセーブ'),
+    'Slot {} - empty': L('Ranura {} - vacía', 'Slot {} - vazio', 'Emplacement {} - vide', 'Speicherplatz {} - leer',
+                         'Slot {} - vuoto', 'スロット {} - 空き'),
+    'Your game saves as usual, and a copy goes here': L(
+        'Tu partida se guarda como siempre y una copia va aquí', 'Seu jogo salva como sempre e uma cópia vai aqui',
+        'Ta partie est sauvegardée comme d’habitude, et une copie va ici',
+        'Dein Spiel speichert wie gewohnt, und eine Kopie kommt hierher',
+        'La partita si salva come sempre e una copia va qui', 'いつも通りセーブされ、ここにもコピーされます'),
 }

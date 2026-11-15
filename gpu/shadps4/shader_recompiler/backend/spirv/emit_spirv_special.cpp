@@ -241,15 +241,42 @@ static void EmitVertexCheck(EmitContext& ctx) {
 // (full-screen quads, bars) stay there.
 static void EmitUiSqueeze(EmitContext& ctx) {
     const Id f32_type = ctx.F32[1];
-    const float k = std::bit_cast<float>(ctx.runtime_info.hw.vs.ui_squeeze_bits);
+    const float bits = std::bit_cast<float>(ctx.runtime_info.hw.vs.ui_squeeze_bits);
+    // (negative: Vert+, a screen narrower than 16:9 (16:10): y *= -bits, the top and bottom edges stay)
+    const u32 axis = bits < 0.0f ? 1u : 0u;
+    const float k = bits < 0.0f ? -bits : bits;
     const Id position = ctx.OpLoad(ctx.F32[4], ctx.output_position);
-    const Id x = ctx.OpCompositeExtract(f32_type, position, 0);
+    const Id x = ctx.OpCompositeExtract(f32_type, position, axis);
     const Id w = ctx.OpCompositeExtract(f32_type, position, 3);
     const Id edge = ctx.OpFMul(f32_type, ctx.OpFAbs(f32_type, w), ctx.Constant(f32_type, 0.999f));
     const Id inside = ctx.OpFOrdLessThan(ctx.U1[1], ctx.OpFAbs(f32_type, x), edge);
     const Id squeezed = ctx.OpSelect(f32_type, inside,
                                      ctx.OpFMul(f32_type, x, ctx.Constant(f32_type, k)), x);
-    ctx.OpStore(ctx.output_position, ctx.OpCompositeInsert(ctx.F32[4], squeezed, position, 0));
+    ctx.OpStore(ctx.output_position, ctx.OpCompositeInsert(ctx.F32[4], squeezed, position, axis));
+}
+
+// bbport (runtime_info.h, ClipJitter; from eFMann's shadPS4 Bloodborne fork): the upscaler jitter, clip x/y moved by
+// the draw's push data offsets (NDC) times w: the same image shift the viewport offset gave, with the viewport left on
+// whole pixels. After the motion code, which keeps the unjittered position.
+static void EmitClipJitter(EmitContext& ctx) {
+    const Id f32_type = ctx.F32[1];
+    const Id position = ctx.OpLoad(ctx.F32[4], ctx.output_position);
+    const auto push = [&](u32 index) {
+        return ctx.OpLoad(f32_type, ctx.OpAccessChain(ctx.TypePointer(spv::StorageClass::PushConstant, f32_type),
+                                                       ctx.push_data_block, ctx.ConstU32(index)));
+    };
+    const std::array<Id, 2> offset{push(PushData::XOffsetIndex), push(PushData::YOffsetIndex)};
+    const Id w = ctx.OpCompositeExtract(f32_type, position, 3u);
+    Id result = position;
+    for (u32 c = 0; c < 2; ++c) {
+        const Id product = ctx.OpFMul(f32_type, offset[c], w);
+        const Id sum = ctx.OpFAdd(f32_type, ctx.OpCompositeExtract(f32_type, position, c), product);
+        // The same result in every pipeline drawing with this shader (depth passes and the main pass).
+        ctx.Decorate(product, spv::Decoration::NoContraction);
+        ctx.Decorate(sum, spv::Decoration::NoContraction);
+        result = ctx.OpCompositeInsert(ctx.F32[4], sum, result, c);
+    }
+    ctx.OpStore(ctx.output_position, result);
 }
 
 void EmitEpilogue(EmitContext& ctx) {
@@ -265,6 +292,10 @@ void EmitEpilogue(EmitContext& ctx) {
     if (ctx.hw_stage == HwStage::Vertex &&
         ctx.runtime_info.hw.vs.emulate_depth_negative_one_to_one) {
         ConvertDepthMode(ctx);
+    }
+    if (ctx.hw_stage == HwStage::Vertex && ctx.runtime_info.hw.vs.clip_jitter &&
+        !ctx.runtime_info.hw.vs.clip_disable && Sirit::ValidId(ctx.output_position)) {
+        EmitClipJitter(ctx);
     }
     if (ctx.hw_stage == HwStage::Vertex && ctx.runtime_info.hw.vs.clip_disable) {
         ConvertPositionToClipSpace(ctx);

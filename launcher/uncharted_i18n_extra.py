@@ -8,8 +8,8 @@ EXTRA_TRANSLATIONS = {
         "what's new": 'Neuerungen',
         'Close': 'Schließen',
         "Don't show this after updates": 'Nach Updates nicht mehr anzeigen',
-        'AMD RCAS after FSR 1 (only while the image is enlarged).':
-        'AMD RCAS nach FSR 1 (nur wenn das Bild vergrößert wird).',
+        'AMD RCAS on the final picture (after FSR 1 when the image is enlarged, also at native size).':
+        'AMD RCAS auf dem fertigen Bild (nach FSR 1 beim Vergrößern, auch in nativer Größe).',
         'Anti-aliasing': 'Kantenglättung',
         'Anti-aliasing sharpness': 'Schärfe der Kantenglättung',
         'Choose the game folder (the one with eboot.bin) on the Game page.':
@@ -151,8 +151,8 @@ EXTRA_TRANSLATIONS = {
         'Shows at most this many frames per second, generated frames included. It only lowers the rate: a limit at or above what the frame rate (and frame generation) give changes nothing. Lower it for a steadier picture on a slower PC or to save power.':
         'Zeigt höchstens so viele Bilder pro Sekunde, generierte Bilder eingeschlossen. Sie senkt die Rate nur: Eine Grenze auf oder über dem, was Bildrate (und Frame-Generierung) liefern, ändert nichts. Senke sie für ein gleichmäßigeres Bild auf einem langsameren PC oder um Strom zu sparen.',
         'Idle game threads': 'Wartende Spiel-Threads',
-        'Spinning keeps the camera turn smooth but uses several CPU cores. Sleeping saves them (best for 4-8 thread CPUs) but the camera judders slightly when turning.':
-        'Aktives Warten (Spin) hält Kameradrehungen flüssig, belegt aber mehrere CPU-Kerne. Schlafen (Sleep) spart sie (am besten für CPUs mit 4-8 Threads), aber die Kamera ruckelt beim Drehen leicht.',
+        'Spinning keeps several CPU cores busy while the game waits for work. Sleeping saves them (best for 4-8 thread CPUs) and is just as smooth.':
+        'Aktives Warten (Spin) belegt mehrere CPU-Kerne, während das Spiel auf Arbeit wartet. Schlafen (Sleep) spart sie (am besten für CPUs mit 4-8 Threads) und ist genauso flüssig.',
         "The window's size in windowed mode. With Render resolution at 1920 × 1080, a larger window, or fullscreen on a 1440p or 4K screen, gets the image upscaled to fit.":
         'Die Fenstergröße im Fenstermodus. Bei einer Renderauflösung von 1920 × 1080 wird das Bild in einem größeren Fenster oder im Vollbildmodus auf einem 1440p- oder 4K-Bildschirm passend hochskaliert.',
         'Render resolution': 'Renderauflösung',
@@ -203,8 +203,11 @@ EXTRA_TRANSLATIONS = {
         'Infinite Ammo': 'Unendliche Munition',
         'No Reload': 'Kein Nachladen',
         'One-Hit Kills': 'Tod mit einem Treffer',
+        'Infinite Grenades': 'Unendlich Granaten',
         "Developer mode: Naughty Dog's debug text; F11 Dev Menu, F8 Quick Menu":
         'Entwicklermodus: Debug-Text von Naughty Dog; F11 Dev Menu, F8 Quick Menu',
+        'Show the debug text (FPS, timings, memory) in developer mode; F7 in play':
+        'Debug-Text (FPS, Zeiten, Speicher) im Entwicklermodus anzeigen; F7 im Spiel',
         'Shader preparation': 'Shader-Vorbereitung',
         "Each game's shaders are built once for your graphics card, so play does not stutter when it meets a new one. It happens on the first start, or here ahead of time.":
         'Die Shader jedes Spiels werden einmal für deine Grafikkarte erstellt, damit das Spiel bei einem neuen Shader nicht ruckelt. Das geschieht beim ersten Start oder hier im Voraus.',
@@ -245,6 +248,13 @@ EXTRA_TRANSLATIONS = {
         'Step 2 of 2: compiling them for your graphics card':
         'Schritt 2 von 2: Kompilieren für deine Grafikkarte',
         'Saving the prepared shaders': 'Vorbereitete Shader werden gespeichert',
+        'Pause in the background': 'Im Hintergrund pausieren',
+        'The game stands still while its window is minimized or another window has the focus, and its pause menu opens when you come back to gameplay.':
+        'Das Spiel hält an, solange sein Fenster minimiert ist oder ein anderes Fenster den Fokus hat, und sein Pausemenü öffnet sich, wenn du ins Spiel zurückkehrst.',
+        'Step 1 of 3: reading the shaders': 'Schritt 1 von 3: Shader werden gelesen',
+        'Step 2 of 3: compiling them for your graphics card': 'Schritt 2 von 3: Kompilieren für deine Grafikkarte',
+        'Step 1 of 3: finding the shaders in your game files (only this once)': 'Schritt 1 von 3: Shader in deinen Spieldateien suchen (nur dieses eine Mal)',
+        'Step 3 of 3: saving the prepared shaders': 'Schritt 3 von 3: Vorbereitete Shader werden gespeichert',
         'Step 1 of 2: finding the shaders in your game files (only this once)':
         'Schritt 1 von 2: Shader in deinen Spieldateien suchen (nur dieses eine Mal)',
         'Preparing shaders: {} %': 'Shader werden vorbereitet: {} %',
@@ -299,7 +309,7 @@ EXTRA_TRANSLATIONS = {
         'Off (the frame rate above)': 'Aus (die Bildrate oben)',
         'Automatic (spin on CPUs with more than 8 threads)': 'Automatisch (aktives Warten auf CPUs mit mehr als 8 Threads)',
         'Spin (smoothest camera)': 'Aktiv warten (flüssigste Kamera)',
-        'Sleep (saves CPU, slight camera judder)': 'Schlafen (spart CPU, leichtes Kameraruckeln)',
+        'Sleep (saves CPU)': 'Schlafen (spart CPU)',
         "1920 × 1080 (the games' own)": '1920 × 1080 (Original der Spiele)',
         "1920 × 1080 (the game's own)": '1920 × 1080 (Original des Spiels)',
         'Automatic (native; 1920 × 1080 on cards with 6 GB or less)': 'Automatisch (nativ; 1920 × 1080 bei Karten mit 6 GB oder weniger)',
@@ -418,8 +428,8 @@ EXTRA_TRANSLATIONS = {
         "what's new": 'novità',
         'Close': 'Chiudi',
         "Don't show this after updates": 'Non mostrare dopo gli aggiornamenti',
-        'AMD RCAS after FSR 1 (only while the image is enlarged).':
-        "AMD RCAS dopo FSR 1 (solo quando l'immagine viene ingrandita).",
+        'AMD RCAS on the final picture (after FSR 1 when the image is enlarged, also at native size).':
+        "AMD RCAS sull'immagine finale (dopo FSR 1 quando viene ingrandita, anche a dimensione nativa).",
         'Anti-aliasing': 'Antialiasing',
         'Anti-aliasing sharpness': "Nitidezza dell'antialiasing",
         'Choose the game folder (the one with eboot.bin) on the Game page.':
@@ -562,8 +572,8 @@ EXTRA_TRANSLATIONS = {
         'Shows at most this many frames per second, generated frames included. It only lowers the rate: a limit at or above what the frame rate (and frame generation) give changes nothing. Lower it for a steadier picture on a slower PC or to save power.':
         "Mostra al massimo questo numero di fotogrammi al secondo, inclusi quelli generati. Può solo abbassare la frequenza: un limite pari o superiore a quanto danno la frequenza fotogrammi (e la generazione fotogrammi) non cambia nulla. Abbassalo per un'immagine più stabile su un PC più lento o per risparmiare energia.",
         'Idle game threads': 'Thread del gioco in attesa',
-        'Spinning keeps the camera turn smooth but uses several CPU cores. Sleeping saves them (best for 4-8 thread CPUs) but the camera judders slightly when turning.':
-        "L'attesa attiva (spin) mantiene fluida la rotazione della telecamera ma usa diversi core della CPU. La sospensione (sleep) li risparmia (ideale per CPU da 4-8 thread) ma la telecamera scatta leggermente quando gira.",
+        'Spinning keeps several CPU cores busy while the game waits for work. Sleeping saves them (best for 4-8 thread CPUs) and is just as smooth.':
+        "L'attesa attiva (spin) tiene occupati diversi core della CPU mentre il gioco attende lavoro. La sospensione (sleep) li risparmia (ideale per CPU da 4-8 thread) ed è altrettanto fluida.",
         "The window's size in windowed mode. With Render resolution at 1920 × 1080, a larger window, or fullscreen on a 1440p or 4K screen, gets the image upscaled to fit.":
         "La dimensione della finestra in modalità finestra. Con la risoluzione di rendering a 1920 × 1080, in una finestra più grande o a schermo intero su uno schermo 1440p o 4K, l'immagine viene ingrandita per adattarsi.",
         'Render resolution': 'Risoluzione di rendering',
@@ -614,8 +624,11 @@ EXTRA_TRANSLATIONS = {
         'Infinite Ammo': 'Munizioni infinite',
         'No Reload': 'Nessuna ricarica',
         'One-Hit Kills': 'Uccisioni con un colpo',
+        'Infinite Grenades': 'Granate infinite',
         "Developer mode: Naughty Dog's debug text; F11 Dev Menu, F8 Quick Menu":
         'Modalità sviluppatore: testo di debug di Naughty Dog; F11 Dev Menu, F8 Quick Menu',
+        'Show the debug text (FPS, timings, memory) in developer mode; F7 in play':
+        'Mostra il testo di debug (FPS, tempi, memoria) in modalità sviluppatore; F7 in gioco',
         'Shader preparation': 'Preparazione degli shader',
         "Each game's shaders are built once for your graphics card, so play does not stutter when it meets a new one. It happens on the first start, or here ahead of time.":
         'Gli shader di ogni gioco vengono compilati una volta per la tua scheda video, così il gioco non scatta quando ne incontra uno nuovo. Avviene al primo avvio, oppure qui in anticipo.',
@@ -657,6 +670,13 @@ EXTRA_TRANSLATIONS = {
         'Step 2 of 2: compiling them for your graphics card':
         'Passo 2 di 2: compilazione per la tua scheda video',
         'Saving the prepared shaders': 'Salvataggio degli shader preparati',
+        'Pause in the background': 'Pausa in background',
+        'The game stands still while its window is minimized or another window has the focus, and its pause menu opens when you come back to gameplay.':
+        "Il gioco si ferma mentre la sua finestra è ridotta a icona o un'altra finestra ha il focus, e il suo menu di pausa si apre quando torni al gioco.",
+        'Step 1 of 3: reading the shaders': 'Passo 1 di 3: lettura degli shader',
+        'Step 2 of 3: compiling them for your graphics card': 'Passo 2 di 3: compilazione per la tua scheda video',
+        'Step 1 of 3: finding the shaders in your game files (only this once)': 'Passo 1 di 3: ricerca degli shader nei file del gioco (solo questa volta)',
+        'Step 3 of 3: saving the prepared shaders': 'Passo 3 di 3: salvataggio degli shader preparati',
         'Step 1 of 2: finding the shaders in your game files (only this once)':
         'Passo 1 di 2: ricerca degli shader nei file del gioco (solo questa volta)',
         'Preparing shaders: {} %': 'Preparazione degli shader: {} %',
@@ -709,7 +729,7 @@ EXTRA_TRANSLATIONS = {
         'Off (the frame rate above)': 'Disattivo (la frequenza fotogrammi sopra)',
         'Automatic (spin on CPUs with more than 8 threads)': 'Automatico (attesa attiva su CPU con più di 8 thread)',
         'Spin (smoothest camera)': 'Attesa attiva (telecamera più fluida)',
-        'Sleep (saves CPU, slight camera judder)': 'Sospensione (risparmia CPU, lievi scatti della telecamera)',
+        'Sleep (saves CPU)': 'Sospensione (risparmia CPU)',
         "1920 × 1080 (the games' own)": '1920 × 1080 (originale dei giochi)',
         "1920 × 1080 (the game's own)": '1920 × 1080 (originale del gioco)',
         'Automatic (native; 1920 × 1080 on cards with 6 GB or less)': 'Automatica (nativa; 1920 × 1080 su schede con 6 GB o meno)',
@@ -828,8 +848,8 @@ EXTRA_TRANSLATIONS = {
         "what's new": '新機能',
         'Close': '閉じる',
         "Don't show this after updates": 'アップデート後に表示しない',
-        'AMD RCAS after FSR 1 (only while the image is enlarged).':
-        'FSR 1 適用後の AMD RCAS（画像を拡大する場合のみ）。',
+        'AMD RCAS on the final picture (after FSR 1 when the image is enlarged, also at native size).':
+        '最終画像への AMD RCAS（拡大時は FSR 1 の後、ネイティブサイズでも）。',
         'Anti-aliasing': 'アンチエイリアス',
         'Anti-aliasing sharpness': 'アンチエイリアスのシャープネス',
         'Choose the game folder (the one with eboot.bin) on the Game page.':
@@ -972,8 +992,8 @@ EXTRA_TRANSLATIONS = {
         'Shows at most this many frames per second, generated frames included. It only lowers the rate: a limit at or above what the frame rate (and frame generation) give changes nothing. Lower it for a steadier picture on a slower PC or to save power.':
         '生成フレームを含め、1秒あたり最大でこのフレーム数まで表示します。レートを下げるだけなので、フレームレート(とフレーム生成)で得られる値以上の上限では何も変わりません。性能の低い PC で表示を安定させたいときや、省電力にしたいときに下げてください。',
         'Idle game threads': '待機中のゲームスレッド',
-        'Spinning keeps the camera turn smooth but uses several CPU cores. Sleeping saves them (best for 4-8 thread CPUs) but the camera judders slightly when turning.':
-        'スピンはカメラの回転を滑らかに保ちますが、複数の CPU コアを使用します。スリープはコアを節約します(4〜8 スレッドの CPU に最適)が、回転時にカメラがわずかにカクつきます。',
+        'Spinning keeps several CPU cores busy while the game waits for work. Sleeping saves them (best for 4-8 thread CPUs) and is just as smooth.':
+        'スピンはゲームが処理を待つ間、複数の CPU コアを使い続けます。スリープはコアを節約し(4〜8 スレッドの CPU に最適)、同じように滑らかです。',
         "The window's size in windowed mode. With Render resolution at 1920 × 1080, a larger window, or fullscreen on a 1440p or 4K screen, gets the image upscaled to fit.":
         'ウィンドウモードでのウィンドウサイズ。レンダリング解像度が 1920 × 1080 の場合、より大きなウィンドウや 1440p・4K 画面でのフルスクリーンでは、画像が合うようにアップスケールされます。',
         'Render resolution': 'レンダリング解像度',
@@ -1024,8 +1044,11 @@ EXTRA_TRANSLATIONS = {
         'Infinite Ammo': '弾薬無限',
         'No Reload': 'リロード不要',
         'One-Hit Kills': '一撃必殺',
+        'Infinite Grenades': 'グレネード無限',
         "Developer mode: Naughty Dog's debug text; F11 Dev Menu, F8 Quick Menu":
         '開発者モード: Naughty Dog のデバッグ表示、F11 Dev Menu、F8 Quick Menu',
+        'Show the debug text (FPS, timings, memory) in developer mode; F7 in play':
+        '開発者モードでデバッグ表示（FPS、処理時間、メモリ）を表示、プレイ中は F7',
         'Shader preparation': 'シェーダーの準備',
         "Each game's shaders are built once for your graphics card, so play does not stutter when it meets a new one. It happens on the first start, or here ahead of time.":
         '各ゲームのシェーダーはお使いのグラフィックカード向けに一度だけ作成されるため、新しいシェーダーに出会ってもカクつきません。初回起動時、またはここで事前に行われます。',
@@ -1062,6 +1085,13 @@ EXTRA_TRANSLATIONS = {
         'Finishing…': '完了処理中…',
         'Step 2 of 2: compiling them for your graphics card': '手順 2/2: グラフィックカード向けにコンパイル中',
         'Saving the prepared shaders': '準備したシェーダーを保存中',
+        'Pause in the background': 'バックグラウンドで一時停止',
+        'The game stands still while its window is minimized or another window has the focus, and its pause menu opens when you come back to gameplay.':
+        'ウィンドウが最小化されているか別のウィンドウがフォーカスを持っている間はゲームが止まり、ゲームプレイに戻るとポーズメニューが開きます。',
+        'Step 1 of 3: reading the shaders': '手順 1/3: シェーダーを読み込み中',
+        'Step 2 of 3: compiling them for your graphics card': '手順 2/3: グラフィックカード向けにコンパイル中',
+        'Step 1 of 3: finding the shaders in your game files (only this once)': '手順 1/3: ゲームファイルからシェーダーを検索中(初回のみ)',
+        'Step 3 of 3: saving the prepared shaders': '手順 3/3: 準備したシェーダーを保存中',
         'Step 1 of 2: finding the shaders in your game files (only this once)':
         '手順 1/2: ゲームファイルからシェーダーを検索中(初回のみ)',
         'Preparing shaders: {} %': 'シェーダーを準備中: {} %',
@@ -1113,7 +1143,7 @@ EXTRA_TRANSLATIONS = {
         'Off (the frame rate above)': 'オフ（上のフレームレート）',
         'Automatic (spin on CPUs with more than 8 threads)': '自動（8 スレッドを超える CPU ではスピン）',
         'Spin (smoothest camera)': 'スピン（カメラが最も滑らか）',
-        'Sleep (saves CPU, slight camera judder)': 'スリープ（CPU を節約、カメラがわずかにカクつく）',
+        'Sleep (saves CPU)': 'スリープ（CPU を節約）',
         "1920 × 1080 (the games' own)": '1920 × 1080（ゲーム本来）',
         "1920 × 1080 (the game's own)": '1920 × 1080（ゲーム本来）',
         'Automatic (native; 1920 × 1080 on cards with 6 GB or less)': '自動（ネイティブ、6 GB 以下のグラフィックカードでは 1920 × 1080）',
@@ -1272,8 +1302,8 @@ EXTRA_TRANSLATIONS = {
         'Shows at most this many frames per second, generated frames included. It only lowers the rate: a limit at or above what the frame rate (and frame generation) give changes nothing. Lower it for a steadier picture on a slower PC or to save power.':
         'Muestra como máximo esta cantidad de cuadros por segundo, incluidos los generados. Solo reduce la frecuencia: un límite igual o superior a lo que dan la frecuencia de cuadros (y la generación de cuadros) no cambia nada. Bájalo para una imagen más estable en un PC más lento o para ahorrar energía.',
         'Idle game threads': 'Hilos del juego en espera',
-        'Spinning keeps the camera turn smooth but uses several CPU cores. Sleeping saves them (best for 4-8 thread CPUs) but the camera judders slightly when turning.':
-        'Girar (spin) mantiene fluido el giro de la cámara, pero ocupa varios núcleos de la CPU. Dormir los ahorra (mejor para CPU de 4-8 hilos), pero la cámara da pequeños saltos al girar.',
+        'Spinning keeps several CPU cores busy while the game waits for work. Sleeping saves them (best for 4-8 thread CPUs) and is just as smooth.':
+        'Girar (spin) mantiene ocupados varios núcleos de la CPU mientras el juego espera trabajo. Dormir los ahorra (mejor para CPU de 4-8 hilos) y es igual de fluido.',
         "The window's size in windowed mode. With Render resolution at 1920 × 1080, a larger window, or fullscreen on a 1440p or 4K screen, gets the image upscaled to fit.":
         'El tamaño de la ventana en modo ventana. Con la resolución de renderizado en 1920 × 1080, en una ventana mayor o a pantalla completa en 1440p o 4K, la imagen se reescala para ajustarse.',
         'Render resolution': 'Resolución de renderizado',
@@ -1326,8 +1356,11 @@ EXTRA_TRANSLATIONS = {
         'Infinite Ammo': 'Munición infinita',
         'No Reload': 'Sin recargar',
         'One-Hit Kills': 'Muertes de un golpe',
+        'Infinite Grenades': 'Granadas infinitas',
         "Developer mode: Naughty Dog's debug text; F11 Dev Menu, F8 Quick Menu":
         'Modo desarrollador: texto de depuración de Naughty Dog; F11 Dev Menu, F8 Quick Menu',
+        'Show the debug text (FPS, timings, memory) in developer mode; F7 in play':
+        'Mostrar el texto de depuración (FPS, tiempos, memoria) en modo desarrollador; F7 durante el juego',
         'Shader preparation': 'Preparación de shaders',
         "Each game's shaders are built once for your graphics card, so play does not stutter when it meets a new one. It happens on the first start, or here ahead of time.":
         'Los shaders de cada juego se compilan una vez para tu tarjeta gráfica, para que no haya tirones al encontrar uno nuevo. Ocurre en el primer inicio, o aquí por adelantado.',
@@ -1366,6 +1399,13 @@ EXTRA_TRANSLATIONS = {
         'Step 2 of 2: compiling them for your graphics card':
         'Paso 2 de 2: compilándolos para tu tarjeta gráfica',
         'Saving the prepared shaders': 'Guardando los shaders preparados',
+        'Pause in the background': 'Pausar en segundo plano',
+        'The game stands still while its window is minimized or another window has the focus, and its pause menu opens when you come back to gameplay.':
+        'El juego se detiene mientras su ventana está minimizada u otra ventana tiene el foco, y su menú de pausa se abre al volver a la partida.',
+        'Step 1 of 3: reading the shaders': 'Paso 1 de 3: leyendo los shaders',
+        'Step 2 of 3: compiling them for your graphics card': 'Paso 2 de 3: compilándolos para tu tarjeta gráfica',
+        'Step 1 of 3: finding the shaders in your game files (only this once)': 'Paso 1 de 3: buscando los shaders en los archivos del juego (solo esta vez)',
+        'Step 3 of 3: saving the prepared shaders': 'Paso 3 de 3: guardando los shaders preparados',
         'Step 1 of 2: finding the shaders in your game files (only this once)':
         'Paso 1 de 2: buscando los shaders en los archivos del juego (solo esta vez)',
         'Preparing shaders: {} %': 'Preparando shaders: {} %',
@@ -1418,7 +1458,7 @@ EXTRA_TRANSLATIONS = {
         'Off (the frame rate above)': 'Desactivado (la frecuencia de cuadros de arriba)',
         'Automatic (spin on CPUs with more than 8 threads)': 'Automático (espera activa en CPU con más de 8 hilos)',
         'Spin (smoothest camera)': 'Espera activa (cámara más fluida)',
-        'Sleep (saves CPU, slight camera judder)': 'Reposo (ahorra CPU, leves tirones de cámara)',
+        'Sleep (saves CPU)': 'Reposo (ahorra CPU)',
         "1920 × 1080 (the games' own)": '1920 × 1080 (original de los juegos)',
         "1920 × 1080 (the game's own)": '1920 × 1080 (original del juego)',
         'Automatic (native; 1920 × 1080 on cards with 6 GB or less)': 'Automática (nativa; 1920 × 1080 en tarjetas con 6 GB o menos)',
@@ -1577,8 +1617,8 @@ EXTRA_TRANSLATIONS = {
         'Shows at most this many frames per second, generated frames included. It only lowers the rate: a limit at or above what the frame rate (and frame generation) give changes nothing. Lower it for a steadier picture on a slower PC or to save power.':
         'Exibe no máximo esta quantidade de quadros por segundo, incluindo os gerados. Ele só reduz a taxa: um limite igual ou acima do que a taxa de quadros (e a geração de quadros) oferecem não muda nada. Diminua para uma imagem mais estável em um PC mais lento ou para economizar energia.',
         'Idle game threads': 'Threads ociosas do jogo',
-        'Spinning keeps the camera turn smooth but uses several CPU cores. Sleeping saves them (best for 4-8 thread CPUs) but the camera judders slightly when turning.':
-        'Girar (spin) mantém o giro da câmera suave, mas usa vários núcleos da CPU. Dormir os economiza (melhor para CPUs de 4-8 threads), mas a câmera dá pequenos trancos ao girar.',
+        'Spinning keeps several CPU cores busy while the game waits for work. Sleeping saves them (best for 4-8 thread CPUs) and is just as smooth.':
+        'Girar (spin) mantém vários núcleos da CPU ocupados enquanto o jogo espera trabalho. Dormir os economiza (melhor para CPUs de 4-8 threads) e é igualmente suave.',
         "The window's size in windowed mode. With Render resolution at 1920 × 1080, a larger window, or fullscreen on a 1440p or 4K screen, gets the image upscaled to fit.":
         'O tamanho da janela no modo janela. Com a resolução de renderização em 1920 × 1080, em uma janela maior ou em tela cheia a 1440p ou 4K, a imagem é ampliada para caber.',
         'Render resolution': 'Resolução de renderização',
@@ -1631,8 +1671,11 @@ EXTRA_TRANSLATIONS = {
         'Infinite Ammo': 'Munição infinita',
         'No Reload': 'Sem recarregar',
         'One-Hit Kills': 'Mortes com um golpe',
+        'Infinite Grenades': 'Granadas infinitas',
         "Developer mode: Naughty Dog's debug text; F11 Dev Menu, F8 Quick Menu":
         'Modo desenvolvedor: texto de depuração da Naughty Dog; F11 Dev Menu, F8 Quick Menu',
+        'Show the debug text (FPS, timings, memory) in developer mode; F7 in play':
+        'Mostrar o texto de depuração (FPS, tempos, memória) no modo desenvolvedor; F7 durante o jogo',
         'Shader preparation': 'Preparação de shaders',
         "Each game's shaders are built once for your graphics card, so play does not stutter when it meets a new one. It happens on the first start, or here ahead of time.":
         'Os shaders de cada jogo são compilados uma vez para sua placa de vídeo, para que o jogo não trave ao encontrar um novo. Isso acontece na primeira inicialização, ou aqui com antecedência.',
@@ -1672,6 +1715,13 @@ EXTRA_TRANSLATIONS = {
         'Step 2 of 2: compiling them for your graphics card':
         'Etapa 2 de 2: compilando-os para sua placa de vídeo',
         'Saving the prepared shaders': 'Salvando os shaders preparados',
+        'Pause in the background': 'Pausar em segundo plano',
+        'The game stands still while its window is minimized or another window has the focus, and its pause menu opens when you come back to gameplay.':
+        'O jogo fica parado enquanto a janela dele está minimizada ou outra janela está em foco, e o menu de pausa abre quando você volta à partida.',
+        'Step 1 of 3: reading the shaders': 'Etapa 1 de 3: lendo os shaders',
+        'Step 2 of 3: compiling them for your graphics card': 'Etapa 2 de 3: compilando-os para sua placa de vídeo',
+        'Step 1 of 3: finding the shaders in your game files (only this once)': 'Etapa 1 de 3: procurando os shaders nos arquivos do jogo (só desta vez)',
+        'Step 3 of 3: saving the prepared shaders': 'Etapa 3 de 3: salvando os shaders preparados',
         'Step 1 of 2: finding the shaders in your game files (only this once)':
         'Etapa 1 de 2: procurando os shaders nos arquivos do jogo (só desta vez)',
         'Preparing shaders: {} %': 'Preparando shaders: {} %',
@@ -1724,7 +1774,7 @@ EXTRA_TRANSLATIONS = {
         'Off (the frame rate above)': 'Desligado (a taxa de quadros acima)',
         'Automatic (spin on CPUs with more than 8 threads)': 'Automático (espera ativa em CPUs com mais de 8 threads)',
         'Spin (smoothest camera)': 'Espera ativa (câmera mais suave)',
-        'Sleep (saves CPU, slight camera judder)': 'Repouso (economiza CPU, leves trancos na câmera)',
+        'Sleep (saves CPU)': 'Repouso (economiza CPU)',
         "1920 × 1080 (the games' own)": '1920 × 1080 (original dos jogos)',
         "1920 × 1080 (the game's own)": '1920 × 1080 (original do jogo)',
         'Automatic (native; 1920 × 1080 on cards with 6 GB or less)': 'Automática (nativa; 1920 × 1080 em placas com 6 GB ou menos)',
@@ -1883,8 +1933,8 @@ EXTRA_TRANSLATIONS = {
         'Shows at most this many frames per second, generated frames included. It only lowers the rate: a limit at or above what the frame rate (and frame generation) give changes nothing. Lower it for a steadier picture on a slower PC or to save power.':
         'Affiche au maximum ce nombre d’images par seconde, images générées comprises. Elle ne fait que réduire la cadence : une limite égale ou supérieure à ce que donnent la fréquence d’images (et la génération d’images) ne change rien. Baissez-la pour une image plus stable sur un PC plus lent ou pour économiser de l’énergie.',
         'Idle game threads': 'Threads du jeu inactifs',
-        'Spinning keeps the camera turn smooth but uses several CPU cores. Sleeping saves them (best for 4-8 thread CPUs) but the camera judders slightly when turning.':
-        'L’attente active (spin) garde la rotation de la caméra fluide mais occupe plusieurs cœurs du processeur. La mise en veille (sleep) les économise (idéal pour les processeurs de 4 à 8 threads) mais la caméra saccade légèrement en tournant.',
+        'Spinning keeps several CPU cores busy while the game waits for work. Sleeping saves them (best for 4-8 thread CPUs) and is just as smooth.':
+        'L’attente active (spin) occupe plusieurs cœurs du processeur pendant que le jeu attend du travail. La mise en veille (sleep) les économise (idéal pour les processeurs de 4 à 8 threads) et reste tout aussi fluide.',
         "The window's size in windowed mode. With Render resolution at 1920 × 1080, a larger window, or fullscreen on a 1440p or 4K screen, gets the image upscaled to fit.":
         'La taille de la fenêtre en mode fenêtré. Avec la résolution de rendu à 1920 × 1080, dans une fenêtre plus grande ou en plein écran sur un écran 1440p ou 4K, l’image est agrandie pour s’adapter.',
         'Render resolution': 'Résolution de rendu',
@@ -1937,8 +1987,11 @@ EXTRA_TRANSLATIONS = {
         'Infinite Ammo': 'Munitions infinies',
         'No Reload': 'Pas de rechargement',
         'One-Hit Kills': 'Tué en un coup',
+        'Infinite Grenades': 'Grenades infinies',
         "Developer mode: Naughty Dog's debug text; F11 Dev Menu, F8 Quick Menu":
         'Mode développeur : texte de débogage de Naughty Dog ; F11 Dev Menu, F8 Quick Menu',
+        'Show the debug text (FPS, timings, memory) in developer mode; F7 in play':
+        'Afficher le texte de débogage (FPS, temps, mémoire) en mode développeur ; F7 en jeu',
         'Shader preparation': 'Préparation des shaders',
         "Each game's shaders are built once for your graphics card, so play does not stutter when it meets a new one. It happens on the first start, or here ahead of time.":
         'Les shaders de chaque jeu sont compilés une fois pour votre carte graphique, afin que le jeu ne saccade pas en rencontrant un nouveau shader. Cela se fait au premier démarrage, ou ici à l’avance.',
@@ -1979,6 +2032,13 @@ EXTRA_TRANSLATIONS = {
         'Step 2 of 2: compiling them for your graphics card':
         'Étape 2 sur 2 : compilation pour votre carte graphique',
         'Saving the prepared shaders': 'Enregistrement des shaders préparés',
+        'Pause in the background': 'Pause en arrière-plan',
+        'The game stands still while its window is minimized or another window has the focus, and its pause menu opens when you come back to gameplay.':
+        "Le jeu s'arrête tant que sa fenêtre est réduite ou qu'une autre fenêtre a le focus, et son menu pause s'ouvre quand vous revenez en jeu.",
+        'Step 1 of 3: reading the shaders': 'Étape 1 sur 3 : lecture des shaders',
+        'Step 2 of 3: compiling them for your graphics card': 'Étape 2 sur 3 : compilation pour votre carte graphique',
+        'Step 1 of 3: finding the shaders in your game files (only this once)': 'Étape 1 sur 3 : recherche des shaders dans les fichiers du jeu (cette fois seulement)',
+        'Step 3 of 3: saving the prepared shaders': 'Étape 3 sur 3 : enregistrement des shaders préparés',
         'Step 1 of 2: finding the shaders in your game files (only this once)':
         'Étape 1 sur 2 : recherche des shaders dans les fichiers du jeu (cette fois seulement)',
         'Preparing shaders: {} %': 'Préparation des shaders : {} %',
@@ -2031,7 +2091,7 @@ EXTRA_TRANSLATIONS = {
         'Off (the frame rate above)': 'Désactivé (la fréquence d’images ci-dessus)',
         'Automatic (spin on CPUs with more than 8 threads)': 'Automatique (attente active sur les processeurs de plus de 8 threads)',
         'Spin (smoothest camera)': 'Attente active (caméra la plus fluide)',
-        'Sleep (saves CPU, slight camera judder)': 'Veille (économise le processeur, légers à-coups de la caméra)',
+        'Sleep (saves CPU)': 'Veille (économise le processeur)',
         "1920 × 1080 (the games' own)": '1920 × 1080 (d’origine)',
         "1920 × 1080 (the game's own)": '1920 × 1080 (d’origine)',
         'Automatic (native; 1920 × 1080 on cards with 6 GB or less)': 'Automatique (native ; 1920 × 1080 sur les cartes de 6 Go ou moins)',
@@ -2164,7 +2224,7 @@ EXTRA_TRANSLATIONS = {
         'AMD FSR 3.1 (Native AA)': 'AMD FSR 3.1 (сглаживание без масштабирования)',
         'AMD FSR 4 (Native AA)': 'AMD FSR 4 (сглаживание без масштабирования)',
         'AMD FSR 4.1.1 (Native AA)': 'AMD FSR 4.1.1 (сглаживание без масштабирования)',
-        'AMD RCAS after FSR 1 (only while the image is enlarged).': 'AMD RCAS после FSR 1 (только при увеличении изображения).',
+        'AMD RCAS on the final picture (after FSR 1 when the image is enlarged, also at native size).': 'AMD RCAS для итогового изображения (после FSR 1 при увеличении, а также в родном размере).',
         'Advanced': 'Дополнительно',
         'All': 'Все',
         'All files': 'Все файлы',
@@ -2440,6 +2500,8 @@ EXTRA_TRANSLATIONS = {
         'DLSS model': 'Модель DLSS',
         'Depth of field': 'Глубина резкости',
         "Developer mode: Naughty Dog's debug text; F11 Dev Menu, F8 Quick Menu": 'Режим разработчика: отладочный текст Naughty Dog; F11 — меню разработчика, F8 — быстрое меню',
+        'Show the debug text (FPS, timings, memory) in developer mode; F7 in play':
+        'Показывать отладочный текст (FPS, время кадра, память) в режиме разработчика; F7 — во время игры',
         "Don't show this after updates": 'Не показывать после обновлений',
         'Driver default (K, DLSS 4)': 'По умолчанию драйвера (K, DLSS 4)',
         "Each game's shaders are built once for your graphics card, so play does not stutter when it meets a new one. It happens on the first start, or here ahead of time.": 'Шейдеры каждой игры один раз собираются под вашу видеокарту, чтобы игра не подтормаживала, встречая новый. Это происходит при первом запуске или заранее здесь.',
@@ -2481,6 +2543,13 @@ EXTRA_TRANSLATIONS = {
         'Reset all settings': 'Сбросить все настройки',
         'Reset every setting to its default?': 'Вернуть все настройки к значениям по умолчанию?',
         'Saving the prepared shaders': 'Сохранение подготовленных шейдеров',
+        'Pause in the background': 'Пауза в фоне',
+        'The game stands still while its window is minimized or another window has the focus, and its pause menu opens when you come back to gameplay.':
+        'Игра останавливается, пока её окно свёрнуто или активно другое окно, и при возвращении в игру открывается меню паузы.',
+        'Step 1 of 3: reading the shaders': 'Шаг 1 из 3: чтение шейдеров',
+        'Step 2 of 3: compiling them for your graphics card': 'Шаг 2 из 3: компиляция под вашу видеокарту',
+        'Step 1 of 3: finding the shaders in your game files (only this once)': 'Шаг 1 из 3: поиск шейдеров в файлах игры (только один раз)',
+        'Step 3 of 3: saving the prepared shaders': 'Шаг 3 из 3: сохранение подготовленных шейдеров',
         'Shader preparation': 'Подготовка шейдеров',
         'Shader preparation is not available for this copy of the game (version {}).': 'Подготовка шейдеров недоступна для этой копии игры (версия {}).',
         'Shader preparation is off for this copy of the game (version {}): the port does not know where its shaders are yet.': 'Подготовка шейдеров выключена для этой копии игры (версия {}): порт пока не знает, где её шейдеры.',
@@ -2490,10 +2559,10 @@ EXTRA_TRANSLATIONS = {
         'Shows more of the scene in every direction, also when aiming and in cutscenes.': 'Показывает больше сцены во все стороны, также при прицеливании и в роликах.',
         'Skip intro logos': 'Пропускать логотипы при запуске',
         "Skip the friends' stats notice": 'Пропускать сообщение о статистике друзей',
-        'Sleep (saves CPU, slight camera judder)': 'Сон (экономит процессор, камера слегка дёргается)',
+        'Sleep (saves CPU)': 'Сон (экономит процессор)',
         'Speed': 'Скорость',
         'Spin (smoothest camera)': 'Ожидание в цикле (самая плавная камера)',
-        'Spinning keeps the camera turn smooth but uses several CPU cores. Sleeping saves them (best for 4-8 thread CPUs) but the camera judders slightly when turning.': 'Ожидание в цикле сохраняет плавность поворота камеры, но занимает несколько ядер процессора. Сон их экономит (лучше для процессоров с 4–8 потоками), но камера слегка дёргается при повороте.',
+        'Spinning keeps several CPU cores busy while the game waits for work. Sleeping saves them (best for 4-8 thread CPUs) and is just as smooth.': 'Ожидание в цикле занимает несколько ядер процессора, пока игра ждёт работы. Сон экономит их (лучше всего для процессоров с 4-8 потоками) и так же плавен.',
         'Starting…': 'Запуск…',
         'Starts at the title screen without the Sony, Naughty Dog and Bluepoint logos and their music (they cannot be skipped with a button). All three games.': 'Запуск сразу с титульного экрана, без логотипов Sony, Naughty Dog и Bluepoint и их музыки (их нельзя пропустить кнопкой). Все три игры.',
         'Step 1 of 2: finding the shaders in your game files (only this once)': 'Шаг 1 из 2: поиск шейдеров в файлах игры (только один раз)',
@@ -2529,6 +2598,7 @@ EXTRA_TRANSLATIONS = {
         '{}: shaders prepared.': '{}: шейдеры подготовлены.',
         'No Reload': 'Без перезарядки',
         'One-Hit Kills': 'Убийство с одного удара',
+        'Infinite Grenades': 'Бесконечные гранаты',
     },
 }
 

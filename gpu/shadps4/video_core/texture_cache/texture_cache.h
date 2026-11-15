@@ -535,7 +535,8 @@ private:
     void DumpImage(Image& image);
 
     /// bbport: BB_KEY_ICONS, redraws the controller button icons of U1's atlas with keyboard keys.
-    void PatchKeyIcons(Image& image);
+    /// True when the texture is one of those it knows.
+    bool PatchKeyIcons(Image& image);
 
     /// Thread function for copying downloaded images out to CPU memory.
     void DownloadedImagesThread(const std::stop_token& token);
@@ -643,6 +644,9 @@ private:
     std::atomic<u64> registry_generation{0};
     u32 button_prompt_switches = 0;
     std::mutex samplers_mutex;
+    /// perf11: raised whenever the GC destroys a sampler (GetSampler's memo; starts at 1, an
+    /// empty memo entry has 0).
+    std::atomic<u64> sampler_generation{1};
     std::mutex download_images_mutex;
     /// perf10: set with the mutex held when an image is queued for download; lets every
     /// fence (ProcessDownloadImages, ~300k/s in U3's crowd) skip the mutex when none is.

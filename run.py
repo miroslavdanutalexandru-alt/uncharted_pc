@@ -20,6 +20,38 @@ from pathlib import Path
 import subprocess
 import sys
 
+
+class _QuietStream:
+    """stdout/stderr that never fail: started without a usable console (the launcher, Steam, a game switch
+    from the collection menu), a print raised OSError [Errno 22] and the game switch stopped (upstream #830)."""
+
+    def __init__(self, stream):
+        self.stream = stream
+
+    def write(self, text):
+        try:
+            return self.stream.write(text) if self.stream else len(text)
+        except (OSError, ValueError):
+            return len(text)
+
+    def flush(self):
+        try:
+            if self.stream:
+                self.stream.flush()
+        except (OSError, ValueError):
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+    def __bool__(self):
+        return bool(self.stream)
+
+
+# No stream at all (pythonw): left as None, which print() already skips and main()'s `if stream:` checks.
+sys.stdout = _QuietStream(sys.stdout) if sys.stdout else sys.stdout
+sys.stderr = _QuietStream(sys.stderr) if sys.stderr else sys.stderr
+
 PORT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PORT / 'scripts'))
 import cheats
@@ -422,8 +454,13 @@ def main():
         # Unlock all rewards (launcher Game page, BB_UNLOCK_REWARDS=1): every game, code patches + kept switches.
         enabled = [c for c in env['BB_CHEATS'].split(',') if c] + (['rewards'] if env.get('BB_UNLOCK_REWARDS') == '1'
                                                                      else [])
+        # Extra quality (launcher Display): Uncharted 2 and 3's full-resolution textures and hi-res local shadow switches
+        enabled += (['fullres'] if env.get('BB_FULL_RES_TEXTURES') == '1' else []) +                    (['hiresshadow'] if env.get('BB_HIRES_SHADOWS') == '1' else []) +                    (['nodof'] if env.get('BB_DOF') == '0' and env.get('BB_DOF_ENGINE', '1') != '0' else [])   # Depth of field: Off everywhere
         patches = cheats.build(game / exe, out, enabled)
         env['BB_KEEP_BYTES'] = cheats.keep_bytes(game / exe, enabled)
+        # Developer mode: where its debug text switch is (F7 turns the text on and off, runtime_pad.c).
+        env['BB_DEV_TEXT_SWITCH'] = (cheats.dev_text_switch(game / exe)
+                                     if {'devmode', 'devmode_quiet'} & set(enabled) else '')
         env['BB_RESTART_COMMAND'] = subprocess.list2cmdline([sys.executable, *this, '--after', str(os.getpid()), *args])
         command = [str(probe), str(out / 'boot-linked.bin'), '--content-profile', str(out / 'content.bin'),
                    '--app0', str(game), '--user', str(user_dir), '--timeout', env.get('BB_TIMEOUT', '0')]

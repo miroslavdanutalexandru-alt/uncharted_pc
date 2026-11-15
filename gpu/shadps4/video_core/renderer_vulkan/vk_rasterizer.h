@@ -503,6 +503,7 @@ private:
     u64 motion_geometry{};    ///< vertex-stream identity of the current direct draw
     bool gbuffer_draw = false;
     std::unique_ptr<TemporalUpscaler> upscaler; // bbport: FSR (docs/upscaler.md)
+    void ClipJitterPush(const GraphicsPipeline* pipeline);
     std::array<float, 2> draw_jitter{};         ///< viewport offset of the current draw, pixels
     /// The upscaler's jitter for a draw with depth buffer `depth`: whole for the scene depth,
     /// halved for a depth buffer of exactly half its size, none otherwise.
@@ -721,7 +722,9 @@ private:
         VAddr end;
         u64 position;
     };
-    std::vector<PendingWrite> pending_writes;
+    /// perf11: the pending-write list is stage A's (~1.4M notes/s in U3's crowd): on its own cache
+    /// lines, apart from the stage B register copy above and stage B's per-draw fields below.
+    alignas(64) std::vector<PendingWrite> pending_writes;
     VAddr pending_min = ~VAddr{0}, pending_max = 0; ///< bounds of pending_writes
     /// Diagnosis (BB_FRAME_STATS line): calls and entries scanned (note, overlap check).
     u64 pending_stats[4]{};
@@ -741,9 +744,15 @@ private:
     /// list (U3 market: ~1M checks a second scanning 50-70 entries each).
     std::vector<PendingWrite> pending_big_writes;
     void PrunePendingWrites();
-    u64 proxy_samples = 0; ///< texture bindings that read a scene proxy (statistics)
+    /// bbport (U3 chapter 14 red deck trim): a pending write counts as done once stage B ran it, and while a resource
+    /// table walk is checked (SyncSrtReads) only if that was before the walk began (pending_done_cap).
+    bool PendingReached(u64 position) const;
+    u64 pending_done_cap = ~0ull;
+    u64 srt_walk_start = 0;
+    alignas(64) u64 proxy_samples = 0; ///< texture bindings that read a scene proxy (statistics)
     float sampler_lod_bias = 0.0f; ///< bbport: extra bias of this draw's samplers
     bool material_draw = false;    ///< bbport: writes 5+ targets (G-buffer: scene materials)
+    bool aniso_draw = false;       ///< bbport: a scene draw (material_draw, or Uncharted's scene-depth draws): BB_ANISO applies
     bool scene_debug_frame = false; ///< BB_SCENE_DEBUG: this frame's passes are printed
     bool PendingWriteOverlaps(VAddr address, u64 size);
     /// Stage B: the ring bindings of the stages of the packet being recorded.
@@ -767,11 +776,13 @@ private:
         }
         return nullptr;
     }
-    std::unique_ptr<ConstantRing> constant_ring;
+    /// perf11: the pointers both stages read for every packet (written once) are on cache lines
+    /// apart from stage A's deque. The order is kept: draw_pipe is destroyed first (it drains).
+    alignas(64) std::unique_ptr<ConstantRing> constant_ring;
     std::unique_ptr<RingCollector> ring_collector; ///< BB_RING_COLLECTOR=1
-    /// Submissions (prepared draws) kept alive until stage B reaches the position.
-    std::deque<std::pair<u64, std::shared_ptr<const void>>> pipe_keepalive;
-    std::unique_ptr<DrawPipe> draw_pipe;
+    /// Submissions (prepared draws) kept alive until stage B reaches the position (stage A).
+    alignas(64) std::deque<std::pair<u64, std::shared_ptr<const void>>> pipe_keepalive;
+    alignas(64) std::unique_ptr<DrawPipe> draw_pipe;
 };
 
 } // namespace Vulkan

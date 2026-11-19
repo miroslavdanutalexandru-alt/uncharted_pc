@@ -27,6 +27,8 @@ uint64_t runtime_guest_tsc(void);
 #ifdef _WIN32
 #include <windows.h>
 #include <tlhelp32.h>
+#include <io.h>
+#include <fcntl.h>
 #else
 #include <sys/mman.h>
 #include <malloc.h>
@@ -158,6 +160,7 @@ void runtime_quit(int code) {
     if (!__atomic_exchange_n(&quitting,1,__ATOMIC_ACQ_REL) && gpu_enabled) bbgpu_prepare_exit();
     fflush(NULL);
 #ifdef _WIN32
+    runtime_output_flush();
     TerminateProcess(GetCurrentProcess(),(UINT)code);
 #endif
     _exit(code);
@@ -389,12 +392,14 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
     if (fiber) snprintf(thread,sizeof(thread),"thread %lu '%s', fiber '%s'",GetCurrentThreadId(),guest ? guest : "?",fiber);
     else if (guest) snprintf(thread,sizeof(thread),"thread %lu '%s'",GetCurrentThreadId(),guest);
     else snprintf(thread,sizeof(thread),"thread %lu, host",GetCurrentThreadId());
+    char game_frame[96]; /* the last game frame started, submitted and presented (loads only) */
+    bbgpu_game_frame_text(game_frame,sizeof(game_frame),1);
     if (record->ExceptionCode==EXCEPTION_ACCESS_VIOLATION && record->NumberParameters>=2)
-        fprintf(stderr,"Fault: %s access to %p at %s (%s)\n",
+        fprintf(stderr,"Fault: %s access to %p at %s (%s; %s)\n",
                 record->ExceptionInformation[0]==1 ? "write" : record->ExceptionInformation[0]==8 ? "execute" : "read",
-                (void *)record->ExceptionInformation[1],where,thread);
+                (void *)record->ExceptionInformation[1],where,thread,game_frame);
     else
-        fprintf(stderr,"Fault: exception 0x%08lx at %s (%s)\n",record->ExceptionCode,where,thread);
+        fprintf(stderr,"Fault: exception 0x%08lx at %s (%s; %s)\n",record->ExceptionCode,where,thread,game_frame);
     fprintf(stderr,"  rax=%016llx rbx=%016llx rcx=%016llx rdx=%016llx\n  rsi=%016llx rdi=%016llx rbp=%016llx rsp=%016llx\n"
             "  r8=%016llx  r9=%016llx  r10=%016llx r11=%016llx\n  r12=%016llx r13=%016llx r14=%016llx r15=%016llx\n",
             c->Rax,c->Rbx,c->Rcx,c->Rdx,c->Rsi,c->Rdi,c->Rbp,c->Rsp,
@@ -478,6 +483,7 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
     fflush(NULL);
     write_crash_dump(info);
     fflush(NULL);
+    runtime_output_flush();
     TerminateProcess(GetCurrentProcess(),3);
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -976,23 +982,7 @@ static void install_guest_hooks(Segment *segments, uint64_t ns) {
  * the expected bytes calls a host function first, with rdi, rsi, the image base and r14 (Microsoft
  * x64 convention on every host). The thunk keeps the guest's registers and flags, so it also
  * works inside a function. */
-static unsigned char *near_image_memory(size_t size) {
-    unsigned char *memory=NULL;
-#ifdef _WIN32
-    /* rel32 jumps: within 2 GiB of the image. */
-    uint64_t end_of_image=round_page(guest_image_size ? guest_image_size : 1);
-    uint64_t base=((uint64_t)(uintptr_t)image+end_of_image+(32u<<20)+0xffff)&~(uint64_t)0xffff;
-    for (uint64_t step=0;!memory && step<(1900ull<<20);step+=1u<<16) {
-        memory=VirtualAlloc((void *)(uintptr_t)(base+step),size,MEM_RESERVE|MEM_COMMIT,PAGE_EXECUTE_READWRITE);
-        if (!memory && (uint64_t)(uintptr_t)image>step+(2u<<20))
-            memory=VirtualAlloc((void *)(uintptr_t)(((uint64_t)(uintptr_t)image-step-(2u<<20))&~(uint64_t)0xffff),
-                                size,MEM_RESERVE|MEM_COMMIT,PAGE_EXECUTE_READWRITE);
-    }
-#else
-    (void)size;
-#endif
-    return memory;
-}
+static unsigned char *near_image_memory(size_t size) { return runtime_near_image_alloc(size); }
 /* Finds `pattern` (hex bytes, "??" = any byte) in the executable segments: returns the number of
  * matches and the first one (an image offset) in *found; the pattern length goes to *length. */
 static size_t find_pattern(Segment *segments, uint64_t ns, const char *pattern, uint64_t *found, size_t *length) {
@@ -1148,7 +1138,8 @@ static void install_game_callbacks(Segment *segments, uint64_t ns, uint64_t imag
         }
         /* Single fixes with a switch of their own (name contains the text, the variable is 0: left out). */
           static const struct { const char *text, *env; } switches[]={{"light ortho guard","BB_LIGHT_ORTHO_GUARD"},
-                                                                        {"buddy zone","BB_U2_BUDDY_ZONE"}};
+                                                                        {"buddy zone","BB_U2_BUDDY_ZONE"},
+                                                                        {"camera additive fade-out","BB_CAMERA_ADDITIVE_FADE"}};
           const char *switched_off=NULL;
         for (size_t k=0;k<sizeof(switches)/sizeof(*switches);++k) {
             const char *e=getenv(switches[k].env);
@@ -1157,6 +1148,11 @@ static void install_game_callbacks(Segment *segments, uint64_t ns, uint64_t imag
         if (switched_off) { printf("Callbacks: %s off (%s=0)\n",c->name,switched_off); continue; }
         /* Diagnosis hooks (name contains "(diagnosis"): only with BB_NPC_LOG=1 (runtime_npcdiag.c). */
         /* (BB_BUDDY_ZONE_TRACE=1 also installs the buddy zone ones, runtime_buddyzone.c) */
+        /* "sniper trace" hooks: only with BB_SNIPER_TRACE=1 (runtime_u2sniper.c) */
+        if (strstr(c->name,"sniper trace")) {
+            const char *e=getenv("BB_SNIPER_TRACE");
+            if (!(e && e[0]=='1')) continue;
+        }
         if (strstr(c->name,"(diagnosis")) {
             const char *e=getenv("BB_NPC_LOG"), *t=getenv("BB_BUDDY_ZONE_TRACE");
             if (!(e && e[0]=='1') && !(strstr(c->name,"buddy") && t && t[0]=='1')) continue;
@@ -1494,10 +1490,16 @@ static void patch_eop_tick_wait(uint64_t image_size) {
 static const uint32_t *rdtsc_sites;
 static size_t rdtsc_count;
 uint64_t runtime_guest_tsc(void);
+uint64_t runtime_tsc_frequency(void);  /* runtime_kernel.c */
+double runtime_time_scale_now(void);
 int runtime_time_scaled(void);
 static int rdtsc_patched;
+static int64_t paced_clock_site=-1; /* the frame clock read (find_frame_clock): not one of the time scale ud2 sites */
 void runtime_patch_ultrawide(unsigned char *code, uint64_t size, uint64_t image_end);
+extern int runtime_ultrawide_fill;
 void runtime_patch_resolution(unsigned char *code, uint64_t size, uint64_t image_end);
+void runtime_patch_projection_jitter(unsigned char *code, uint64_t size);
+void runtime_reserve_projection_jitter(unsigned char *image, uint64_t size);
 static void patch_rdtsc(uint64_t image_size) {
 #ifndef _WIN32
     (void)image_size;
@@ -1514,6 +1516,7 @@ static void patch_rdtsc(uint64_t image_size) {
         size_t i=0;
         while (i<lists[l].count) {
             const uint32_t at=lists[l].sites[i];
+            if ((int64_t)at==paced_clock_site) { ++i; continue; } /* the frame clock: the frame start's TSC */
             if (at+2>image_size || image[at]!=0x0f || image[at+1]!=0x31) break;
             ++i;
         }
@@ -1523,7 +1526,8 @@ static void patch_rdtsc(uint64_t image_size) {
         printf("Time scale: this game's rdtsc sites are not known, its own TSC reads stay unscaled\n");
         return;
     }
-    for (size_t i=0;i<rdtsc_count;++i) image[rdtsc_sites[i]+1]=0x0b; /* 0f 31 rdtsc -> 0f 0b ud2 */
+    for (size_t i=0;i<rdtsc_count;++i)
+        if ((int64_t)rdtsc_sites[i]!=paced_clock_site) image[rdtsc_sites[i]+1]=0x0b; /* 0f 31 rdtsc -> 0f 0b ud2 */
     rdtsc_patched=1;
     printf("Time scale: %zu rdtsc instructions in the game scaled\n",rdtsc_count);
 }
@@ -1539,6 +1543,192 @@ static int is_patched_rdtsc(uintptr_t rip) {
 }
 
 static int64_t find_masked(const char *hex, uint64_t size);
+/* The game's frame start, for the low latency mode (NVIDIA Reflex / AMD Anti-Lag 2, BB_LOW_LATENCY; vk_low_latency.h).
+ * Each game's main loop is `do { Frame(); ++g_frameState.m_frameCount; scePthreadYield(); } while (!quit)`, the only
+ * write of m_frameCount in the program; KickJob asserts it steps by 1 per frame, and the games pass it as the flip
+ * argument. At the entry of the loop's frame function (called directly in U2/U3 1.02, run as the job the loop waits
+ * for in 1.00 and U1 1.02) m_frameCount is the number of the frame that starts: the low latency mode sleeps there
+ * and marks the frame's start with that number, and its submit and present by their flip argument, the same number. */
+/* The same number names the frame in the crash, device-lost, hitch, stall and frame stats lines (bbgpu_game_frame_text):
+ * found always (one search at boot, nothing per frame), hooked only with the low latency mode on. */
+extern const volatile uint64_t *runtime_game_frame_count; /* runtime_ultrawide.c: g_frameState.m_frameCount */
+extern const volatile uint64_t *runtime_draw_frame_number; /* runtime_ultrawide.c: KickJob's lastFrameNumber */
+/* The games' frame clock (U1, U2, U3, 1.00 and 1.02): the frame function reads the TSC once per frame, after it waited
+ * for the frame's render job (find_frame_clock; U1 1.02 0x9d419), and the next frame's clock update steps the world
+ * by the difference to the last read (U1: step = min(1 / minimum frame rate, dt * time scale)). The render
+ * job's end moves with the GPU: the guest's submits wait for the GPU inside it (gnmdriver WaitGpuIdle), by a
+ * different amount every frame when the GPU is the limit. The frames are shown at the pace of their starts (the low
+ * latency sleep or the frame rate cap at the frame start), so the world stepped by the job's end times while the
+ * frames were shown evenly: U1 at 4K, 130-144 FPS, present intervals sd 0.5 ms, world steps sd 1.9 ms, 26% of the
+ * steps more than 2 ms off their frame's present interval (the U1 4K judder; 1.7% with a 120 cap the GPU keeps). That read now gives the TSC of the
+ * frame's own start, taken right after the frame start's sleep: the steps are the frames' start intervals (the
+ * same total time, each start counted once), the game's own scaling and step cap unchanged. BB_PACED_CLOCK=0: the
+ * game's own read. */
+static volatile uint64_t *paced_clock;   /* near the image (rip-relative load at the read): the last frame start */
+static uint64_t paced_clock_frame=UINT64_MAX;
+static int frame_start_sleeps;           /* the low latency mode or the cap at the frame start */
+/* BB_FRAME_CLOCK_LOG=<file> (diagnosis): per frame start, after the sleep: the game's frame number, the TSC and the
+ * game's last frame time read ([now]: the previous frame's read, so its steps are the differences), and the host ms
+ * (CLOCK_MONOTONIC, PresentMon's QPC clock); with BB_LATENCY_FRAMES joined by the frame number (its id - 1). */
+static FILE *frame_clock_log;
+static const volatile uint64_t *frame_clock_now;
+static uint64_t frame_clock_logged=UINT64_MAX;
+static void __attribute__((ms_abi)) game_frame_start(uint64_t rdi, uint64_t rsi, uint64_t base, uint64_t r14) {
+    (void)rdi; (void)rsi; (void)base; (void)r14;
+    const uint64_t frame=*runtime_game_frame_count;
+    if (frame_start_sleeps) {
+        const volatile uint64_t *kicked=runtime_draw_frame_number;
+        bbgpu_game_frame_start(frame, kicked ? *kicked : UINT64_MAX);
+    }
+    /* the frame function is also entered again within a frame (it is in a table of named functions): one stamp */
+    if (paced_clock && frame!=paced_clock_frame) {
+        paced_clock_frame=frame;
+        /* the time scale's TSC when the game's own reads are scaled (patch_rdtsc), as theirs; plus the time to the
+         * frame's present target (even presents, vk_low_latency.cpp): the world steps are then the intervals
+         * between the presents' targets, the intervals the frames are shown at */
+        int64_t lead=frame_start_sleeps ? bbgpu_present_lead_ns() : 0;
+        if (lead<-50000000 || lead>100000000) lead=0;
+        double ticks=(double)lead*(double)runtime_tsc_frequency()/1e9;
+        if (rdtsc_patched) ticks*=runtime_time_scale_now();
+        *paced_clock=(rdtsc_patched ? runtime_guest_tsc() : __rdtsc())+(uint64_t)(int64_t)ticks;
+    }
+    if (frame_clock_log && frame!=frame_clock_logged) {
+        frame_clock_logged=frame;
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts);
+        fprintf(frame_clock_log,"%llu %llu %llu %.3f\n",(unsigned long long)frame,(unsigned long long)__rdtsc(),
+                (unsigned long long)*frame_clock_now,(double)ts.tv_sec*1000.0+ts.tv_nsec/1e6);
+        if (!(frame&63)) fflush(frame_clock_log);
+    }
+}
+/* find_masked within [from, to): the offset, -1 (none) or -2 (not unique). */
+static int64_t find_masked_in(const char *hex, uint64_t from, uint64_t to) {
+    unsigned char bytes[64], mask[64];
+    int n=0;
+    for (const char *p=hex; *p && n<64;) {
+        if (*p==' ') { ++p; continue; }
+        if (p[0]=='?') { bytes[n]=0; mask[n++]=0; p+=2; continue; }
+        unsigned v; sscanf(p,"%2x",&v); bytes[n]=(unsigned char)v; mask[n++]=1; p+=2;
+    }
+    int64_t found=-1;
+    for (uint64_t i=from; i+n<=to; ++i) {
+        int k=0;
+        while (k<n && (!mask[k] || image[i+k]==bytes[k])) ++k;
+        if (k<n) continue;
+        if (found>=0) return -2;
+        found=(int64_t)i;
+    }
+    return found;
+}
+/* The frame clock read inside the frame function at `frame` (the rdtsc's offset), or -1. Two forms, each unique in
+ * the frame function's first 0x1000 bytes, after the render job's wait:
+ *   U1 1.00 + 1.02, U2 1.00, U3 1.00: lea rsi,[now]; mov rax,[rsi]; lea rdi,[last]; mov [rdi],rax; rdtsc;
+ *     mov rcx,rdx; shl rcx,32; or rcx,rax; mov [rsi],rcx; sub rcx,[rdi] (U1 1.02 +0xe55, 1.00 +0xd9f; U2 1.00 +0x485,
+ *     U3 1.00 +0x521)
+ *   U2 1.02, U3 1.02: mov rsi,[now]; mov [last],rsi; rdtsc; mov rcx,rdx; shl rcx,32; or rcx,rax; mov [now],rcx;
+ *     sub rcx,rsi (U2 +0xbb2, U3 +0xaf9), both [now] the same variable
+ * After it rax and rdx are set again before any use (mov rax,rcx / xor edx,edx; div). */
+static int64_t find_frame_clock(int64_t frame, uint64_t image_size, int64_t *now) {
+    if (frame<0 || (uint64_t)frame+0x1000+64>image_size) return -1;
+    const uint64_t from=(uint64_t)frame, to=(uint64_t)frame+0x1000;
+    int64_t at=find_masked_in("488d35???????? 488b06 488d3d???????? 488907 0f31 4889d1 48c1e120 4809c1 48890e 482b0f",from,to);
+    int32_t r1, r2;
+    if (at>=0) { memcpy(&r1,image+at+3,4); *now=at+7+r1; return at+20; }
+    if (at==-2) return -1;
+    at=find_masked_in("488b35???????? 488935???????? 0f31 4889d1 48c1e120 4809c1 48890d???????? 4829f1",from,to);
+    if (at<0) return -1;
+    memcpy(&r1,image+at+3,4); memcpy(&r2,image+at+29,4);
+    if (at+7+r1!=at+33+r2) return -1; /* the value read before is the one written after */
+    *now=at+7+r1;
+    return at+14;
+}
+static void install_game_frame_start(uint64_t image_size) {
+    const char *env=getenv("BB_LOW_LATENCY");
+    const char *pace=getenv("BB_LATENCY_PACING");
+    /* the frame start is hooked for the low latency mode and for the frame rate cap at the frame start
+     * (vk_low_latency.cpp Pace; on unless BB_LATENCY_PACING=0) */
+    const int low_latency=(env && env[0] && env[0]!='0') || !(pace && pace[0]=='0');
+    /* U1 1.00 + 1.02, U2 1.00, U3 1.00: lea r14, [frame]; lea rbx; lea r12, [g_frameState]; nop; the job call
+     * (rdi = r14, esi 0, edx 5, r8d 0, rcx = r9 = rbx); inc qword [r12 + d8]; call yield; cmp byte [r15], 0 */
+    int64_t frame=-1, count=-1;
+    const int64_t a=find_masked("4c8d35???????? 488d1d???????? 4c8d25???????? 0f1f00 31f6 ba05000000 4531c0 4c89f7 "
+                                "4889d9 4989d9 e8???????? 49ff4424?? e8???????? 41803f00",image_size);
+    /* U2 1.02, U3 1.02: lea rbx, [g_frameState]; nop; xor edi, edi; call frame; inc qword [rbx + d8]; call yield;
+     * cmp byte [r14], 0; je loop */
+    const int64_t b=a<0 ? find_masked("488d1d???????? 0f1f440000 31ff e8???????? 48ff43?? e8???????? 41803e00 74ea",image_size) : -1;
+    int32_t rel;
+    if (a>=0) {
+        memcpy(&rel,image+a+3,4); frame=a+7+rel;
+        memcpy(&rel,image+a+17,4); count=a+21+rel+image[a+52];
+    } else if (b>=0) {
+        memcpy(&rel,image+b+3,4); count=b+7+rel+image[b+22];
+        memcpy(&rel,image+b+15,4); frame=b+19+rel;
+    }
+    /* push rbp; mov rbp, rsp; push r15 (moved into the thunk) */
+    static const unsigned char entry[]={0x55,0x48,0x89,0xe5,0x41,0x57};
+    if (count<0 || (uint64_t)count+8>image_size) {
+        printf("Game frame: the game's frame number was not found (%s); reports carry no frame number\n",
+               a==-2 || b==-2 ? "main loop not unique" : "no main loop");
+        if (low_latency) {
+            printf("Low latency: the game's frame start was not found\n");
+            bbgpu_game_frame_source(0);
+        }
+        return;
+    }
+    runtime_game_frame_count=(const volatile uint64_t *)(image+count);
+    printf("Game frame: the game's frame number at %#" PRIx64 " (main loop at %#" PRIx64 "): named in the frame stats, "
+           "hitch, stall, fault and device-lost lines\n",(uint64_t)count,(uint64_t)(a>=0 ? a : b));
+    /* The frame clock follows the frame starts whenever something sleeps there: the frame rate cap at the frame
+     * start (on by default) or the low latency mode's sleep (Reflex, Anti-Lag 2). With neither, the game keeps its
+     * own read (nothing then holds a frame's start apart from its previous frame's end). */
+    int64_t now=-1;
+    const int64_t found=find_frame_clock(frame,image_size,&now);
+    const char *paced_env=getenv("BB_PACED_CLOCK"), *log_env=getenv("BB_FRAME_CLOCK_LOG");
+    /* BB_LOW_LATENCY=m: markers only, no sleep */
+    const int sleeps=(env && (env[0]=='1' || env[0]=='2')) || !(pace && pace[0]=='0');
+    const int64_t clock=!sleeps || (paced_env && paced_env[0]=='0') ? -1 : found;
+    if (found>=0 && now>=0 && (uint64_t)now+8<=image_size && log_env && *log_env) {
+        frame_clock_log=fopen(log_env,"w");
+        frame_clock_now=(const volatile uint64_t *)(image+now);
+    }
+    if (!low_latency && clock<0 && !frame_clock_log) return;
+    frame_start_sleeps=low_latency;
+    if (frame<0 || (uint64_t)frame+16>image_size || memcmp(image+frame,entry,sizeof(entry))) {
+        printf("Low latency: the game's frame start was not found (unexpected frame function)\n");
+        if (low_latency) bbgpu_game_frame_source(0);
+        return;
+    }
+    /* the clock's variable before the hook: the hook stamps it from its first call */
+    unsigned char *variable=clock>=0 ? near_image_memory(64) : NULL;
+    if (variable) {
+        paced_clock=(volatile uint64_t *)variable;
+        *paced_clock=__rdtsc(); /* the first frame start overwrites it before the read runs */
+    }
+    if (!callback_thunk(image+frame,sizeof(entry),(const void *)game_frame_start)) {
+        paced_clock=NULL;
+        if (low_latency) bbgpu_game_frame_source(0);
+        return;
+    }
+    if (low_latency) {
+        printf("Low latency: the game's frame start at %#" PRIx64 " (main loop at %#" PRIx64 ", frame number at %#" PRIx64 ")\n",
+               (uint64_t)frame,(uint64_t)(a>=0 ? a : b),(uint64_t)count);
+        bbgpu_game_frame_source(1);
+    }
+    if (variable && image[clock]==0x0f && image[clock+1]==0x31) {
+        /* rdtsc; mov rcx,rdx; shl rcx,32; or rcx,rax (12 bytes, the TSC in rcx; rax and rdx are set again before
+         * their next use) -> mov rcx,[rip+rel32] (the frame start's TSC); nop5 */
+        unsigned char *p=image+clock;
+        const int32_t rel=(int32_t)((int64_t)(uintptr_t)variable-(int64_t)(uintptr_t)(p+7));
+        static const unsigned char load[]={0x48,0x8b,0x0d}, nop5[]={0x0f,0x1f,0x44,0x00,0x00};
+        memcpy(p,load,3); memcpy(p+3,&rel,4); memcpy(p+7,nop5,5);
+        paced_clock_site=clock;
+        printf("Frame clock: the game's frame time read at %#" PRIx64 " takes the frame start's TSC (after the frame "
+               "start's sleep), so the world steps follow the frame starts (BB_PACED_CLOCK=0: the game's own read)\n",
+               (uint64_t)clock);
+    } else if (clock>=0) {
+        paced_clock=NULL;
+        printf("Frame clock: %s, the game's own frame time read kept\n",variable ? "unexpected bytes at the read" : "no memory near the image");
+    }
+}
 static void patch_collection_skip(uint64_t image_size) {
     const char *skip=getenv("BB_SKIP_COLLECTION_MENU");
     if (!skip || skip[0]!='1') return;
@@ -1579,6 +1769,97 @@ static void patch_collection_skip(uint64_t image_size) {
     rel=(int32_t)((int64_t)(uintptr_t)t-(int64_t)(uintptr_t)(image+jump+5));
     memcpy(image+jump+1,&rel,4);
     printf("Collection menu: skipped once, U1's front end opens first\n");
+}
+/* The movie manager's Start (all six executables: one class; its fields at +0x2256c state, +0x22570 request
+ * pending): Start(manager, name, flags, volume) at vtable +0x10 only stores the request, the movie thread opens
+ * the stream and decodes the first picture some frames later. Each call goes through movie_start_called first:
+ * the ultrawide switch (vk_rasterizer.cpp TakeSceneFrame) takes it as the movie about to start. Found by
+ * IsPlaying's code (vtable +0x38, unique in each executable), its one vtable slot and Start's prologue (push
+ * rbp; mov rbp,rsp; push r15: the 6 bytes moved).
+ * Fast boot (BB_SKIP_INTRO=1): the three games boot through a task list whose movie task (TaskManagerPlayMovie)
+ * asks for shareddata/movies/ps4/sce-ndi-logos (the Sony, Naughty Dog and Bluepoint logos) and moves on when
+ * IsPlaying is false. For that name Start answers 1 at once without the request: the task finds nothing playing on
+ * its next update and ends the normal way (as at the movie's end), the boot goes on to the title, which waits for its
+ * own loads as before; no movie file, decoder or logo music (the movie player starts it with the movie). Without
+ * the hook (code not found): the stand-in movie of runtime_file.c. */
+volatile int runtime_movie_starts;
+volatile int runtime_logo_skipped; /* the logo movie was not asked for: vk_presenter.cpp shows black until the title */
+static int skip_intro_on(void) {
+    static int on=-1;
+    if (on<0) { const char *e=getenv("BB_SKIP_INTRO"); on=e && e[0]=='1'; }
+    return on;
+}
+static int __attribute__((ms_abi)) movie_start_called(const char *name, void *manager) {
+    (void)manager;
+    if (skip_intro_on() && name && !strcmp(name,"sce-ndi-logos")) {
+        printf("Intro: logo movie not asked for (BB_SKIP_INTRO): the boot goes on to the title\n");
+        __atomic_store_n(&runtime_logo_skipped,1,__ATOMIC_RELEASE);
+        return 1;
+    }
+    __atomic_add_fetch(&runtime_movie_starts,1,__ATOMIC_RELEASE);
+    printf("Movie: Start(%.64s)\n",name ? name : "?");
+    return 0; /* nonzero: not asked for (Start answers 1 at once) */
+}
+static void patch_movie_start(uint64_t image_size) {
+    /* IsPlaying: mov al,1; cmp dword [rdi+0x2256c],0; jne; cmp byte [rdi+0x22570],0; setne al; ret */
+    const int64_t playing=find_masked("b0 01 83 bf 6c 25 02 00 00 75 ?? 80 bf 70 25 02 00 00 0f 95 c0 c3",image_size);
+    uint64_t start=0;
+    int slots=0;
+    if (playing>=0) {
+        const uint64_t want=(uint64_t)(uintptr_t)image+(uint64_t)playing;
+        for (uint64_t a=0x28;a+8<=image_size;a+=8) {
+            uint64_t v;
+            memcpy(&v,image+a,8);
+            if (v!=want) continue;
+            uint64_t s;
+            memcpy(&s,image+a-0x28,8);
+            ++slots;
+            start=s-(uint64_t)(uintptr_t)image;
+        }
+    }
+    static const unsigned char prologue[]={0x55,0x48,0x89,0xe5,0x41,0x57};
+    if (playing<0 || slots!=1 || start>=image_size || memcmp(image+start,prologue,sizeof(prologue))) {
+        printf("Movie: the movie manager's Start not found (%lld, %d slots): the ultrawide switch waits for the "
+               "first movie picture; BB_SKIP_INTRO plays the stand-in logo movie\n",(long long)playing,slots);
+        return;
+    }
+    unsigned char *t=near_image_memory(160);
+    if (!t) { printf("Movie: no thunk memory for the Start hook\n"); return; }
+    /* The guest's arguments (rdi rsi rdx rcx r8 r9, xmm0 xmm1) kept around a Microsoft x64 call of
+       movie_start_called(name, manager); nonzero: return 1 (asked for) without the original. */
+    static const unsigned char head[]={
+        0x55,0x48,0x89,0xe5,                                           /* push rbp; mov rbp,rsp */
+        0x57,0x56,0x52,0x51,0x41,0x50,0x41,0x51,                       /* push rdi rsi rdx rcx r8 r9 */
+        0x48,0x83,0xec,0x40,                                           /* sub rsp,64 */
+        0xf3,0x0f,0x7f,0x45,0xc0,                                      /* movdqu [rbp-64],xmm0 */
+        0xf3,0x0f,0x7f,0x4d,0xb0,                                      /* movdqu [rbp-80],xmm1 */
+        0x48,0x83,0xe4,0xf0,0x48,0x83,0xec,0x20,                       /* and rsp,-16; sub rsp,32 */
+        0x48,0x89,0xf1,0x48,0x89,0xfa,                                 /* mov rcx,rsi; mov rdx,rdi */
+        0x48,0xb8,0,0,0,0,0,0,0,0,                                     /* movabs rax, movie_start_called (at 42) */
+        0xff,0xd0,                                                     /* call rax */
+        0xf3,0x0f,0x6f,0x45,0xc0,                                      /* movdqu xmm0,[rbp-64] */
+        0xf3,0x0f,0x6f,0x4d,0xb0,                                      /* movdqu xmm1,[rbp-80] */
+        0x48,0x8d,0x65,0xd0,                                           /* lea rsp,[rbp-48] */
+        0x41,0x59,0x41,0x58,0x59,0x5a,0x5e,0x5f,0x5d,                  /* pop r9 r8 rcx rdx rsi rdi rbp */
+        0x85,0xc0,                                                     /* test eax,eax */
+        0x75,0x00,                                                     /* jnz skip (rel at 78) */
+    };
+    _Static_assert(sizeof(head)==79,"movie Start thunk layout");
+    size_t k=sizeof(head);
+    memcpy(t,head,k);
+    const uintptr_t note=(uintptr_t)movie_start_called;
+    memcpy(t+42,&note,8);
+    memcpy(t+k,image+start,sizeof(prologue)); k+=sizeof(prologue);   /* Start as it is */
+    int32_t rel=(int32_t)((int64_t)(uintptr_t)(image+start+sizeof(prologue))-(int64_t)(uintptr_t)(t+k+5));
+    t[k++]=0xe9; memcpy(t+k,&rel,4); k+=4;
+    t[78]=(unsigned char)(k-79);
+    static const unsigned char skip[]={0xb8,0x01,0x00,0x00,0x00,0xc3}; /* mov eax,1; ret */
+    memcpy(t+k,skip,sizeof(skip)); k+=sizeof(skip);
+    rel=(int32_t)((int64_t)(uintptr_t)t-(int64_t)(uintptr_t)(image+start+5));
+    image[start]=0xe9; memcpy(image+start+1,&rel,4); image[start+5]=0x90;
+    printf("Movie: the movie manager's Start at %#" PRIx64 " hooked (%s)\n",start,
+           runtime_ultrawide_fill ? (skip_intro_on() ? "the ultrawide switch, the logo skip" : "the ultrawide switch")
+                                  : "the logo skip");
 }
 /* Every chapter in Chapter Select and Brutal from the start (BB_UNLOCK_CHAPTERS=1, all three
  * games). From BilalReloaded's Uncharted port (tools/probe_uncharted.py UNLOCK_PATCHES,
@@ -1740,9 +2021,10 @@ static ABI float u1_frame_time(float want, float cap) {
         if (want>cap) ++u1_dt_stats.cut;
         if (u1_dt_stats.frames>=300) {
             const double n=u1_dt_stats.frames, mean=u1_dt_stats.out/n, sd=sqrt(fmax(0.0,u1_dt_stats.sq/n-mean*mean));
-            printf("U1 frame time: %u frames, step %.2f ms (sd %.2f, %.2f-%.2f), %u cut by the %.0f ms cap\n",
+            char game_frame[96];
+            printf("U1 frame time: %u frames, step %.2f ms (sd %.2f, %.2f-%.2f), %u cut by the %.0f ms cap; %s\n",
                    u1_dt_stats.frames,mean*1000.0,sd*1000.0,u1_dt_stats.lo*1000.0,u1_dt_stats.hi*1000.0,
-                   u1_dt_stats.cut,cap*1000.0);
+                   u1_dt_stats.cut,cap*1000.0,bbgpu_game_frame_text(game_frame,sizeof(game_frame),0));
             fflush(stdout);
             memset(&u1_dt_stats,0,sizeof(u1_dt_stats));
         }
@@ -2457,6 +2739,55 @@ static void patch_u2_convoy_sink(uint64_t image_size) {
     memcpy(image+at+1,code,sizeof(code));
     printf("Convoy sink: animation node flag uses only bit 0 of its bool (%#" PRIx64 ")\n",(uint64_t)at+1);
 }
+/* Package loads that wait a whole second (U1/U2 boot: particle.pak, hud.pak ~3-4 s each). The package
+ * manager's blocking load (package-mgr.cpp; the loop that ends with ReleaseLoadedVramPages) repeats
+ * sceKernelUsleep(1000); the VRAM manager's update (it moves at most 5 MB, three 2 MB pages, per call);
+ * ConsumeData(time slice 1.0 s); release the pages the update finished. ConsumeData returns early when it
+ * waits for file data, but once all of the package's data is read and pages still wait for the VRAM
+ * manager, it polls until the slice is over: only the caller's next update frees them. On the PS4 the
+ * disc/HDD reads take longer than the updates, so few pages queue up and the slice rarely runs out; here
+ * the whole file is read in a few ms, 10-20 pages queue, and every three of them cost a full second
+ * (traced: U2 hud.pak, 3 pages per 1.0 s step, ~4 s). The slice the loop passes becomes one PS4 frame
+ * (1/60 s): the same loop, the same order of work; it only gets back to the update sooner. The game's
+ * per-frame package streaming already calls ConsumeData with short slices. Found by its code (all six
+ * releases): the float load right before the ConsumeData call that precedes the "ReleaseLoadedVramPages"
+ * assertion, loading 1.0f. BB_LOAD_SLICE_MS=<ms> (diagnosis) other value, 0: off. */
+static void patch_package_load_slice(uint64_t image_size) {
+    const char *env=getenv("BB_LOAD_SLICE_MS");
+    const float slice=env ? (float)atof(env)/1000.0f : 1.0f/60.0f;
+    if (env && !(slice>0.0f)) return;
+    static const char name[]="ReleaseLoadedVramPages";
+    int64_t text=-1;
+    for (uint64_t i=0;i+sizeof(name)<=image_size;++i)
+        if (image[i]=='R' && !memcmp(image+i,name,sizeof(name))) { text=(int64_t)i; break; }
+    if (text<0) return; /* not a Naughty Dog engine game */
+    int64_t site=-1; int sites=0;
+    for (uint64_t i=0;i+7<=image_size;++i) {
+        /* lea r64, [rip+disp32] to the name */
+        if ((image[i]!=0x48 && image[i]!=0x4c) || image[i+1]!=0x8d || (image[i+2]&0xc7)!=0x05) continue;
+        int32_t disp; memcpy(&disp,image+i+3,4);
+        if ((int64_t)i+7+disp!=text) continue;
+        /* vmovss xmm0, [rip+disp32]; call rel32 within 0x180 bytes before it, the float 1.0 */
+        for (uint64_t o=i>0x180 ? i-0x180 : 0;o+13<=i;++o) {
+            if (image[o]!=0xc5 || image[o+1]!=0xfa || image[o+2]!=0x10 || image[o+3]!=0x05 || image[o+8]!=0xe8) continue;
+            int32_t d; memcpy(&d,image+o+4,4);
+            const int64_t t=(int64_t)o+8+d;
+            float v; if (t<0 || (uint64_t)t+4>image_size) continue;
+            memcpy(&v,image+t,4);
+            if (v!=1.0f) continue;
+            if (site!=(int64_t)o) { site=(int64_t)o; ++sites; }
+        }
+    }
+    if (sites!=1) { printf("Package loads: blocking-load time slice %s, not patched\n",sites ? "not unique" : "not found"); return; }
+    float *value=(float *)near_image_memory(64);
+    if (!value) { printf("Package loads: no memory near the image, not patched\n"); return; }
+    *value=slice;
+    const int64_t rel=(int64_t)(uintptr_t)value-(int64_t)(uintptr_t)(image+site+8);
+    if (rel!=(int32_t)rel) { printf("Package loads: slice out of reach, not patched\n"); return; }
+    const int32_t disp=(int32_t)rel;
+    memcpy(image+site+4,&disp,4);
+    printf("Package loads: blocking-load time slice 1 s -> %.1f ms (%#" PRIx64 ")\n",slice*1000.0f,(uint64_t)site);
+}
 /* Restarts the game through run.sh (the settings menu: a new render resolution is a patch
  * applied at start). Descriptors are closed first so the old GPU device and its memory are
  * released before the new process opens its own. */
@@ -2478,6 +2809,7 @@ void runtime_restart(void) {
     }
     CloseHandle(process.hThread); CloseHandle(process.hProcess);
     /* The new launch waits for this process's GPU device to go away (run.py --after). */
+    runtime_output_flush();
     TerminateProcess(GetCurrentProcess(),0);
 #else
     puts("Runtime: restarting through run.sh");
@@ -2494,14 +2826,112 @@ static DWORD WINAPI isa_stats_thread(void *unused) {
     (void)unused;
     for (;;) { Sleep(30000); if (isa_table) isa_rewrite_report(isa_table, stdout); }
 }
+
+/* The port's console output (stdout and stderr) goes into a pipe of its own with a large buffer,
+ * which a writer thread copies to where the output went before (the launcher's pipe, a log file or
+ * a console). A thread that prints never waits for that destination: the launcher's pipe holds
+ * about 4 KB and its reader is a Python thread, so a full pipe held the printing thread (the
+ * present thread's 5-second frame stats, the GPU thread's draw preparation line, the frame thread's
+ * trace) until the launcher read it, and with frames shown as soon as they are done that was a
+ * visible late frame every 5 seconds. One pipe for both streams keeps the lines in order;
+ * runtime_output_flush() lets the writer finish before the process ends (every exit and crash
+ * path). BB_DIRECT_OUTPUT=1: write straight through as before. */
+static HANDLE output_read = NULL, output_target = NULL;
+static HANDLE output_thread = NULL;
+static DWORD WINAPI output_writer(void *unused) {
+    (void)unused;
+    static char buffer[1 << 16];
+    int target_ok = 1;
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(output_read, buffer, sizeof(buffer), &got, NULL) || !got) return 0;
+        for (DWORD at = 0; target_ok && at < got;) {
+            DWORD put = 0;
+            if (!WriteFile(output_target, buffer + at, got - at, &put, NULL)) target_ok = 0; /* gone: drop */
+            at += put;
+        }
+    }
+}
+/* The process is about to end: the console streams are closed, so the writer reads what is left, then the end of
+ * the pipe, and stops; waited for at most 2 s. (42299e98 asked the pipe how much was left, PeekNamedPipe, which
+ * waited behind the writer's own pending ReadFile on that handle (synchronous I/O on one file object runs one call
+ * at a time) for good: every exit through it hung, the launcher's 'bb-probe --controller-info' included.) */
+void runtime_output_flush(void) {
+    if (!output_thread) return; /* not redirected (BB_DIRECT_OUTPUT=1, or the start failed) */
+    static volatile LONG closed;
+    if (!InterlockedExchange(&closed, 1)) {
+        fflush(NULL);
+        _close(1);
+        _close(2);
+    }
+    if (output_thread) WaitForSingleObject(output_thread, 2000);
+}
+static void output_start(void) {
+    const char *direct = getenv("BB_DIRECT_OUTPUT");
+    if (direct && direct[0] == '1') return;
+    /* The CRT's own handles behind fd 1 and fd 2. Run by the launcher (stderr=STDOUT) both can be the same
+     * handle, which _dup2 would close twice (the second time possibly a reused value): the originals are kept
+     * from being closed while the descriptors move; the writer thread then owns stdout's original. */
+    const HANDLE out = (HANDLE)_get_osfhandle(1), err = (HANDLE)_get_osfhandle(2);
+    if (!out || out == INVALID_HANDLE_VALUE) return;
+    HANDLE write_end = NULL;
+    if (!CreatePipe(&output_read, &write_end, NULL, 16u << 20)) { output_read = NULL; return; }
+    output_target = out;
+    output_thread = CreateThread(NULL, 0, output_writer, NULL, 0, NULL);
+    if (!output_thread) { CloseHandle(output_read); CloseHandle(write_end); output_read = NULL; return; }
+    fflush(NULL);
+    /* the same text/binary mode as the streams had (text: LF -> CRLF, as before) */
+    const int mode = _setmode(1, _O_BINARY);
+    _setmode(1, mode);
+    const int fd = _open_osfhandle((intptr_t)write_end, mode == -1 ? _O_TEXT : mode);
+    if (fd < 0) { /* the writer gets the pipe's end at once and stops; the streams stay as they were */
+        CloseHandle(write_end); CloseHandle(output_thread); output_thread = NULL; return;
+    }
+    SetHandleInformation(out, HANDLE_FLAG_PROTECT_FROM_CLOSE, HANDLE_FLAG_PROTECT_FROM_CLOSE);
+    const int err_separate = err && err != INVALID_HANDLE_VALUE && err != out;
+    if (err_separate) SetHandleInformation(err, HANDLE_FLAG_PROTECT_FROM_CLOSE, HANDLE_FLAG_PROTECT_FROM_CLOSE);
+    _dup2(fd, 1);
+    _dup2(fd, 2);
+    _close(fd);
+    SetHandleInformation(out, HANDLE_FLAG_PROTECT_FROM_CLOSE, 0);
+    if (err_separate) { SetHandleInformation(err, HANDLE_FLAG_PROTECT_FROM_CLOSE, 0); CloseHandle(err); }
+    SetStdHandle(STD_OUTPUT_HANDLE, (HANDLE)_get_osfhandle(1));
+    SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(2));
+    atexit(runtime_output_flush);
+}
 #endif
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
+#ifdef _WIN32
+    output_start();
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+#endif
 #ifndef _WIN32
     /* Keep host heap objects handed to the guest (thread handles, TLS) in the
        non-PIE brk heap, i.e. below 1 TiB: the guest packs pointers into 40 bits. */
     mallopt(M_ARENA_MAX,1);
     mallopt(M_MMAP_THRESHOLD,32*1024*1024);
+#endif
+#ifdef _WIN32
+    /* DLSS rework 12 (BB_SCALED_BEFORE_POST=1, off by default): Quality .. Performance upscale before the game's
+     * post-processing. The game is then patched to the OUTPUT size like Native (its post effects, HUD and display
+     * buffer at full size) and only the scene's passes are drawn at the render size, into reduced stand-ins
+     * (SceneTargets); the upscaler runs on the HDR scene before the post (TemporalUpscaler::Run). Set up here,
+     * before anything reads the sizes: BB_SCENE_SIZE takes the render size, BB_RENDER_RES the output size. */
+    {
+        const char *on = getenv("BB_SCALED_BEFORE_POST"), *render = getenv("BB_RENDER_RES"), *output = getenv("BB_OUTPUT_RES");
+        unsigned rw = 0, rh = 0, ow = 0, oh = 0;
+        if (on && on[0] == '1' && render && output && sscanf(render, "%ux%u", &rw, &rh) == 2 &&
+            sscanf(output, "%ux%u", &ow, &oh) == 2 && rw && rh && (rw < ow || rh < oh) && rw <= ow && rh <= oh) {
+            char scene[32];
+            snprintf(scene, sizeof(scene), "%ux%u", rw, rh);
+            _putenv_s("BB_SCENE_SIZE", scene);
+            _putenv_s("BB_RENDER_RES", output);
+            printf("Render resolution: scene %s upscaled to %s before the post-processing (BB_SCALED_BEFORE_POST=1): "
+                   "the game runs at the output size\n", scene, output);
+        }
+    }
 #endif
     if (argc == 2 && !strcmp(argv[1], "--vulkan-only")) return vulkan_smoke();
     if (argc == 2 && !strcmp(argv[1], "--controller-info")) return runtime_pad_tool(0,100);
@@ -2737,6 +3167,10 @@ int main(int argc, char **argv) {
     if (!image) image = allocate(round_page(size) + isa_area);
 #ifdef _WIN32
     red_zone_reserve(image, round_page(size) + isa_area); /* before bbgpu_init: the driver's allocations may fill its reach */
+    /* The hooks' thunk pool, before the GPU starts (the Radeon driver takes the space near the image). */
+    runtime_near_image_reserve(image, round_page(size) + isa_area);
+    /* The projection jitter's stub page, near the image and below 2 GiB, also before the GPU starts. */
+    runtime_reserve_projection_jitter(image, size);
 #endif
     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
     fclose(f);
@@ -2814,6 +3248,7 @@ int main(int argc, char **argv) {
         for (uint64_t s=0;s<ns;++s) if (segments[s].address+segments[s].size>image_end) image_end=segments[s].address+segments[s].size;
         install_game_callbacks(segments, ns, image_end);
         runtime_display_patch(image, image_end);
+        install_game_frame_start(image_end);
         runtime_mouselook_install_patches(near_image_memory);
 #ifdef _WIN32
         install_ndgi_hooks(image_end);
@@ -2834,9 +3269,13 @@ int main(int argc, char **argv) {
         patch_rdtsc(image_end);
         /* Ultrawide and field of view (runtime_ultrawide.c): the code segment at address 0. */
         for (uint64_t s=0;s<ns;++s)
-            if ((segments[s].flags&1) && segments[s].address==0) { runtime_patch_ultrawide(image, segments[s].size, image_end); runtime_patch_resolution(image, segments[s].size, image_end); break; }
+            if ((segments[s].flags&1) && segments[s].address==0) { runtime_patch_ultrawide(image, segments[s].size, image_end); runtime_patch_resolution(image, segments[s].size, image_end); runtime_patch_projection_jitter(image, segments[s].size); break; }
+        /* The movie manager's Start (the ultrawide switch to 16:9 before a movie, when frames fill the window; the
+         * fast boot's logo skip, BB_SKIP_INTRO=1). */
+        if (runtime_ultrawide_fill || skip_intro_on()) patch_movie_start(image_end);
         patch_u2_convoy_ticks(image_end);
         patch_u2_convoy_sink(image_end);
+        patch_package_load_slice(image_end);
     }
     /* Before the red-zone patch (red_zone.c moves code into thunks; the table holds the original
      * places). The stubs step 256 bytes below rsp before saving anything, past the red zone. */

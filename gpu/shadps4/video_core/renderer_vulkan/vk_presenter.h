@@ -16,6 +16,7 @@
 #include "video_core/renderer_vulkan/host_passes/pp_pass.h"
 #include "video_core/renderer_vulkan/vk_frame_generation.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_present_release.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
@@ -54,6 +55,16 @@ struct Frame {
     };
     std::array<Generated, FrameGenerator::MaxGenerated> generated{};
     u32 generated_count{};
+    /// bbport: the image of the presenter's other frame size (16:9 / filling the window), kept
+    /// for a switch back and made ahead (Presenter::RecreateFrame, GetRenderFrame).
+    struct Other {
+        u32 width{};
+        u32 height{};
+        bool is_hdr{};
+        VmaAllocation allocation{};
+        vk::Image image{};
+        vk::ImageView image_view{};
+    } other{};
 };
 
 enum SchedulerType {
@@ -90,7 +101,8 @@ public:
     }
 
     void SetHDR(bool enable) {
-        if (!IsHDRSupported()) {
+        // bbport: the port's own HDR10 output (BbHdr::Output) stays on for the session.
+        if (!IsHDRSupported() || own_hdr) {
             return;
         }
         swapchain.SetHDR(enable);
@@ -114,24 +126,42 @@ public:
 
     Frame* PrepareBlankFrame(bool present_thread);
 
-    void Present(Frame* frame, bool is_reusing_frame = false, bool is_game_frame = true);
+    /// flip_arg: the game's flip argument of this frame (low latency mode; -1: none).
+    void Present(Frame* frame, bool is_reusing_frame = false, bool is_game_frame = true,
+                 s64 flip_arg = -1);
     Frame* PrepareLastFrame();
 
 private:
     Frame* GetRenderFrame(bool fill = false);
 
     void RecreateFrame(Frame* frame, u32 width, u32 height);
+    /// bbport: makes the other frame size's image of `frame` ahead (kept aside).
+    void PrewarmFrame(Frame* frame, u32 width, u32 height);
+    [[nodiscard]] bool KeepFrameSizes() const;
     /// bbport: the images frame generation writes for `frame` (its size, made once).
     void EnsureGenerated(Frame* frame);
     void DestroyGenerated(Frame* frame);
     /// bbport: blits `image` (General layout) into a swapchain image with the overlay and
     /// presents it. `last`: the game frame itself, which also signals the frame's fence.
     /// False when the swapchain could not give an image.
-    bool PresentImage(Frame* frame, vk::Image image, bool last, u64 latency_id = 0);
+    /// `hold_until` (steady clock ns; 0: none): the GPU holds the image's blit to that time
+    /// (vk_present_release.h); `hold_flip`: the game flip whose times that hold reports (-1: none).
+    bool PresentImage(Frame* frame, vk::Image image, bool last, u64 latency_id = 0,
+                      s64 hold_until = 0, s64 hold_flip = -1);
 
     void SetExpectedGameSize(s32 width, s32 height);
 
+    /// bbport (HDR10 output): the overlay drawn into `overlay_image` (the swapchain's SDR format,
+    /// cleared) and blended onto the swapchain image (ColorAttachmentOptimal) at paper white.
+    void RenderOverlayHdr(vk::CommandBuffer cmdbuf, vk::Extent2D extent);
+
 private:
+    bool own_hdr = false; ///< bbport: BbHdr::Output at start
+    vk::Image overlay_image{};
+    VmaAllocation overlay_allocation{};
+    vk::ImageView overlay_view{};
+    vk::Extent2D overlay_extent{};
+
     float expected_ratio{1920.0 / 1080.0f};
     /// bbport: the window's size, for frames that fill it (widened gameplay frames).
     u32 window_frame_width{1920}, window_frame_height{1080};
@@ -182,6 +212,8 @@ private:
         bool failed = false; ///< not supported or not created: no pictures
     } thumbnail;
     bool thumbnail_game_frame = false; ///< the image PresentImage shows is the game's own new frame
+    s64 even_flip = -1; ///< bbport even presents: the game flip PresentImage shows (-1: none)
+    std::unique_ptr<PresentRelease> release; ///< bbport even presents: GPU holds (null: not used)
     void CaptureThumbnail(vk::CommandBuffer cmdbuf, const Frame* frame);
     void ReadThumbnail();
 };

@@ -138,6 +138,9 @@ struct PreparedDraw;
 /// bbport (shader variant list): one line of a variant list (vk_pipeline_serialization.cpp).
 struct ListedVariant;
 
+/// bbport: held shared while a pipeline is created in a pipeline cache, alone while the driver's cache data is read.
+std::shared_mutex& PipelineCacheUse();
+
 class PipelineCache {
 public:
     explicit PipelineCache(const Instance& instance, Scheduler& scheduler,
@@ -151,7 +154,8 @@ public:
     void Sync();
     /// bbport: writes the driver's pipeline cache and flushes the queued blobs; called as the
     /// process ends (the window thread ends it with _Exit).
-    void SaveForExit();
+    /// `note(left)` while shader files are still being saved (false: stop waiting, end now).
+    void SaveForExit(const std::function<bool(u32 left)>& note = {});
 
     /// bbport: a pipeline or shader was compiled within the last second (draw-preparation
     /// helpers then assist; see vk_draw_prep.cpp).
@@ -357,6 +361,6 @@ private:
 };
 
 /// bbport: the process is about to end: saves the driver's pipeline cache, flushes the queued blobs.
-void FlushPipelineCacheForExit();
+void FlushPipelineCacheForExit(const std::function<bool(u32 left)>& note = {});
 
 } // namespace Vulkan

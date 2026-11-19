@@ -8,10 +8,13 @@
 #include "common/singleton.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
+#include "core/libraries/videoout/driver.h"
+#include "core/libraries/videoout/game_frame.h"
 #include "sdl_window.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "bbport_hdr.h"
 #include "bbport_overlay.h"
 #include "bbport_thumbnail.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
@@ -114,6 +117,44 @@ extern "C" int runtime_ultrawide_fill;
 // bbport: the game renders at BB_RENDER_RES (runtime_ultrawide.c) with its 16:9 layout stretched over
 // it: frames that do not fill the window are shown at 16:9, not at the buffer's shape.
 extern "C" int runtime_render_resolution;
+// bbport: src/probe.c movie_start_called: the intro logo movie was not asked for (BB_SKIP_INTRO=1).
+extern "C" volatile int runtime_logo_skipped;
+// src/runtime_menumouse.c: a game menu showed (the title, after the boot).
+extern "C" volatile int runtime_title_shown;
+extern std::atomic<bool> g_last_frame_drew_scene; // vk_rasterizer.cpp TakeSceneFrame
+
+namespace {
+/// bbport: skipped intro logos (BB_SKIP_INTRO=1). The games load their title level while the logo movie
+/// plays, and the movie is drawn over their own frames until it ends. Without it those frames show: Uncharted 2
+/// clears its scene to the title's fog grey (0.63) and runs its post process over it for about a second before
+/// the temple is drawn: a grey 16:9 screen (sometimes: when the grey clear comes before the first scene draws).
+/// So from the skip until the first frame that draws the 3D scene, or a menu shows (at most 15 s), the frames are
+/// shown black, as the movie's last picture would be.
+bool CoverSkippedLogos() {
+    static int state = 0; // 0 no skip yet, 1 covering, 2 done
+    static std::chrono::steady_clock::time_point since;
+    static u32 covered = 0;
+    if (state == 2) {
+        return false;
+    }
+    if (state == 0) {
+        if (!runtime_logo_skipped) {
+            return false;
+        }
+        state = 1;
+        since = std::chrono::steady_clock::now();
+    }
+    const bool scene = g_last_frame_drew_scene.load(std::memory_order_relaxed);
+    if (scene || runtime_title_shown || std::chrono::steady_clock::now() - since > std::chrono::seconds(15)) {
+        state = 2;
+        std::printf("Intro: %u frames before the title's picture shown black (skipped logos; ended by %s)\n", covered,
+                    scene ? "the title's 3D scene" : runtime_title_shown ? "a menu" : "the 15 s limit");
+        return false;
+    }
+    ++covered;
+    return true;
+}
+} // namespace
 
 static vk::Rect2D FitImage(s32 frame_width, s32 frame_height, s32 swapchain_width,
                            s32 swapchain_height, bool fill = false) {
@@ -179,11 +220,32 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     fsr_pass.Create(device, instance.GetAllocator(), num_images);
     // bbport: frames are composed in RGBA8 (what frame generation reads and writes) and
     // blitted into the swapchain's format.
-    pp_pass.Create(device, FrameGenerator::ColorFormat);
+    // HDR10 output (BbHdr, the swapchain chose an HDR10 format at start): the frames hold the
+    // HDR10 signal in A2B10G10R10 (an 8-bit frame would band), the post process pass encodes it
+    // and the overlay is blended on at paper white. Nothing of it is made with HDR off.
+    own_hdr = BbHdr::Output() && swapchain.GetHDR();
+    if (own_hdr) {
+        FrameGenerator::ColorFormat = vk::Format::eA2B10G10R10UnormPack32;
+        pp_settings.hdr = HostPasses::PostProcessingPass::HdrEncode;
+        pp_settings.paper_nits = BbHdr::PaperWhite(); // then each frame (PrepareFrame)
+        pp_settings.peak_nits = BbHdr::PeakNits();
+        pp_pass.Create(device, FrameGenerator::ColorFormat, swapchain.GetHdrFormat());
+    } else {
+        pp_pass.Create(device, FrameGenerator::ColorFormat);
+    }
     BbOverlay::Init(instance, swapchain.GetSurfaceFormat().format, num_images);
 
     frame_generator = std::make_unique<FrameGenerator>(instance, draw_scheduler);
     rasterizer->GetUpscaler().SetFrameGenerator(frame_generator.get());
+
+    // bbport even presents: paced frames held to their targets on the release queue
+    // (vk_present_release.h; the swapchain presents there). Without it (BB_EVEN_RELEASE=0, A/B
+    // only, or a device without such a queue) the presenter thread holds them, as before.
+    if (swapchain.UsesReleaseQueue() ||
+        (PresentRelease::Mode() >= 1 && PresentRelease::Supported(instance))) {
+        release = std::make_unique<PresentRelease>(instance);
+        LowLatency::SetGpuHolds(release->Ready() ? (swapchain.UsesReleaseQueue() ? 2 : 1) : 0);
+    }
 }
 
 Presenter::~Presenter() {
@@ -198,10 +260,19 @@ Presenter::~Presenter() {
     CheckTeardown<"reset the flip command buffer">(flip_scheduler.CommandBuffer().reset());
 
     const vk::Device device = instance.GetDevice();
+    release.reset(); // waits for the release queue
+    if (overlay_image) {
+        device.destroyImageView(overlay_view);
+        vmaDestroyImage(instance.GetAllocator(), overlay_image, overlay_allocation);
+    }
     for (auto& frame : present_frames) {
         DestroyGenerated(&frame);
         vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
         device.destroyImageView(frame.image_view);
+        if (frame.other.image) {
+            device.destroyImageView(frame.other.image_view);
+            vmaDestroyImage(instance.GetAllocator(), frame.other.image, frame.other.allocation);
+        }
         device.destroyFence(frame.present_done);
     }
     if (hudless_frame.image) {
@@ -268,19 +339,130 @@ void Presenter::EnsureGenerated(Frame* frame) {
     }
 }
 
+void Presenter::RenderOverlayHdr(vk::CommandBuffer cmdbuf, vk::Extent2D extent) {
+    const vk::Device device = instance.GetDevice();
+    const vk::Format format = swapchain.GetSurfaceFormat().format; // the overlay's own (SDR)
+    if (!overlay_image || overlay_extent != extent) {
+        if (overlay_image) {
+            // The previous image may still be read by a frame in flight. vkDeviceWaitIdle needs the
+            // queues externally synchronized: under the submit lock (not held here).
+            std::scoped_lock submit_lock{Scheduler::submit_mutex};
+            Check(device.waitIdle());
+            device.destroyImageView(overlay_view);
+            vmaDestroyImage(instance.GetAllocator(), overlay_image, overlay_allocation);
+            overlay_image = vk::Image{};
+        }
+        const VkImageCreateInfo image_info = static_cast<VkImageCreateInfo>(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = format,
+            .extent = {extent.width, extent.height, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .usage = vk::ImageUsageFlagBits::eColorAttachment |
+                     vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+        });
+        const VmaAllocationCreateInfo alloc_info = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        VkImage image{};
+        if (vmaCreateImage(instance.GetAllocator(), &image_info, &alloc_info, &image,
+                           &overlay_allocation, nullptr) != VK_SUCCESS) {
+            return;
+        }
+        overlay_image = vk::Image{image};
+        SetObjectName(device, overlay_image, "HDR overlay image");
+        overlay_view = Check<"create HDR overlay view">(device.createImageView({
+            .image = overlay_image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = format,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        }));
+        overlay_extent = extent;
+    }
+    const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+    const auto barrier = [&](vk::ImageLayout from, vk::ImageLayout to, vk::AccessFlags src,
+                             vk::AccessFlags dst) {
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                               vk::PipelineStageFlagBits::eAllCommands, {}, {}, {},
+                               vk::ImageMemoryBarrier{
+                                   .srcAccessMask = src,
+                                   .dstAccessMask = dst,
+                                   .oldLayout = from,
+                                   .newLayout = to,
+                                   .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                   .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                   .image = overlay_image,
+                                   .subresourceRange = range,
+                               });
+    };
+    barrier(vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal, {},
+            vk::AccessFlagBits::eTransferWrite);
+    cmdbuf.clearColorImage(overlay_image, vk::ImageLayout::eTransferDstOptimal,
+                           vk::ClearColorValue{std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f}},
+                           range);
+    barrier(vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eColorAttachmentOptimal,
+            vk::AccessFlagBits::eTransferWrite,
+            vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite);
+    BbOverlay::Render(cmdbuf, overlay_view, extent);
+    barrier(vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
+            vk::AccessFlagBits::eColorAttachmentWrite, vk::AccessFlagBits::eShaderRead);
+    pp_pass.RenderOverlay(cmdbuf, overlay_view, swapchain.ImageView(), extent, pp_settings);
+}
+
 bool Presenter::IsVideoOutSurface(const AmdGpu::ColorBuffer& color_buffer) const {
     return std::ranges::find(vo_buffers_addr, color_buffer.Address()) != vo_buffers_addr.cend();
 }
 
+bool Presenter::KeepFrameSizes() const {
+    // bbport: both frame sizes stay allocated (about 75 MiB a frame more at 3440x1440 with the
+    // FSR pass) unless video memory is tight (a card or budget under 5 GB, as the staging pool's
+    // and the arena's own rules).
+    static const bool keep = [this] {
+        const char* env = std::getenv("BB_KEEP_FRAME_SIZES");
+        if (env) {
+            return env[0] != '0';
+        }
+        return instance.GetTotalMemoryBudget() >= 5_GB;
+    }();
+    return keep;
+}
+
 void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     const vk::Device device = instance.GetDevice();
+    DestroyGenerated(frame); // made again at the new size when needed
+    // bbport: the presenter switches between two frame sizes (16:9 menus and scenes, gameplay
+    // filling an ultrawide window). Making the frames (and the FSR pass images) again at each
+    // switch put ~316 MiB of new video memory in one frame at U3's gameplay start, and the
+    // kernel then blocked a queue submission for 18-24 ms ~0.5 s later (the horse ride's worst
+    // hitch, 25-32 ms, in 10 of 11 runs before; none in 6 runs with this). The
+    // other size's image is kept and swapped in; it is made ahead (PrewarmFrame).
+    const bool hdr = swapchain.GetHDR();
+    if (KeepFrameSizes() && frame->image && frame != &hudless_frame) {
+        if (frame->other.image && frame->other.width == width && frame->other.height == height &&
+            frame->other.is_hdr == hdr) {
+            std::swap(frame->image, frame->other.image);
+            std::swap(frame->image_view, frame->other.image_view);
+            std::swap(frame->allocation, frame->other.allocation);
+            std::swap(frame->width, frame->other.width);
+            std::swap(frame->height, frame->other.height);
+            std::swap(frame->is_hdr, frame->other.is_hdr);
+            return;
+        }
+        if (frame->other.image) {
+            device.destroyImageView(frame->other.image_view);
+            vmaDestroyImage(instance.GetAllocator(), frame->other.image, frame->other.allocation);
+        }
+        frame->other = {frame->width, frame->height, frame->is_hdr, frame->allocation, frame->image,
+                        frame->image_view};
+        frame->image = vk::Image{};
+        frame->image_view = vk::ImageView{};
+        frame->allocation = nullptr;
+    }
     if (frame->image_view) {
         device.destroyImageView(frame->image_view);
     }
     if (frame->image) {
         vmaDestroyImage(instance.GetAllocator(), frame->image, frame->allocation);
     }
-    DestroyGenerated(frame); // made again at the new size when needed
 
     const vk::Format format = FrameGenerator::ColorFormat;
     const vk::ImageCreateInfo image_info = {
@@ -335,6 +517,20 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     frame->height = height;
 
     frame->is_hdr = swapchain.GetHDR();
+}
+
+void Presenter::PrewarmFrame(Frame* frame, u32 width, u32 height) {
+    // The other size's image, made now (before it is needed) through RecreateFrame: the current
+    // image goes aside, the new one is made, then they swap back.
+    if (!KeepFrameSizes() || frame->width == 0 || width == 0 || height == 0 ||
+        (frame->width == width && frame->height == height) ||
+        (frame->other.image && frame->other.width == width && frame->other.height == height &&
+         frame->other.is_hdr == swapchain.GetHDR())) {
+        return;
+    }
+    const u32 keep_width = frame->width, keep_height = frame->height;
+    RecreateFrame(frame, width, height);           // current aside, the other size made
+    RecreateFrame(frame, keep_width, keep_height); // swapped back
 }
 
 Frame* Presenter::PrepareLastFrame() {
@@ -713,14 +909,20 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
     vk::ImageView image_view{};
     vk::Extent2D image_size{};
+    // bbport (scene HDR): the upscaler's HDR composite (RGBA16F, linear, read as it is).
+    const bool float_display = upscaled && display.format == vk::Format::eR16G16B16A16Sfloat;
     if (upscaled) {
         const auto device = instance.GetDevice();
         image_view = Check(device.createImageView({
             .image = display.image,
             .viewType = vk::ImageViewType::e2D,
-            .format = view_info.format,
+            .format = float_display ? display.format : view_info.format,
+            // The HDR composite's alpha is the HUD's share of the pixel (the vivid HUD): read as
+            // it is; forced to one it made the whole picture count as HUD.
             .components = {vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eIdentity,
-                           vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eOne},
+                           vk::ComponentSwizzle::eIdentity,
+                           float_display ? vk::ComponentSwizzle::eIdentity
+                                         : vk::ComponentSwizzle::eOne},
             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
         }));
         draw_scheduler.DeferOperation([device, image_view] { device.destroyImageView(image_view); });
@@ -771,8 +973,23 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
                          ? 16.0f / 9.0f
                          : static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
 
+    // FSR's HDR sampling is for a guest PQ picture; the HDR10 encode reads the game's own one.
+    const bool encode_hdr = pp_settings.hdr == HostPasses::PostProcessingPass::HdrEncode;
+    // HDR10 output: the menu's HDR settings, live. The scene HDR composite keeps gamma 2.2 and its
+    // own colours (its domain: hdr_scene.comp; the tone pass replacement has its own saturation).
+    if (encode_hdr) {
+        const BbHdr::Tuning tuning = BbHdr::Current();
+        pp_settings.paper_nits = tuning.paper_white;
+        pp_settings.peak_nits = tuning.peak_nits;
+        pp_settings.sdr_gamma = float_display ? 2.2f : tuning.sdr_gamma;
+        pp_settings.sdr_saturation = float_display ? 1.0f : tuning.sdr_saturation;
+        // Gamut expansion: the last step of both (the overlay keeps accurate colours).
+        pp_settings.gamut_expansion = tuning.gamut_expansion;
+        // Vivid HUD: only the scene HDR composite carries the HUD's share in its alpha.
+        pp_settings.hud_expansion = float_display ? tuning.hud_vivid : 0.0f;
+    }
     image_view = fsr_pass.Render(cmdbuf, image_view, image_size, {frame->width, frame->height},
-                                 fsr_settings, frame->is_hdr);
+                                 fsr_settings, frame->is_hdr && !encode_hdr);
 
     // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches
     // the post process pass still sRGB encoded and has to be decoded there instead.
@@ -784,6 +1001,23 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     }();
     pp_settings.downscale = downscale_filter;
     pp_pass.Render(cmdbuf, image_view, image_size, *frame, pp_settings);
+    if (CoverSkippedLogos()) {
+        // The frame is General after the pass (as the swapchain blit and the dumps read it).
+        const vk::MemoryBarrier2 written{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                                         .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                                         .dstStageMask = vk::PipelineStageFlagBits2::eClear,
+                                         .dstAccessMask = vk::AccessFlagBits2::eTransferWrite};
+        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &written});
+        cmdbuf.clearColorImage(frame->image, vk::ImageLayout::eGeneral,
+                               vk::ClearColorValue{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}},
+                               vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1});
+        const vk::MemoryBarrier2 cleared{.srcStageMask = vk::PipelineStageFlagBits2::eClear,
+                                         .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                                         .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                                         .dstAccessMask = vk::AccessFlagBits2::eMemoryRead |
+                                                          vk::AccessFlagBits2::eMemoryWrite};
+        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &cleared});
+    }
 
     // bbport: frame generation: the frames between the previous frame and this one.
     frame->generated_count = 0;
@@ -813,14 +1047,21 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     }
     // bbport: an upscaled frame (the upscaler's output-size image) is generated from too: its
     // picture before the UI is captured at its own size (TemporalUpscaler::RunScaledVelocity).
-    if (frame_generator->Wanted() && !frame->is_hdr && !fast_game) {
+    // bbport: with the port's HDR10 output the frames are A2B10G10R10 (FrameGenerator::ColorFormat).
+    if (frame_generator->Wanted() && (!frame->is_hdr || own_hdr) && !fast_game) {
         EnsureGenerated(frame);
         // The picture before the UI, composed like the frame (equal outside the UI).
         vk::Image hudless{};
         vk::ImageView hudless_view{};
         vk::Extent2D hudless_size{};
-        if (const auto source = frame_generator->Hudless(view_info.format, hudless_size);
-            source && hudless_size == image_size) {
+        // Scene HDR: the HDR scene before the UI (the upscaler's, the frame equals it there).
+        vk::ImageView source = display.hdr_hudless;
+        if (float_display && source) {
+            hudless_size = image_size;
+        } else {
+            source = frame_generator->Hudless(view_info.format, hudless_size);
+        }
+        if (source && hudless_size == image_size) {
             if (hudless_frame.width != frame->width || hudless_frame.height != frame->height ||
                 !hudless_frame.image) {
                 // The previous frame's generation may still read it on the GPU (the switch from
@@ -843,7 +1084,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
             cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_target});
             const auto scaled = fsr_pass.Render(cmdbuf, source, hudless_size,
                                                 {frame->width, frame->height}, fsr_settings,
-                                                frame->is_hdr);
+                                                frame->is_hdr && !encode_hdr);
             pp_pass.Render(cmdbuf, scaled, hudless_size, hudless_frame, pp_settings);
             hudless = hudless_frame.image;
             hudless_view = hudless_frame.image_view;
@@ -860,6 +1101,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
                 hudless, hudless_view, frame->width, frame->height, outputs);
         }
     }
+    g_frame_gen_shown.store(frame->generated_count, std::memory_order_relaxed);
     if (frame_dump) {
         // The presented image as the swapchain blit reads it (General after the pass), and
         // the generated frames shown before it.
@@ -1128,7 +1370,7 @@ void Presenter::ReadThumbnail() {
     BbThumbnail::Store(static_cast<const unsigned char*>(thumbnail.mapped));
 }
 
-void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
+void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame, s64 flip_arg) {
     // bbport: a finished save picture copy is read before any present_done fence is reset.
     ReadThumbnail();
     if (thumbnail.pending == frame->present_done) {
@@ -1147,6 +1389,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     // bbport: a minimized window has no pixels on Windows (0x0); keep the swapchain and skip
     // presenting until the window is restored.
     if (window.GetWidth() == 0 || window.GetHeight() == 0) {
+        if (!is_reusing_frame && is_game_frame) {
+            LowLatency::GatePostSubmitted(flip_arg); // nothing is shown: the gate opens
+        }
         free_frame();
         return;
     }
@@ -1159,8 +1404,35 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     // bbport: frame generation: the generated frames first, then the game's own, evenly
     // spaced over the interval between the game's frames (the generated ones belong to the
     // time before this frame). A frame shown again has none.
+    // bbport even presents (vk_low_latency.h): a paced game frame waits until the GPU has drawn it
+    // (its ready time, which the offset learns from) and then until its target; its upscaling /
+    // post-processing and present follow at once, on a GPU the gate keeps idle meanwhile.
+    // With GPU holds (vk_present_release.h) nothing waits here: the present work is queued at once
+    // behind a hold to the target, and the times the GPU took come back a frame or two later.
+    const s64 even_target =
+        !is_reusing_frame && is_game_frame ? LowLatency::PresentTarget(flip_arg) : 0;
+    const bool even_frame = even_target != 0;
+    const bool gpu_hold = even_frame && release && release->Ready();
+    if (release) {
+        release->Poll([](s64 flip, s64 ready, s64 released) {
+            LowLatency::PresentGpuTimes(flip, ready, released);
+        });
+    }
+    if (even_frame && !gpu_hold) {
+        const vk::SemaphoreWaitInfo ready{.semaphoreCount = 1,
+                                          .pSemaphores = &frame->ready_semaphore,
+                                          .pValues = &frame->ready_tick};
+        (void)instance.GetDevice().waitSemaphores(ready, 100'000'000);
+        LowLatency::PresentReadyAndWait(flip_arg);
+    }
     u32 generated = is_reusing_frame ? 0 : frame->generated_count;
-    const auto start = std::chrono::steady_clock::now();
+    // A held frame's times are its hold's end (its target, or the next frame's slot when that is
+    // sooner; LowLatency::PresentHoldEnd), the CPU's are only when it was queued. 0: not held while
+    // the GPU does not fit its frames in a period: its present work only takes its ready time.
+    const s64 hold_end = gpu_hold ? LowLatency::PresentHoldEnd(flip_arg) : 0;
+    const auto start = gpu_hold ? std::chrono::steady_clock::time_point(
+                                      std::chrono::nanoseconds(hold_end ? hold_end : even_target))
+                                : std::chrono::steady_clock::now();
     if (!is_reusing_frame && is_game_frame) {
         const double ms =
             std::chrono::duration<double, std::milli>(start - last_game_present).count();
@@ -1193,27 +1465,40 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             std::this_thread::yield();
         }
     };
+    // GPU holds: each image is held to its own time on the GPU (the first, which carries the
+    // frame's times, to the target), none on this thread.
+    // (1: a time long passed, so PresentImage takes the ready time only and holds nothing)
+    const auto hold_at = [&](u32 index) -> s64 {
+        return !gpu_hold ? 0 : hold_end ? (start + step * index).time_since_epoch().count() : 1;
+    };
     u32 shown = 0;
     for (; shown < generated; ++shown) {
         if (shown > 0) {
             if (behind()) {
                 break;
             }
-            wait_until(start + step * shown);
+            if (!gpu_hold) {
+                wait_until(start + step * shown);
+            }
         }
-        PresentImage(frame, frame->generated[shown].image, false);
+        PresentImage(frame, frame->generated[shown].image, false, 0, hold_at(shown),
+                     shown == 0 ? flip_arg : -1);
     }
-    if (shown && !behind()) {
+    if (shown && !behind() && !gpu_hold) {
         wait_until(start + step * shown);
     }
-    // bbport: low latency mode: the game's own frame carries its frame id (vk_low_latency.h).
+    // bbport: low latency mode: the game's own frame carries its frame id, from the game's frame
+    // number (its flip argument; vk_low_latency.h).
     const bool game_frame = !is_reusing_frame && is_game_frame;
-    const u64 latency_id = game_frame ? LowLatency::TakeGameFrame() : 0;
+    const u64 latency_id = game_frame ? LowLatency::PresentId(flip_arg) : 0;
     thumbnail_game_frame = game_frame;
-    const bool presented = PresentImage(frame, frame->image, true, latency_id);
+    even_flip = game_frame ? flip_arg : -1;
+    const bool presented = PresentImage(frame, frame->image, true, latency_id, hold_at(shown),
+                                        shown == 0 ? flip_arg : -1);
+    even_flip = -1;
     thumbnail_game_frame = false;
     if (game_frame) {
-        LowLatency::GameFramePresented();
+        LowLatency::GatePostSubmitted(flip_arg); // also when PresentImage gave up early
     }
     if (!presented) {
         free_frame();
@@ -1226,7 +1511,8 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     }
 }
 
-bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, u64 latency_id) {
+bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, u64 latency_id,
+                             s64 hold_until, s64 hold_flip) {
     if (!swapchain.AcquireNextImage()) {
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
         if (!swapchain.AcquireNextImage()) {
@@ -1258,6 +1544,27 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, u64 laten
         cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
             .pLabelName = "Present",
         });
+    }
+    // bbport even presents: this image's present waits for a hold to its time on the release
+    // queue (vk_present_release.h), after its blit here; nothing here waits for it.
+    // With the release queue every present goes there, a paced one after its hold there; else a
+    // paced frame's blit is held on this queue (the hold first, the next frame's work after it).
+    const bool gpu_holds = release && release->Ready();
+    const bool via_release = gpu_holds && swapchain.UsesReleaseQueue();
+    const bool held = gpu_holds && hold_until != 0;
+    // A paced frame whose target has passed by now is not held (its hold would end at once): no
+    // hold commands and nothing after it waits for its blit; only its ready time is taken.
+    bool hold_recorded = false;
+    if (held && !via_release) {
+        const s64 now = std::chrono::steady_clock::now().time_since_epoch().count();
+        if (hold_until > now) {
+            const s64 period = std::max<s64>(Libraries::VideoOut::FrameCapPeriodNs(), 1'000'000);
+            release->RecordHold(cmdbuf, hold_flip, hold_until,
+                                std::clamp<s64>(hold_until - now + period, 0, 100'000'000));
+            hold_recorded = true;
+        } else {
+            release->RecordLate(cmdbuf, hold_flip);
+        }
     }
 
     {
@@ -1315,6 +1622,9 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, u64 laten
         }
         // bbport: the settings menu / FPS counter over the frame, at display resolution.
         BbOverlay::NotePresent();
+        if (own_hdr) {
+            BbHdr::PollTuneFile(); // the HDR tune file, at most a stat every 250 ms
+        }
         const bool overlay = BbOverlay::Visible();
         const std::array post_barriers{
             vk::ImageMemoryBarrier{
@@ -1345,7 +1655,11 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, u64 laten
                                vk::PipelineStageFlagBits::eAllCommands,
                                vk::DependencyFlagBits::eByRegion, {}, {}, post_barriers);
         if (overlay) {
-            BbOverlay::Render(cmdbuf, swapchain.ImageView(), extent);
+            if (own_hdr) {
+                RenderOverlayHdr(cmdbuf, extent);
+            } else {
+                BbOverlay::Render(cmdbuf, swapchain.ImageView(), extent);
+            }
             const vk::ImageMemoryBarrier to_present{
                 .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
                 .dstAccessMask = vk::AccessFlagBits::eNone,
@@ -1361,6 +1675,12 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, u64 laten
                                    vk::DependencyFlagBits::eByRegion, {}, {}, to_present);
         }
     }
+    // The frame's ready time for the hold's offset: when this blit is done, on this queue (the
+    // release queue runs its holds in order, so its own start follows the last hold).
+    const s32 hold_slot = held && via_release ? release->RecordReady(cmdbuf) : -1;
+    if (hold_recorded) {
+        PresentRelease::RecordFence(cmdbuf); // the next frame's GPU work waits for this blit
+    }
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
         cmdbuf.endDebugUtilsLabelEXT();
     }
@@ -1375,7 +1695,36 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, u64 laten
         // Also covers the generated frames' submissions before it on this queue.
         info.AddSignal(frame->present_done);
     }
+    // bbport even presents: this submission needs only the frame's own draw work submitted; the
+    // next frame's first draw flush waits for it at the gate (LowLatency::GateBeforeSubmit).
+    const u64 async_up_to = frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle()
+                                ? frame->ready_tick
+                                : ~u64{0};
+    info.async_up_to = async_up_to;
     scheduler.Flush(info);
+    const u64 present_tick = scheduler.CurrentTick() - 1; // what this submission signals
+    if (release && PresentRelease::Probing()) {
+        // BB_HOLD_PROBE: when this submission (a held one: its hold and blit) really ends
+        release->ProbeNote(scheduler.GetWorkSemaphore()->Handle(), scheduler.CurrentTick() - 1,
+                           hold_flip, held ? hold_until : 0);
+    }
+    if (last && even_flip >= 0) {
+        LowLatency::GatePostSubmitted(even_flip); // the gate opens: this frame's post work is queued
+    }
+    bool released = false;
+    if (held && via_release) {
+        // The hold on the release queue (it ends by itself at the latest one cap period after its
+        // time); the present waits for it.
+        const s64 now = std::chrono::steady_clock::now().time_since_epoch().count();
+        const s64 period = std::max<s64>(Libraries::VideoOut::FrameCapPeriodNs(), 1'000'000);
+        released = release->Submit(hold_slot, swapchain.GetPresentReadySemaphore(),
+                                   swapchain.GetPresentReleaseSemaphore(), hold_flip, hold_until,
+                                   std::clamp<s64>(hold_until - now + period, 0, 100'000'000));
+    }
+    if (release) {
+        // the hold slots recorded into this submission: their times are read once it has run
+        release->Submitted(scheduler.GetWorkSemaphore()->Handle(), present_tick);
+    }
 
     // bbport (hitch diagnosis, BB_HITCH_MS): a present slower than the hitch threshold prints where its time went.
     // BB_PRESENT_GPU_WAIT=1 (experiment): wait for the GPU to finish this frame before taking the submit lock, which
@@ -1400,12 +1749,11 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, u64 laten
     const auto t1 = Clock::now();
 
     // Present to swapchain.
+    bool presented = true;
     {
         std::scoped_lock submit_lock{Scheduler::submit_mutex};
         const auto t2 = Clock::now();
-        if (!swapchain.Present(latency_id) && window.GetWidth() != 0 && window.GetHeight() != 0) {
-            swapchain.Recreate(window.GetWidth(), window.GetHeight());
-        }
+        presented = swapchain.Present(latency_id, released, async_up_to);
         const auto t3 = Clock::now();
         if (slow_ms > 0 && ms(t0, t3) > slow_ms) {
             char gpu_done[32] = "(not waited)";
@@ -1418,6 +1766,10 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, u64 laten
                         ms(t1, t2), swapchain.last_async_ms, swapchain.last_queue_lock_ms,
                         swapchain.last_present_call_ms);
         }
+    }
+    // Recreate (its Destroy) waits for the device under the submit lock: after releasing it.
+    if (!presented && window.GetWidth() != 0 && window.GetHeight() != 0) {
+        swapchain.Recreate(window.GetWidth(), window.GetHeight());
     }
     return true;
 }
@@ -1464,6 +1816,18 @@ Frame* Presenter::GetRenderFrame(bool fill) {
         frame->is_hdr != swapchain.GetHDR()) {
         RecreateFrame(frame, want_width, want_height);
     }
+    // bbport: the other frame size made ahead (at the title, not when gameplay starts).
+    if (window_frame_width != expected_frame_width || window_frame_height != expected_frame_height) {
+        const bool other_fill = !fill;
+        const u32 other_width = other_fill ? window_frame_width : expected_frame_width;
+        const u32 other_height = other_fill ? window_frame_height : expected_frame_height;
+        PrewarmFrame(frame, other_width, other_height);
+        if (KeepFrameSizes() && fsr_settings.enable) {
+            // the FSR pass's images at the gameplay size (filling the window); it may not run at 16:9
+            fsr_pass.SetKeepSizes(true);
+            fsr_pass.Prewarm({window_frame_width, window_frame_height});
+        }
+    }
     frame->fill = fill;
 
     return frame;
@@ -1500,19 +1864,23 @@ void PrepareShadersWithoutWindow(AmdGpu::Liverpool* liverpool) {
     }
     BbOverlay::PrintPreparationProgress();
     // Every prepared shader and pipeline must reach the disk before the process ends (the exit flush waits at most
-    // 3 s: a first preparation's ~20,000 writes were mostly lost and the next start built them again).
+    // 3 s: a first preparation's ~20,000 writes were mostly lost and the next start built them again): for as long
+    // as saving goes on (0.3.6.57: at most 2 minutes), until none has been saved for 10 s.
     const auto t_flush = std::chrono::steady_clock::now();
     auto& db = Storage::DataBase::Instance();
     const u32 to_write = std::max<u32>(1, db.PendingWrites());
-    while (db.PendingWrites() != 0 && std::chrono::steady_clock::now() - t_flush < std::chrono::minutes(2)) {
-        BbOverlay::SetShaderPreparation(4, to_write - std::min(to_write, db.PendingWrites()), to_write);
+    db.SetUnthrottled(true);
+    db.WaitForWrites(10.0, [&](u32 left) {
+        BbOverlay::SetShaderPreparation(4, to_write - std::min(to_write, left), to_write);
         BbOverlay::PrintPreparationProgress();
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
-    }
+        return true;
+    });
+    db.SetUnthrottled(false);
     BbOverlay::SetShaderPreparation(0, 0, 0);
+    // Only a complete cache gets the "prepared" marker (else the next start prepares again); the exit flush writes
+    // it once nothing is pending.
     FlushPipelineCacheForExit();
-    // Only a complete cache gets the "prepared" marker (else the next start prepares again).
-    const bool marked = WriteDeferredPreparedMarker();
+    const bool marked = DeferredPreparedMarkerWritten();
     std::printf("Preparation only: cache written in %.1f s (%u writes left; prepared marker %s)\n",
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_flush).count(),
                 db.PendingWrites(), marked ? "written" : "not written");

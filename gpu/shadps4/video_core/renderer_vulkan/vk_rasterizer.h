@@ -9,6 +9,7 @@
 #include <mutex>
 #include <vector>
 
+#include "bbport_hdr.h"
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
 #include "shader_recompiler/ir/passes/srt.h"
@@ -147,6 +148,10 @@ public:
     bool HasPendingGpuWrite(VAddr address, u64 size) {
         return PendingWriteOverlaps(address, size);
     }
+    /// Stage A/B, before reading guest memory a pending GPU write may change: the draws handed
+    /// to the recording thread run first (drain), and a chained WriteData into it lands
+    /// (chained_writes.h), which a drain alone does not wait for.
+    void LandPendingWrite(VAddr address, u64 size);
     /// Submits the work recorded so far, in order with the draws handed to the recording thread
     /// (no drain: stage A goes on decoding).
     void FlushInOrder();
@@ -303,6 +308,23 @@ private:
     void UpdateViewportScissorState() const;
     void UpdateDepthStencilState() const;
     void UpdatePrimitiveState(bool is_indexed) const;
+    /// bbport (scene HDR): a draw of the tone pass or the pass after it again into its HDR shadow.
+    void RecordHdrShadow(const GraphicsPipeline& pipeline, const RenderState& state,
+                         bool is_indexed, u32 num_indices, u32 num_instances, u32 first_vertex,
+                         u32 first_instance);
+    /// bbport (scene HDR): a motion blur dispatch after the tone pass again on the HDR values.
+    void RecordHdrBlurShadow(const ComputePipeline& pipeline, u64 cs_hash, u32 groups_x,
+                             u32 groups_y, u32 groups_z);
+    /// bbport: while frame generation generates frames, the game's motion blur dispatch
+    /// (19367542) binds a copy of its constants with the blur length at 1/multiplier.
+    void ScaleMotionBlur(const Shader::Info& cs);
+    vk::DescriptorBufferInfo blur_scale_info{}; ///< that copy's binding (until the next dispatch)
+    vk::Buffer hdr_settings_buffer{}; ///< the tone pass replacement's settings (BbHdr::Tuning), a ring
+    VmaAllocation hdr_settings_allocation{};
+    void* hdr_settings_mapped = nullptr;
+    u32 hdr_settings_stride = 0, hdr_settings_slot = 0;
+    bool hdr_settings_written = false;
+    BbHdr::Tuning hdr_settings_last{};
     void UpdateRasterizationState() const;
     void UpdateColorBlendingState(const GraphicsPipeline* pipeline) const;
 

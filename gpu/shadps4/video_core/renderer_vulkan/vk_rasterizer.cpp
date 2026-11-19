@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include "video_core/chained_writes.h"
 #include "bbport_causal.h"
 #include <map>
 #include <mutex>
@@ -40,7 +41,9 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "bbport_hdr.h"
 #include "video_core/renderer_vulkan/vk_guest_sync_stats.h"
+#include "video_core/renderer_vulkan/vk_frame_generation.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "bbport_threads.h"
 #include <vulkan/vulkan_format_traits.hpp>
@@ -56,9 +59,17 @@
 // bbport: the render size BB_RENDER_RES patched in (runtime_ultrawide.c), 0 without it.
 #include <immintrin.h>
 extern "C" unsigned runtime_render_width, runtime_render_height;
+extern "C" int runtime_ultrawide_fill;
+// src/runtime_file.c: movie streams (.bsf) opened so far.
+extern "C" volatile int runtime_movie_opens;
+// src/probe.c patch_movie_start: calls of the movie manager's Start so far.
+extern "C" volatile int runtime_movie_starts;
 extern "C" int runtime_memory_read_backing(uintptr_t address, void* out, uint64_t size);
 
+extern "C" int runtime_gpu_nvidia; // runtime_ultrawide.c: which driver runs (projection jitter is on with every GPU)
+
 namespace Vulkan {
+bool BbMovieShaderSize(u64 pgm_hash, u32& width, u32& height); // vk_pipeline_cache.cpp
 
 // bbport diagnosis: BB_CONST_CHECK=<shader hash>: the constants of that shader's draws as they
 // were packed for recording (user data, the flattened resource table read through it, constant
@@ -693,6 +704,11 @@ static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     return push_data;
 }
 
+} // namespace Vulkan
+extern void (*g_bb_note_streamed)(uint64_t addr, uint64_t size); // bbgpu.cpp
+namespace Vulkan {
+static Rasterizer* g_stream_rasterizer = nullptr;
+
 Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime& runtime_,
                        AmdGpu::Liverpool* liverpool_)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, page_manager{this},
@@ -716,6 +732,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         Shader::ClipJitter::enabled = env && *env ? env[0] != '0'
                                                   : instance.GetDriverID() != vk::DriverId::eNvidiaProprietary;
         std::printf("Upscaler jitter: %s\n", Shader::ClipJitter::enabled ? "in the vertex shaders" : "viewport offset");
+        // The driver, for the game-side patches (projection jitter itself is on with every GPU).
+        runtime_gpu_nvidia = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary ? 1 : 0;
     }
     // bbport: from here the stored pipelines load on background threads (the motion shaders
     // among them need the buffer addresses fixed just above).
@@ -730,6 +748,13 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     memory->SetRasterizer(this);
 
     GpuProfiler::Init(instance, scheduler);
+    // bbport: the game's file reads into GPU memory, uploaded ahead (BufferCache::UploadStreamed).
+    g_stream_rasterizer = this;
+    g_bb_note_streamed = [](u64 addr, u64 size) {
+        if (auto* self = g_stream_rasterizer; self && self->IsMapped(addr, size)) {
+            self->GetBufferCache().NoteStreamed(addr, size);
+        }
+    };
     if (g_gpu_checkpoints) {
         checkpoint_ring = std::make_unique<CheckpointRecord[]>(CheckpointRingSize);
         g_gpu_checkpoint_report = &ReportCheckpoints;
@@ -814,7 +839,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
                                 static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
                                 static_cast<unsigned long long>(n));
                 }
-                busy_check->DrainDrawPipe();
+                busy_check->LandPendingWrite(address, size);
             }
         };
     }
@@ -902,6 +927,14 @@ bool Rasterizer::SyncSrtReads(const Shader::SrtReadLog& log) {
         if (pending) {
             DrainDrawPipe();
             for (u32 i = 0; i < count; ++i) {
+                // a chained WriteData into the tables lands too (chained_writes.h)
+                if (log.reads[i].address &&
+                    VideoCore::ChainedWrites::MustWait(log.reads[i].address, log.reads[i].bytes)) {
+                    scheduler.WaitDeferredSignals();
+                    break;
+                }
+            }
+            for (u32 i = 0; i < count; ++i) {
                 const auto& read = log.reads[i];
                 if (read.address && buffer_cache.IsRangeGpuWritten(read.address, read.bytes)) {
                     buffer_cache.ReadMemory(read.address, read.bytes, false, true);
@@ -955,7 +988,365 @@ bool Rasterizer::SyncSrtReads(const Shader::SrtReadLog& log) {
     return true;
 }
 
-Rasterizer::~Rasterizer() = default;
+Rasterizer::~Rasterizer() {
+    if (hdr_settings_buffer) {
+        vmaDestroyBuffer(instance.GetAllocator(), hdr_settings_buffer, hdr_settings_allocation);
+    }
+}
+
+// bbport: scene HDR (TemporalUpscaler::HdrScene, gpu/hdr/README.md). The tone pass is drawn again
+// with its HDR replacement into the Tone shadow (the peak and paper-white nits in a buffer at the
+// replacement's settings binding); the pass after it again with the Tone shadow in place of its
+// input (binding 2) into the Scene shadow, through its RGBA16F variant: the game's own math
+// (distortion, overlays, the 2.2 power) on the HDR values. Same constants, buffers and render
+// area; the game's own draws are untouched. From moistman7's PR #156 to BilalReloaded's port.
+void Rasterizer::RecordHdrShadow(const GraphicsPipeline& pipeline, const RenderState& state,
+                                 bool is_indexed, u32 num_indices, u32 num_instances,
+                                 u32 first_vertex, u32 first_instance) {
+    using Shadow = TemporalUpscaler::HdrShadow;
+    const vk::Pipeline handle = pipeline.HdrHandle();
+    const auto* ps = pipeline.GetStages()[u32(Shader::SwStage::Fragment)];
+    if (!handle || !ps || !upscaler->HdrScene() || state.num_color_attachments != 1 ||
+        pipeline.SplitSets()) {
+        return;
+    }
+    Pipeline::DescriptorWrites writes = set_writes;
+    vk::DescriptorBufferInfo settings_info{};
+    vk::DescriptorImageInfo tone_info{};
+    vk::DescriptorImageInfo blur_info{};
+    Shadow which{};
+    if (pipeline.GetHdrRole() == GraphicsPipeline::HdrRole::Tone) {
+        // The menu's HDR settings (BbHdr::Tuning) change live: each change takes the next slot
+        // of a ring, so frames still in flight keep reading the values they were recorded with.
+        constexpr u32 slots = 64;
+        if (!hdr_settings_buffer) {
+            const u32 align = u32(std::max<vk::DeviceSize>(instance.StorageMinAlignment(), 256));
+            hdr_settings_stride = u32((sizeof(BbHdr::Tuning) + align - 1) / align * align);
+            const VkBufferCreateInfo buffer_info = static_cast<VkBufferCreateInfo>(
+                vk::BufferCreateInfo{.size = vk::DeviceSize(hdr_settings_stride) * slots,
+                                     .usage = vk::BufferUsageFlagBits::eStorageBuffer});
+            const VmaAllocationCreateInfo alloc_info{
+                .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                         VMA_ALLOCATION_CREATE_MAPPED_BIT,
+                .usage = VMA_MEMORY_USAGE_AUTO,
+            };
+            VkBuffer buffer{};
+            VmaAllocationInfo mapped{};
+            if (vmaCreateBuffer(instance.GetAllocator(), &buffer_info, &alloc_info, &buffer,
+                                &hdr_settings_allocation, &mapped) != VK_SUCCESS ||
+                !mapped.pMappedData) {
+                return;
+            }
+            hdr_settings_buffer = vk::Buffer{buffer};
+            hdr_settings_mapped = mapped.pMappedData;
+            hdr_settings_slot = slots - 1;
+        }
+        const BbHdr::Tuning tuning = BbHdr::Current();
+        if (!hdr_settings_written ||
+            std::memcmp(&tuning, &hdr_settings_last, sizeof(tuning)) != 0) {
+            hdr_settings_slot = (hdr_settings_slot + 1) % slots;
+            const vk::DeviceSize offset = vk::DeviceSize(hdr_settings_slot) * hdr_settings_stride;
+            std::memcpy(static_cast<u8*>(hdr_settings_mapped) + offset, &tuning, sizeof(tuning));
+            vmaFlushAllocation(instance.GetAllocator(), hdr_settings_allocation, offset,
+                               sizeof(tuning));
+            hdr_settings_last = tuning;
+            hdr_settings_written = true;
+        }
+        settings_info = {hdr_settings_buffer,
+                         vk::DeviceSize(hdr_settings_slot) * hdr_settings_stride,
+                         sizeof(BbHdr::Tuning)};
+        writes.push_back({.dstBinding = pipeline.HdrSettingsBinding(),
+                          .descriptorCount = 1,
+                          .descriptorType = vk::DescriptorType::eStorageBuffer,
+                          .pBufferInfo = &settings_info});
+        which = Shadow::Tone;
+    } else if (upscaler->HdrPostPass(ps->pgm_hash)) {
+        tone_info = {.imageView = upscaler->ToneShadowView(),
+                     .imageLayout = vk::ImageLayout::eGeneral};
+        // The game's motion blur of this frame run again on the HDR values (RecordHdrBlurShadow):
+        // its result in place of the 8-bit one at binding 3, which the pass adds where things
+        // move (else that part of the picture was the SDR frame, clipped at paper white).
+        const bool blur = upscaler->HdrShadowWasDrawn(Shadow::Blur2);
+        blur_info = {.imageView = blur ? upscaler->HdrShadowView(Shadow::Blur2) : vk::ImageView{},
+                     .imageLayout = vk::ImageLayout::eGeneral};
+        bool swapped = false;
+        for (auto& write : writes) {
+            if (write.dstBinding == 2 && write.descriptorCount == 1 &&
+                write.descriptorType == vk::DescriptorType::eSampledImage) {
+                write.pImageInfo = &tone_info;
+                swapped = true;
+            }
+            if (blur && write.dstBinding == 3 && write.descriptorCount == 1 &&
+                write.descriptorType == vk::DescriptorType::eSampledImage) {
+                write.pImageInfo = &blur_info;
+            }
+        }
+        if (!swapped) {
+            static bool noted = false;
+            if (!noted) {
+                noted = true;
+                std::printf("HDR: the pass after the tone pass reads no image at binding 2: no "
+                            "scene HDR\n");
+            }
+            return;
+        }
+        which = Shadow::Scene;
+    } else {
+        return;
+    }
+    const auto target = upscaler->HdrShadowTarget(which, state.width, state.height);
+    scheduler.EndRendering();
+    const auto shadow_barrier = [&](vk::ImageLayout old_layout, vk::PipelineStageFlags2 src,
+                                    vk::AccessFlags2 src_access, vk::PipelineStageFlags2 dst,
+                                    vk::AccessFlags2 dst_access) {
+        const vk::ImageMemoryBarrier2 b{
+            .srcStageMask = src,
+            .srcAccessMask = src_access,
+            .dstStageMask = dst,
+            .dstAccessMask = dst_access,
+            .oldLayout = old_layout,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = target.image,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        };
+        scheduler.Record([b](vk::CommandBuffer cmdbuf) {
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+        });
+    };
+    shadow_barrier(vk::ImageLayout::eUndefined, vk::PipelineStageFlagBits2::eAllCommands,
+                   vk::AccessFlagBits2::eMemoryRead,
+                   vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                   vk::AccessFlagBits2::eColorAttachmentWrite);
+    RenderState shadow = state;
+    shadow.color_attachments[0].image_view = target.view;
+    shadow.color_attachments[0].image_layout = vk::ImageLayout::eGeneral;
+    shadow.color_attachments[0].is_clear = 0;
+    shadow.depth_stencil_attachment.depth_clear = false;
+    shadow.depth_stencil_attachment.stencil_clear = false;
+    scheduler.BeginRendering(shadow);
+    pipeline.BindResources(writes, push_data);
+    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        if (is_indexed) {
+            cmdbuf.drawIndexed(num_indices, num_instances, 0, s32(first_vertex), first_instance);
+        } else {
+            cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
+        }
+    });
+    scheduler.EndRendering();
+    shadow_barrier(vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                   vk::AccessFlagBits2::eColorAttachmentWrite,
+                   vk::PipelineStageFlagBits2::eAllCommands,
+                   vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderStorageRead |
+                       vk::AccessFlagBits2::eTransferRead);
+    upscaler->HdrShadowDrawn(which);
+}
+
+// bbport: NVIDIA's DLSS-FG Programming Guide (p.17): with frame generation the game's motion blur
+// is shortened by the multiplier (1/2 for 2x, 1/4 for 4x): a game frame then stands for 1/n of
+// the time it did, and at full length the generated frames interpolate smeared pixels with the
+// sharp geometry's motion vectors (faces smeared in fast turns, Native before the
+// post-processing, where no accumulation softens the blur any more). The blur (compute
+// 19367542, all three games; the setup pass before it only marks where things move) steps along
+// each pixel's motion v (pixels: its velocity times constants 4 and 5) for a length of
+// max(0, c12 |v|^2 + c13) / |v| pixels, at most 18, if above a threshold (constants 8, 15):
+// constants 12 and 13 times the factor make that length, and with it the steps, the factor
+// times as long; nothing else reads them. The dispatch binds a copy of its constants with the
+// two scaled (from the constant ring's copy, or guest memory as the buffer cache reads it),
+// laid out as bound (the same offset before them); the HDR shadow's run of it uses the same.
+// Frame generation off, paused (above ~165 FPS) or not generating: the game's own constants.
+// BB_FG_MOTION_BLUR_SCALE=0: the blur at full length with frame generation (comparison).
+__attribute__((target("sse4.1"))) static void StreamLoad(__m128i* out, __m128i* from, u32 blocks);
+void Rasterizer::ScaleMotionBlur(const Shader::Info& cs) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_FG_MOTION_BLUR_SCALE");
+        return !(env && env[0] == '0');
+    }();
+    const u32 generated = g_frame_gen_shown.load(std::memory_order_relaxed);
+    const u32 multiplier = enabled ? generated + 1 : 1;
+    static u32 told_multiplier = 1;
+    static int tells = 0;
+    if (multiplier != told_multiplier && tells < 12) {
+        ++tells;
+        told_multiplier = multiplier;
+        if (multiplier > 1) {
+            std::printf("Frame generation: the game's motion blur at 1/%u (NVIDIA's rule)\n",
+                        multiplier);
+        } else {
+            std::printf("Frame generation: the game's motion blur at full length (no frames "
+                        "generated)\n");
+        }
+        std::fflush(stdout);
+    }
+    if (!enabled && generated) {
+        static bool noted = false;
+        if (!noted) {
+            noted = true;
+            std::printf("Frame generation: the game's motion blur at full length "
+                        "(BB_FG_MOTION_BLUR_SCALE=0)\n");
+            std::fflush(stdout);
+        }
+    }
+    if (multiplier == 1) {
+        return;
+    }
+    const auto skip = [](const char* why) {
+        static int noted = 0;
+        if (noted++ < 3) {
+            std::printf("Frame generation: motion blur left at full length (%s)\n", why);
+            std::fflush(stdout);
+        }
+    };
+    if (cs.buffers.empty() || cs.buffers[0].IsSpecial() || cs.buffers[0].is_written) {
+        skip("other constant binding");
+        return;
+    }
+    vk::WriteDescriptorSet* write = nullptr;
+    for (auto& candidate : set_writes) {
+        if (candidate.dstBinding == 0 && candidate.descriptorCount == 1 &&
+            candidate.descriptorType == vk::DescriptorType::eStorageBuffer &&
+            candidate.pBufferInfo) {
+            write = &candidate;
+            break;
+        }
+    }
+    // Constants read: 4..15 (the blur), at the shader's offset into its binding.
+    constexpr u32 ScaledFirst = 12, ScaledLast = 13, MaxBytes = 1024;
+    const u32 adjust = push_data.buf_offsets[0];
+    std::array<u8, MaxBytes + 256> bytes{};
+    u32 size = 0;
+    if (const RingBinding* ring = num_ring_stages ? FindRingBinding(cs, 0) : nullptr) {
+        // The constant ring is write-combined memory: streaming loads.
+        size = std::min<u32>(ring->size, MaxBytes) & ~15u;
+        if (adjust == 0 && size >= 16 && (ring->offset & 15) == 0) {
+            StreamLoad(reinterpret_cast<__m128i*>(bytes.data()),
+                       reinterpret_cast<__m128i*>(constant_ring->Data(ring->offset)), size / 16);
+        } else {
+            size = 0;
+        }
+    } else {
+        const auto sharp = ComputeSharp(cs, 0);
+        size = u32(std::min<u64>(sharp.GetSize(), MaxBytes));
+        if (!sharp.base_address || size == 0 ||
+            buffer_cache.IsRegionGpuModified(sharp.base_address, size) ||
+            !runtime_memory_read_backing(sharp.base_address, bytes.data() + adjust, size)) {
+            size = 0;
+        } else {
+            size += adjust;
+        }
+    }
+    if (!write || size < adjust + (ScaledLast + 1) * 4) {
+        skip("constants not readable");
+        return;
+    }
+    const float factor = 1.0f / float(multiplier);
+    for (u32 k = ScaledFirst; k <= ScaledLast; ++k) {
+        float value;
+        std::memcpy(&value, bytes.data() + adjust + k * 4, 4);
+        value *= factor;
+        std::memcpy(bytes.data() + adjust + k * 4, &value, 4);
+    }
+    static int shown = 0;
+    if (shown++ < 2) {
+        float c12, c13;
+        std::memcpy(&c12, bytes.data() + adjust + 48, 4);
+        std::memcpy(&c13, bytes.data() + adjust + 52, 4);
+        std::printf("Frame generation: motion blur constants 12/13 now %g %g (x%g)\n", c12, c13,
+                    factor);
+        std::fflush(stdout);
+    }
+    auto& stream = buffer_cache.GetStreamBuffer();
+    const u64 offset = stream.Copy(bytes.data(), size, instance.StorageMinAlignment());
+    blur_scale_info = vk::DescriptorBufferInfo{stream.Handle(), offset, size};
+    write->pBufferInfo = &blur_scale_info;
+}
+
+// bbport (scene HDR): the game's motion blur between the tone pass and the pass after it, in all
+// three games: compute 006d71bb (8x8 groups) reads the tone pass output (binding 3) and writes the
+// half-size colour with a blur weight from the motion vectors (binding 4); 19367542 blurs that
+// (reads binding 2, writes binding 3); the pass after the tone pass adds the result. Each is
+// recorded again right after the game's own, with the HDR shadows in place of its 8-bit images:
+// Tone -> Blur1 -> Blur2, which that pass's HDR copy reads (RecordHdrShadow). Same constants,
+// buffers and groups; the game's dispatches are untouched.
+void Rasterizer::RecordHdrBlurShadow(const ComputePipeline& pipeline, u64 cs_hash, u32 groups_x,
+                                     u32 groups_y, u32 groups_z) {
+    using Shadow = TemporalUpscaler::HdrShadow;
+    Shadow out{}, in{};
+    if (!upscaler->HdrBlurPass(cs_hash, out, in)) {
+        return;
+    }
+    const bool first = out == Shadow::Blur1;
+    const u32 in_binding = first ? 3 : 2, out_binding = first ? 4 : 3;
+    const auto [tone_w, tone_h] = upscaler->HdrShadowSize(Shadow::Tone);
+    const u32 w = (tone_w + 1) / 2, h = (tone_h + 1) / 2;
+    Pipeline::DescriptorWrites writes = set_writes;
+    const vk::DescriptorImageInfo in_info{.imageView = upscaler->HdrShadowView(in),
+                                          .imageLayout = vk::ImageLayout::eGeneral};
+    const auto target = upscaler->HdrShadowTarget(out, w, h);
+    const vk::DescriptorImageInfo out_info{.imageView = target.view,
+                                           .imageLayout = vk::ImageLayout::eGeneral};
+    u32 found = 0;
+    for (auto& write : writes) {
+        if (write.descriptorCount != 1) {
+            continue;
+        }
+        if (write.dstBinding == in_binding &&
+            write.descriptorType == vk::DescriptorType::eSampledImage) {
+            write.pImageInfo = &in_info;
+            found |= 1;
+        } else if (write.dstBinding == out_binding &&
+                   write.descriptorType == vk::DescriptorType::eStorageImage) {
+            write.pImageInfo = &out_info;
+            found |= 2;
+        }
+    }
+    if (found != 3) {
+        static bool noted = false;
+        if (!noted) {
+            noted = true;
+            std::printf("HDR: motion blur pass %08x has other bindings: the blur stays 8-bit\n",
+                        u32(cs_hash));
+        }
+        return;
+    }
+    const vk::Image image = target.image;
+    const auto barrier = [&](vk::ImageLayout old_layout, vk::PipelineStageFlags2 src,
+                             vk::AccessFlags2 src_access, vk::PipelineStageFlags2 dst,
+                             vk::AccessFlags2 dst_access) {
+        const vk::ImageMemoryBarrier2 b{
+            .srcStageMask = src,
+            .srcAccessMask = src_access,
+            .dstStageMask = dst,
+            .dstAccessMask = dst_access,
+            .oldLayout = old_layout,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = image,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        };
+        scheduler.Record([b](vk::CommandBuffer cmdbuf) {
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+        });
+    };
+    barrier(vk::ImageLayout::eUndefined, vk::PipelineStageFlagBits2::eAllCommands,
+            vk::AccessFlagBits2::eMemoryRead, vk::PipelineStageFlagBits2::eComputeShader,
+            vk::AccessFlagBits2::eShaderStorageWrite);
+    pipeline.BindResources(writes, push_data);
+    const vk::Pipeline handle = pipeline.Handle();
+    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
+        cmdbuf.dispatch(groups_x, groups_y, groups_z);
+    });
+    barrier(vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+            vk::AccessFlagBits2::eShaderStorageWrite, vk::PipelineStageFlagBits2::eAllCommands,
+            vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderSampledRead);
+    upscaler->HdrShadowDrawn(out);
+    static bool told = false;
+    if (!told && out == Shadow::Blur2) {
+        told = true;
+        std::printf("HDR: the motion blur runs on the HDR scene too (%ux%u)\n", w, h);
+        std::fflush(stdout);
+    }
+}
 
 inline const AmdGpu::Regs& Rasterizer::Regs() const {
     return stage_regs ? *stage_regs : liverpool->regs;
@@ -1539,7 +1930,17 @@ void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size) {
     pending_max = std::max(pending_max, end);
 }
 
+void Rasterizer::LandPendingWrite(VAddr address, u64 size) {
+    DrainDrawPipe();
+    if (VideoCore::ChainedWrites::MustWait(address, size)) {
+        scheduler.WaitDeferredSignals();
+    }
+}
+
 bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
+    if (VideoCore::ChainedWrites::Overlaps(address, size)) {
+        return true; // written by a chained WriteData that has not landed (chained_writes.h)
+    }
     // Notes of the packet being prepared, not recorded yet (CommitHeldNotes).
     for (const auto& [held, held_size] : notes_held) {
         if (address < held + held_size && held < address + size) {
@@ -4424,7 +4825,19 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             camera_motion->InvalidateHistory();
         }
         camera_motion->SetJitter(upscaler->Jitter());
-        object_motion->OnFrameStart();
+        // bbport: once per shown frame. Uncharted draws into the display buffer several times a frame
+        // (the composite, its copies, the HUD): when every one of them started a new object motion
+        // frame, the positions stored during the scene were two or more "frames" old by the next
+        // scene and never matched (BB_FRAME_STATS: "Object motion: N draws, N stored, 0 with
+        // history": no object vectors at all).
+        {
+            static u64 motion_flip = ~0ull;
+            const u64 flip = g_flips.load(std::memory_order_relaxed);
+            if (flip != motion_flip) {
+                motion_flip = flip;
+                object_motion->OnFrameStart();
+            }
+        }
         NoteFrameStart();
         static const char* scene_debug = std::getenv("BB_SCENE_DEBUG");
         scene_debug_frame = scene_debug && std::remove(scene_debug) == 0;
@@ -4857,6 +5270,38 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             }
         }
     }
+    // bbport (from BilalReloaded's Uncharted port, #84): Uncharted's G-buffer shaders read their
+    // vertices from buffers (no vertex inputs): the draw's identity across frames comes from those
+    // buffers' sizes and strides, not their addresses (skinned vertices can move between frames).
+    // Every draw of the motion pipelines keeps its vertices' history, the level's too: #84 took
+    // only the skinned ones (vertex buffers the GPU wrote this session), but the level moves as
+    // well (U3 ch14's ship heaves in the world with the camera on it: under a camera-only
+    // reprojection its deck, containers and fences got 64-220 px of motion while the picture
+    // stood still).
+    // Its vertex range is the streams' whole length: a buffer-fetched draw's indices address its
+    // streams from their start, and an index past the longest stream fetches nothing, so the
+    // index list is not scanned (the cached scan cost ~70 ns a draw on the GPU thread, its page
+    // checks more). Constant buffers (stride 16) and raw buffers (stride 0) are not streams.
+    u32 stream_records = 0;
+    if (motion_draw && Shader::MotionVectors::characters && !motion_geometry) {
+        const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
+        u64 hash = 0x6a09e667f3bcc909ULL;
+        u32 records = 0;
+        for (const auto& resource : vs.buffers) {
+            if (resource.IsSpecial()) continue;
+            const auto buffer = resource.GetSharp(vs);
+            if (!buffer.Valid()) continue;
+            // (A multiply-mix, not XXH3: once per buffer of every G-buffer draw.)
+            hash = (hash ^ (u64(buffer.num_records) << 32 | buffer.GetStride())) *
+                   0x9e3779b97f4a7c15ULL;
+            hash ^= hash >> 29;
+            if (buffer.GetStride() != 16 && buffer.GetStride() != 0) {
+                records = std::max<u32>(records, buffer.num_records);
+            }
+        }
+        stream_records = records;
+        motion_geometry = hash;
+    }
     if (motion_draw && motion_geometry) {
         const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
         const auto [base_vertex, first_instance] =
@@ -4872,9 +5317,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             const char* value = std::getenv("BB_OBJECT_MOTION_ALL");
             return value && value[0] == '1';
         }();
-        bool gated = !all_motion;
+        bool gated = !all_motion && !Shader::MotionVectors::characters;
         u64 palette = 0;
-        for (const auto& resource : vs.buffers) {
+        // (Only a gated draw needs its palette: Uncharted's draws are never gated.)
+        const size_t palette_buffers = gated ? vs.buffers.size() : 0;
+        for (size_t i = 0; i < palette_buffers; ++i) {
+            const auto& resource = vs.buffers[i];
             if (resource.IsSpecial()) continue;
             const auto buffer = resource.GetSharp(vs);
             const u32 size = buffer.GetSize();
@@ -4902,7 +5350,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                             palette)) {
             Motion::VertexRange range{base_vertex, regs.num_indices};
             u64 topology = 0;
-            if (is_indexed) {
+            if (is_indexed && stream_records) {
+                range = {0, stream_records}; // the streams' whole length (above)
+            } else if (is_indexed) {
                 range = {};
                 const u64 bytes = u64(regs.num_indices) * index_size;
                 if (index_address && memory->IsValidGpuMapping(index_address, 0) &&
@@ -5061,6 +5511,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
         }
     });
+    // bbport (scene HDR): the tone pass and the pass after it, drawn again into the HDR shadows.
+    if (pipeline->GetHdrRole() != GraphicsPipeline::HdrRole::None && !batched) [[unlikely]] {
+        RecordHdrShadow(*pipeline, state, is_indexed, num_indices, num_instances, first_vertex,
+                        first_instance);
+    }
     if (upscaler->Enabled() && cb_descs[0].first) {
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         upscaler->OnDrawRecorded(ps ? ps->pgm_hash : 0, cb_descs[0].first);
@@ -5725,6 +6180,90 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             });
         }
     };
+    // bbport diagnosis (BB_EXPOSURE_LOG=1): the exposure histogram compute (cs aec539f0): its
+    // workgroup counts and the first constants of its buffers, 12 times (every 120th dispatch).
+    if (u32(cs.pgm_hash) == 0xaec539f0u) {
+        static const bool exposure_log = std::getenv("BB_EXPOSURE_LOG") != nullptr;
+        static u32 calls = 0, lines = 0;
+        if (exposure_log && calls++ % 120 == 0 && lines < 400) {
+            ++lines;
+            std::printf("Exposure cs: groups %ux%ux%u", u32(cs_program.dim_x), u32(cs_program.dim_y),
+                        u32(cs_program.dim_z));
+            for (u32 b = 0; b < cs.buffers.size() && b < 3; ++b) {
+                if (cs.buffers[b].IsSpecial()) continue;
+                const auto sharp = cs.buffers[b].GetSharp(cs);
+                const u32 bytes = sharp.GetSize();
+                std::printf(" | buffer %u size %u stride %u written %d:", b, bytes, u32(sharp.GetStride()),
+                            int(cs.buffers[b].is_written));
+                if (sharp.base_address && bytes >= 48 && memory->IsValidGpuMapping(sharp.base_address, 48)) {
+                    const auto* f = reinterpret_cast<const float*>(sharp.base_address);
+                    const auto* u = reinterpret_cast<const u32*>(sharp.base_address);
+                    for (u32 i = 0; i < 12; ++i) {
+                        std::printf(" %g/%u", f[i], u[i]);
+                    }
+                }
+            }
+            std::printf("\n");
+            // The row sums the last dispatch wrote (buffer 1, one float per row), read back: how many
+            // rows hold data, their total and the average luminance the game derives (total x the
+            // third constant row's third float).
+            if (cs.buffers.size() >= 2 && !cs.buffers[0].IsSpecial() && !cs.buffers[1].IsSpecial()) {
+                const auto consts = cs.buffers[0].GetSharp(cs);
+                const auto rows = cs.buffers[1].GetSharp(cs);
+                const u32 bytes = rows.GetSize();
+                if (rows.base_address && bytes >= 4 && memory->IsValidGpuMapping(rows.base_address, bytes) &&
+                    consts.base_address && memory->IsValidGpuMapping(consts.base_address, 48)) {
+                    buffer_cache.ReadMemory(rows.base_address, bytes, false, true);
+                    const auto* f = reinterpret_cast<const float*>(rows.base_address);
+                    const float norm = reinterpret_cast<const float*>(consts.base_address)[10];
+                    const u32 n = bytes / 4;
+                    double total = 0.0;
+                    u32 filled = 0, first = n, last = 0;
+                    float low = 1e30f, high = 0.0f;
+                    for (u32 i = 0; i < n; ++i) {
+                        if (f[i] != 0.0f) {
+                            ++filled;
+                            first = std::min(first, i);
+                            last = i;
+                            low = std::min(low, f[i]);
+                            high = std::max(high, f[i]);
+                        }
+                        total += f[i];
+                    }
+                    std::printf("Exposure rows: %u rows, %u non-zero (first %u, last %u), row sum min %g max %g, "
+                                "total %g, x norm %g = average %g; rows 0, n/4, n/2, 3n/4, n-1: %g %g %g %g %g\n",
+                                n, filled, first, last, low, high, total, norm, total * norm, f[0], f[n / 4],
+                                f[n / 2], f[3 * n / 4], f[n - 1]);
+                }
+            }
+        }
+    }
+    // Diagnosis (BB_EXPOSURE_LOG=1): the small buffers the two exposure computes after the row sums write (the
+    // metered average, then its history / the value the game reads), as they stand in guest memory (read back a
+    // frame late), every 60th dispatch.
+    if (const u32 h = u32(cs.pgm_hash); h == 0x7095d6c2u || h == 0x04f81a8fu) {
+        static const bool small_log = std::getenv("BB_EXPOSURE_LOG") != nullptr;
+        static std::array<u32, 2> calls{};
+        if (small_log && calls[h == 0x04f81a8fu]++ % 60 == 0) {
+            std::printf("Exposure value cs %08x:", h);
+            for (u32 b = 0; b < cs.buffers.size(); ++b) {
+                if (cs.buffers[b].IsSpecial()) continue;
+                const auto sharp = cs.buffers[b].GetSharp(cs);
+                const u32 bytes = sharp.GetSize();
+                if (!cs.buffers[b].is_written || bytes > 64 || !sharp.base_address ||
+                    !memory->IsValidGpuMapping(sharp.base_address, bytes)) {
+                    std::printf(" | buffer %u size %u written %d", b, bytes, int(cs.buffers[b].is_written));
+                    continue;
+                }
+                std::printf(" | buffer %u size %u:", b, bytes);
+                const auto* f = reinterpret_cast<const float*>(sharp.base_address);
+                for (u32 i = 0; i < bytes / 4; ++i) {
+                    std::printf(" %g", f[i]);
+                }
+            }
+            std::printf("\n");
+        }
+    }
     if (upscaler->Enabled()) {
         upscaler->OnDispatch(cs.pgm_hash);
     }
@@ -5769,6 +6308,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     dispatch_timer.Section(0);
     if (!BindResources(pipeline)) {
         return;
+    }
+    if (u32(cs.pgm_hash) == 0x19367542u) [[unlikely]] {
+        ScaleMotionBlur(cs);
     }
     // Both are noted (no short-circuit): either one makes the dispatch submit at once.
     const bool gated_small_result = NoteSmallWrittenBuffers(cs) | NoteCopy64Readback(cs);
@@ -5930,7 +6472,28 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         .indirect = false,
     };
     const u32 workgroup_split = Shader::WorkgroupSplit(cs.cs_split_eligible, hw_cs);
-    const u32 dim_x = cs_program.dim_x, dim_y = cs_program.dim_y, dim_z = cs_program.dim_z;
+    u32 dim_x = cs_program.dim_x, dim_y = cs_program.dim_y;
+    const u32 dim_z = cs_program.dim_z;
+    // bbport: the movie shader (YUV to RGB, one pixel per thread of a 32x2 group) is dispatched
+    // with the render width / 32 groups, rounded down: exact at 1920, 16 columns short at 3440 (the
+    // right edge kept what was there before, a white bar). The groups are raised to cover the
+    // movie's size; the threads past the image's edge write nothing (robustImageAccess2).
+    // From moistman7's PR #156 to BilalReloaded's port.
+    if (u32 movie_w = 0, movie_h = 0; BbMovieShaderSize(cs.pgm_hash, movie_w, movie_h)) {
+        const u32 tx = cs_program.num_thread_x.full, ty = cs_program.num_thread_y.full;
+        const u32 need_x = tx ? (movie_w + tx - 1) / tx : dim_x;
+        const u32 need_y = ty ? (movie_h + ty - 1) / ty : dim_y;
+        if (dim_x < need_x || dim_y < need_y) {
+            static std::atomic<int> noted{0};
+            if (noted++ == 0) {
+                std::printf("Movie: dispatch %ux%u groups raised to %ux%u (%ux%u pixels)\n", dim_x,
+                            dim_y, std::max(dim_x, need_x), std::max(dim_y, need_y), movie_w,
+                            movie_h);
+            }
+            dim_x = std::max(dim_x, need_x);
+            dim_y = std::max(dim_y, need_y);
+        }
+    }
     const u32 groups_x = dim_x * (workgroup_split > 1 ? workgroup_split : Shader::CtaSplitFactor(cs.pgm_hash));
     if (FrameCapture::Active()) {
         FrameCapture::Dispatch(cs.pgm_hash, groups_x, dim_y, dim_z);
@@ -5974,6 +6537,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         crumb_scheduler->WriteBreadcrumb(cmdbuf, crumb, vk::PipelineStageFlagBits2::eComputeShader);
     });
     DebugState.IncDispatch();
+    if (upscaler->HdrScene()) [[unlikely]] {
+        RecordHdrBlurShadow(*pipeline, cs.pgm_hash, groups_x, dim_y, dim_z);
+    }
 
     ResetBindings(true);
     scheduler.KickRecording();
@@ -6124,6 +6690,7 @@ void Rasterizer::OnSubmit() {
         buffer_cache.ProcessFaultBuffer();
     }
     buffer_cache.PrefetchRecurringPages();
+    buffer_cache.UploadStreamed([this](VAddr addr, u64 size) { return IsMapped(addr, size); });
     texture_cache.ProcessDownloadImages();
     texture_cache.UpdateButtonPrompts();
     texture_cache.RunGarbageCollector();
@@ -7153,9 +7720,57 @@ bool BindMemoCeiling() {
 }
 } // namespace
 
+/// bbport: draws and dispatches that read a movie picture (the decoder's NV12 output) since the
+/// last frame was prepared: the frame shows a movie (TakeSceneFrame keeps it 16:9).
+std::atomic<u32> g_frame_movie_reads{0};
+
+/// bbport: while movie pictures are live (decoded in the last 300 ms), whether this stage reads
+/// one as a texture or a buffer. The first read by each shader is logged.
+static void NoteMovieReads(const Shader::Info& stage, const PreparedStage* prepared, bool images) {
+    bool reads = false;
+    const char* kind = "texture";
+    if (images) {
+        for (u32 i = 0; i < stage.images.size() && !reads; ++i) {
+            const auto t =
+                prepared ? prepared->image_sharps[i] : stage.images[i].GetSharp(stage);
+            reads = !stage.images[i].is_written &&
+                    Libraries::VideoOut::ReadsMoviePicture(t.Address(), 1);
+        }
+    } else {
+        kind = "buffer";
+        for (u32 i = 0; i < stage.buffers.size() && !reads; ++i) {
+            const auto& desc = stage.buffers[i];
+            if (desc.IsSpecial() || desc.is_written) {
+                continue;
+            }
+            const auto v = prepared ? prepared->buffer_sharps[i] : desc.GetSharp(stage);
+            reads = v.base_address && Libraries::VideoOut::ReadsMoviePicture(
+                                          v.base_address, std::max<u64>(v.GetSize(), 1));
+        }
+    }
+    if (!reads) {
+        return;
+    }
+    g_frame_movie_reads.fetch_add(1, std::memory_order_relaxed);
+    if (runtime_ultrawide_fill) {
+        static std::mutex mutex;
+        static std::vector<u32> seen;
+        std::scoped_lock lock{mutex};
+        if (std::find(seen.begin(), seen.end(), u32(stage.pgm_hash)) == seen.end() &&
+            seen.size() < 32) {
+            seen.push_back(u32(stage.pgm_hash));
+            std::printf("Ultrawide: movie picture read by shader %08x (stage %u, %s)\n",
+                        u32(stage.pgm_hash), u32(stage.sw_stage), kind);
+        }
+    }
+}
+
 void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
                              Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data, u32& write_index) {
+    if (Libraries::VideoOut::g_movie_pictures_live.load(std::memory_order_relaxed)) {
+        NoteMovieReads(stage, prepared, false);
+    }
     const u64 alignment = instance.StorageMinAlignment();
     BindMemoEntry* memo_entry = nullptr;
     u64 memo_key = 0;
@@ -7879,6 +8494,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                               Shader::Backend::Bindings& binding, u32& write_index,
                               bool& barrier, bool on_helper) {
     const u32 first_image_idx = image_infos.size();
+    if (Libraries::VideoOut::g_movie_pictures_live.load(std::memory_order_relaxed)) {
+        NoteMovieReads(stage, prepared, true);
+    }
     // bbport diagnosis: BB_TRACE_SHADER=<hash> prints the T# of every texture binding of that
     // shader (first 8 draws).
     static const u64 env_trace_hash = [] {
@@ -8651,7 +9269,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         }
         std::printf("Scene pass: reduced %d %s\n", reduced, why.c_str());
     }
-    push_data.scene_size = reduced ? SceneResolution::Pack(scene_targets->Size()) : 0;
+    push_data.scene_size = reduced ? scene_targets->PackedForShaders() : 0;
     if (BbStats::enabled) {
         BbStats::reduced_draws.fetch_add(reduced, std::memory_order_relaxed);
         BbStats::scene_draws.fetch_add(scene_started, std::memory_order_relaxed);
@@ -8887,7 +9505,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
     if (reduced) {
         // Half-resolution passes keep the scene's factor (proxy / native = scene / native).
         const auto size = scene_targets->Size();
-        const auto native = SceneResolution::Native();
+        const auto native = scene_targets->Native();
         const auto proxy = pass_size.value_or(size);
         state.width = proxy.width;
         state.height = proxy.height;
@@ -9055,6 +9673,7 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks, bool 
 }
 
 bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks) {
+    BbStats::write_fault_count.fetch_add(1, std::memory_order_relaxed);
     DrainDrawPipe();
     if (!InvalidateMemory(addr, 8, assume_locks, true)) {
         return false;
@@ -9088,6 +9707,9 @@ std::atomic<u32> g_frame_scene_draws{0};
 /// ahead of the GPU thread, before this frame's scene draws are counted: the ultrawide UI test
 /// uses this (wrong for one frame when gameplay starts or stops).
 std::atomic<bool> g_last_frame_scene{false};
+/// bbport: the frame just prepared drew the 3D scene (at least SceneExitDraws() depth-tested
+/// full-size draws; TakeSceneFrame): the cover after skipped intro logos ends there (vk_presenter.cpp).
+std::atomic<bool> g_last_frame_drew_scene{false};
 
 std::atomic<u32> g_frame_menu_draws{0};
 
@@ -9136,9 +9758,12 @@ u32 SceneExitDraws() {
     return draws;
 }
 
+
 bool Rasterizer::TakeSceneFrame() noexcept {
     const u32 scene_draws = g_frame_scene_draws.exchange(0, std::memory_order_relaxed);
     const u32 menu_draws = g_frame_menu_draws.exchange(0, std::memory_order_relaxed);
+    const u32 movie_reads = g_frame_movie_reads.exchange(0, std::memory_order_relaxed);
+    Libraries::VideoOut::MoviePicturesExpire();
     static bool gameplay = false;
     const bool raw = scene_draws >= (gameplay ? SceneExitDraws() : SceneFrameDraws()) &&
                      menu_draws == 0;
@@ -9168,16 +9793,88 @@ bool Rasterizer::TakeSceneFrame() noexcept {
         const char* env = std::getenv("BB_ULTRAWIDE_EXIT_FRAMES");
         return env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 30u;
     }();
+    // A frame that reads a movie picture (the decoder's output: a prerecorded cutscene, U1's
+    // cutscenes nearly all) shows the movie: 16:9 at once instead of after the 30 frames, which
+    // showed the movie's first half second stretched over the window. After the movie the first
+    // gameplay frame fills the window again (1 frame instead of 3: menus never reach the scene
+    // threshold), and the camera stays widened through the movie and 120 frames after it, so the
+    // game (building its camera a frame or two ahead) has the first frames after it widened
+    // already. BB_ULTRAWIDE_MOVIE=0: movies as before (the draw count alone).
+    static const bool movie_switch = [] {
+        const char* env = std::getenv("BB_ULTRAWIDE_MOVIE");
+        return !(env && env[0] == '0');
+    }();
+    const bool movie = movie_switch && movie_reads != 0;
+    // The movie manager's Start was called (probe.c patch_movie_start) and the movie's first
+    // picture not read yet: the movie is about to start. A frame without the 3D scene then (the
+    // black before the movie) switches to 16:9 at once, so the movie's first picture is already
+    // shown 16:9.
+    static int seen_starts = 0, seen_opens = 0;
+    static u32 since_start = ~0u; // frames since a Start whose picture was not read yet
+    const int starts = __atomic_load_n(&runtime_movie_starts, __ATOMIC_ACQUIRE);
+    const int opens = __atomic_load_n(&runtime_movie_opens, __ATOMIC_ACQUIRE);
+    const bool started = starts != seen_starts, opened = opens != seen_opens;
+    seen_starts = starts;
+    seen_opens = opens;
+    since_start = movie_reads ? ~0u : started ? 0u : since_start + (since_start != ~0u);
+    const bool pending = movie_switch && since_start <= 600;
+    const bool pending_black = pending && scene_draws < SceneExitDraws();
+    static u32 after_movie = ~0u; // frames since the last movie frame
+    after_movie = movie ? 0 : after_movie + (after_movie != ~0u);
+    const bool after_movie_window = after_movie <= 120;
     static u32 run = 0;
-    if (raw == gameplay) {
+    if (movie || pending_black) {
         run = 0;
-    } else if (++run >= (gameplay ? exit_frames : 3u)) {
+        if (gameplay) {
+            gameplay = false;
+            if (runtime_ultrawide_fill) {
+                std::printf("Ultrawide: %s, 16:9 (last frame: %u scene draws)\n",
+                            movie ? "movie" : "movie about to start", scene_draws);
+            }
+        }
+    } else if (raw == gameplay) {
+        run = 0;
+    } else if (++run >= (gameplay ? exit_frames : after_movie_window ? 1u : 3u)) {
         gameplay = raw;
         run = 0;
-        if (runtime_ultrawide_fill) {
-            std::printf("Ultrawide: %s (last frame: %u scene draws, %u menu backdrop draws)\n",
-                        gameplay ? "gameplay, wide" : "menu or loading, 16:9", scene_draws,
-                        menu_draws);
+        // Logged at every window shape: test tools take "Ultrawide: gameplay" as the start of play (a 16:9
+        // screen has nothing to widen, but the line still marks it).
+        std::printf("Ultrawide: %s (last frame: %u scene draws, %u menu backdrop draws)\n",
+                    gameplay ? (runtime_ultrawide_fill ? "gameplay, wide" : "gameplay, 16:9 window")
+                             : "menu or loading, 16:9",
+                    scene_draws, menu_draws);
+    }
+    // BB_ULTRAWIDE_MOVIE_LOG=1 (diagnosis): a line per frame from the first movie picture decoded
+    // until 120 frames after the last read or decode, with the mode the draw count alone gave (before the
+    // movie switch).
+    static const bool movie_log = [] {
+        const char* env = std::getenv("BB_ULTRAWIDE_MOVIE_LOG");
+        return env && env[0] == '1';
+    }();
+    if (movie_log && runtime_ultrawide_fill) {
+        static bool old_gameplay = false;
+        static u32 old_run = 0, log_left = 0;
+        static u64 frame = 0;
+        ++frame;
+        const bool old_raw = scene_draws >= (old_gameplay ? SceneExitDraws() : SceneFrameDraws()) &&
+                             menu_draws == 0;
+        if (old_raw == old_gameplay) {
+            old_run = 0;
+        } else if (++old_run >= (old_gameplay ? exit_frames : 3u)) {
+            old_gameplay = old_raw;
+            old_run = 0;
+        }
+        if (movie_reads || since_start <= 600 ||
+            Libraries::VideoOut::g_movie_pictures_live.load(std::memory_order_relaxed)) {
+            log_left = 120;
+        }
+        if (log_left) {
+            --log_left;
+            std::printf("Ultrawide frame %llu: %u scene draws, %u movie reads, shown %s, before "
+                        "%s%s%s\n",
+                        static_cast<unsigned long long>(frame), scene_draws, movie_reads,
+                        gameplay ? "wide" : "16:9", old_gameplay ? "wide" : "16:9",
+                        started ? ", Start" : "", opened ? ", stream opened" : "");
         }
     }
     // BB_ULTRAWIDE=always (launcher: Always fill): the camera stays widened and every frame fills
@@ -9188,13 +9885,17 @@ bool Rasterizer::TakeSceneFrame() noexcept {
         return env && std::strcmp(env, "always") == 0;
     }();
     g_last_frame_scene.store(gameplay, std::memory_order_relaxed);
+    g_last_frame_drew_scene.store(scene_draws >= SceneExitDraws(), std::memory_order_relaxed);
     const bool scene = always || gameplay;
-    // The game's camera: widened for gameplay, its own for menus and title screens.
-    runtime_ultrawide_select(scene ? 1 : 0);
+    // The game's camera: widened for gameplay (and through movies), its own for menus and title
+    // screens.
+    runtime_ultrawide_select(scene || (movie_switch && after_movie_window) ? 1 : 0);
     return scene;
 }
 
 void Rasterizer::OnGuestFlip() {
+    // Revokes still waiting for a copy (none should be) are applied once a frame at the latest.
+    VideoCore::FlushDeferredProtects();
     static u64 flips = 0;
     ++flips;
     g_flips.store(flips, std::memory_order_relaxed);
@@ -9399,6 +10100,7 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     }();
     const auto unmap = [this, addr, size] {
         DrainDrawPipe();
+        VideoCore::FlushDeferredProtects(); // revokes still waiting go before the range leaves
         if (v2) {
             scheduler.WaitHostCopies();
             buffer_cache.ForgetUnmapped(addr, size);

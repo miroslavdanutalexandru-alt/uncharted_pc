@@ -11,7 +11,9 @@
 #include <filesystem>
 #include <csetjmp>
 #include <fstream>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 #include <ranges>
 #include <string>
@@ -40,6 +42,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "bbport_exposure_fix.h"
 #include "bbport_focus_fix.h"
 #include "bbport_nan_guard.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -546,7 +549,8 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     if (const char* env = std::getenv("BB_PREP_COMPILE")) {
         worker_compile = env[0] != '0';
     }
-    std::vector<char> initial_data;
+    std::unique_ptr<char[]> initial_data;
+    size_t initial_size = 0;
     if (EmulatorSettings.IsPipelineCacheEnabled()) {
         auto& db = Storage::DataBase::Instance();
         db.SetDeviceTag(fmt::format("{:04x}-{:04x}", instance.GetVendorID(), instance.GetDeviceID()));
@@ -558,10 +562,15 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             std::error_code ec;
             const auto size = std::filesystem::file_size(driver_cache_path, ec);
             if (!ec && size > 0 && size < (u64(1) << 30)) {
-                std::ifstream file{driver_cache_path, std::ios::binary};
-                initial_data.resize(size);
-                if (!file.read(initial_data.data(), std::streamsize(size))) {
-                    initial_data.clear();
+                // bbport: allocated without throwing, as in SaveDriverCache: with no memory for it, the driver
+                // starts with an empty cache instead of the game ending.
+                initial_data.reset(new (std::nothrow) char[size]);
+                if (!initial_data) {
+                    std::printf("Pipeline cache: no memory to load the driver's cache data (%llu KiB): the driver "
+                                "starts with an empty cache\n", static_cast<unsigned long long>(size / 1024));
+                } else if (std::ifstream file{driver_cache_path, std::ios::binary};
+                           file.read(initial_data.get(), std::streamsize(size))) {
+                    initial_size = size;
                 }
                 // The blob is the driver's own. One written by another GPU or driver version (the
                 // header, VkPipelineCacheHeaderVersionOne, names the device and driver) is not
@@ -576,14 +585,14 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         }
     }
     vk::PipelineCacheCreateInfo cache_info{
-        .initialDataSize = initial_data.size(),
-        .pInitialData = initial_data.empty() ? nullptr : initial_data.data(),
+        .initialDataSize = initial_size,
+        .pInitialData = initial_size != 0 ? initial_data.get() : nullptr,
     };
     auto created = instance.GetDevice().createPipelineCacheUnique(cache_info);
-    if (created.result != vk::Result::eSuccess && !initial_data.empty()) {
-        initial_data.clear();
+    if (created.result != vk::Result::eSuccess && initial_size != 0) {
         created = instance.GetDevice().createPipelineCacheUnique({});
     }
+    initial_data.reset();
     ASSERT_MSG(created.result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
                vk::to_string(created.result));
     pipeline_cache = std::move(created.value);
@@ -695,8 +704,18 @@ void PipelineCache::PublishGraphics() {
     }
 }
 
+// bbport: vkGetPipelineCacheData is not called while a pipeline is being created in the cache (the creations hold
+// this shared, the read alone; creations do not wait for each other): the Vulkan spec asks no such ordering, but a
+// driver (Intel's) has faulted in it while another thread added a pipeline. Here the save (every 20 s and at the
+// exit) reads it while the preload, the draw-preparation workers and the GPU thread create pipelines.
+std::shared_mutex& PipelineCacheUse() {
+    static std::shared_mutex use;
+    return use;
+}
+
 size_t PipelineCache::DriverCacheSize() {
     size_t size = 0;
+    std::unique_lock use{PipelineCacheUse()};
     if (pipeline_cache && instance.GetDevice().getPipelineCacheData(*pipeline_cache, &size,
                                                                    nullptr) != vk::Result::eSuccess) {
         return 0;
@@ -705,21 +724,78 @@ size_t PipelineCache::DriverCacheSize() {
 }
 
 /// Writes the driver's pipeline cache beside the shader blobs (temp file, then rename).
+/// bbport: the data goes into a buffer allocated without throwing. The cache is large (165 MiB on NVIDIA after a U3
+/// preload), and vulkan-hpp's getPipelineCacheData grew a std::vector for it: when Windows had no commit left for that
+/// one allocation (a scripted run: the system at 57.7 of its 57.9 GB commit limit), the vector threw std::bad_alloc on
+/// this thread and the game ended. Now that save is skipped and made at the next round (or at the exit). The buffer is
+/// also allocated before pipeline creation is held, and not zeroed (the vector zeroed its 165 MiB while holding it).
 void PipelineCache::SaveDriverCache() {
     if (driver_cache_path.empty() || !pipeline_cache) {
         return;
     }
     std::scoped_lock lock{driver_cache_mutex};
-    driver_cache_dirty.store(0);
-    auto [result, data] = instance.GetDevice().getPipelineCacheData(*pipeline_cache);
-    if (result != vk::Result::eSuccess || data.empty()) {
+    const u32 dirty = driver_cache_dirty.exchange(0);
+    const auto device = instance.GetDevice();
+    std::unique_ptr<char[]> data;
+    size_t capacity = 0;
+    size_t size = 0;
+    vk::Result result = vk::Result::eIncomplete;
+    std::chrono::steady_clock::time_point wait_start, read_start;
+    // A save not made: the pipelines created since the last one are still to be saved (next round, or the exit).
+    const auto keep_dirty = [&] { driver_cache_dirty.fetch_add(std::max(dirty, 1u)); };
+    // Pipelines created between the size query and the read can grow the cache past the buffer: the read then
+    // returns eIncomplete and the size is asked again (the slack makes that rare).
+    for (int attempt = 0; attempt < 4 && result == vk::Result::eIncomplete; ++attempt) {
+        {
+            std::unique_lock use{PipelineCacheUse()};
+            if (device.getPipelineCacheData(*pipeline_cache, &size, nullptr) != vk::Result::eSuccess) {
+                keep_dirty();
+                return;
+            }
+        }
+        if (size == 0) {
+            return;
+        }
+        if (size > capacity) {
+            data.reset();
+            capacity = size + size / 16 + (size_t(1) << 20);
+            data.reset(new (std::nothrow) char[capacity]);
+            if (!data) {
+                keep_dirty();
+                static int noted = 0;
+                if (noted < 3) {
+                    ++noted;
+                    std::printf("Pipeline cache: no memory for the driver's cache data (%zu KiB): not saved now, "
+                                "saved at the next round\n", capacity / 1024);
+                }
+                return;
+            }
+        }
+        size = capacity;
+        wait_start = std::chrono::steady_clock::now();
+        std::unique_lock use{PipelineCacheUse()}; // no pipeline creation while the data is read (PipelineCacheUse)
+        read_start = std::chrono::steady_clock::now();
+        result = device.getPipelineCacheData(*pipeline_cache, &size, data.get());
+    }
+    // The first saves: how long the creations were held (and how long the save waited for them).
+    static int timed = 0;
+    if (timed < 3) {
+        ++timed;
+        const auto done = std::chrono::steady_clock::now();
+        std::printf("Pipeline cache: the driver's cache data (%zu KiB) read in %.1f ms with pipeline creation held "
+                    "(%.1f ms waiting for the creations under way)\n", size / 1024,
+                    std::chrono::duration<double, std::milli>(done - read_start).count(),
+                    std::chrono::duration<double, std::milli>(read_start - wait_start).count());
+    }
+    if (result != vk::Result::eSuccess) {
+        keep_dirty();
         return;
     }
     auto temp = driver_cache_path;
     temp += ".tmp";
     {
         std::ofstream file{temp, std::ios::binary | std::ios::trunc};
-        if (!file.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()))) {
+        if (!file.write(data.get(), std::streamsize(size))) {
             return;
         }
     }
@@ -746,17 +822,43 @@ void PipelineCache::DriverCacheSaver(std::stop_token stop) {
     }
 }
 
-void PipelineCache::SaveForExit() {
-    // bbport: up to 10 s (was 3): right after a preparation thousands of shader files are still being written, and a
-    // game closed then lost them. Usually nothing is pending and this returns at once. Not longer: the writes can stall
-    // in Windows' file calls (seen once, all writers blocked in create/rename), and whatever is left is prepared again
-    // at the next start (files are renamed into place whole; the prepared marker only follows complete writes).
+void PipelineCache::SaveForExit(const std::function<bool(u32 left)>& note) {
+    // bbport: the shader files still queued are saved before the process ends, for as long as saving goes on: the
+    // wait ends when all are done, or when none has been done for 10 s (writes held by Windows' file calls: seen once,
+    // all writers blocked in create/rename). 0.3.6.57 waited at most 10 s, and a player's first start (its writes
+    // slowed by a stall at the start) lost 15,590 shader files at the exit. Usually nothing is pending and this
+    // returns at once. The window's title says how many are left (`note`: the window is minimized after a close, a
+    // second close ends the game at once); the launcher shows the count from these lines. Whatever is left is
+    // prepared at the next start (only what is missing, under the page: files are renamed into place whole, and the
+    // prepared marker only follows complete writes).
     auto& db = Storage::DataBase::Instance();
     if (const u32 pending = db.PendingWrites(); pending > 0) {
         const auto start = std::chrono::steady_clock::now();
-        db.Flush(10000);
-        std::printf("Shader cache at exit: %u writes pending, %u left after %.1f s\n", pending, db.PendingWrites(),
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        std::printf("Shader cache at exit: saving %u shader files before the game ends\n", pending);
+        std::fflush(stdout);
+        db.SetUnthrottled(true);
+        auto last_line = start;
+        bool stopped = false;
+        const bool done = db.WaitForWrites(10.0, [&](u32 left) {
+            if (const auto now = std::chrono::steady_clock::now(); now - last_line >= std::chrono::seconds(1)) {
+                last_line = now;
+                std::printf("Shader cache at exit: %u left\n", left);
+                std::fflush(stdout);
+            }
+            stopped = note && !note(left);
+            return !stopped;
+        });
+        db.SetUnthrottled(false);
+        std::printf("Shader cache at exit: %u writes pending, %u left after %.1f s%s\n", pending, db.PendingWrites(),
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
+                    done      ? ""
+                    : stopped ? " (closed again: the rest is prepared at the next start)"
+                              : " (none saved for 10 s: the rest is prepared at the next start)");
+        std::fflush(stdout);
+    }
+    // A preparation whose files were still being saved behind the game: its marker, now that they are on disk.
+    if (WriteDeferredPreparedMarker()) {
+        std::printf("Preparation: every shader file saved at the exit: prepared\n");
         std::fflush(stdout);
     }
     if (driver_cache_dirty.load() != 0 && IsWarm()) {
@@ -764,9 +866,9 @@ void PipelineCache::SaveForExit() {
     }
 }
 
-void FlushPipelineCacheForExit() {
+void FlushPipelineCacheForExit(const std::function<bool(u32 left)>& note) {
     if (auto* cache = g_exit_pipeline_cache) {
-        cache->SaveForExit();
+        cache->SaveForExit(note);
     }
 }
 
@@ -1322,13 +1424,24 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
         for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
             bound += (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) ? 1 : 0;
         }
-        motion_possible = Shader::MotionVectors::positions_address != 0 && bound >= 5 &&
+        // Uncharted (BilalReloaded's #84): its G-buffer passes draw one target with the scene
+        // depth and write the stencil; the rasterizer picks the character draws.
+        const bool uncharted_gbuffer = Shader::MotionVectors::characters && bound >= 1 &&
+                                       regs.depth_control.stencil_enable &&
+                                       regs.depth_control.depth_write_enable;
+        motion_possible = Shader::MotionVectors::positions_address != 0 &&
+                          (bound >= 5 || uncharted_gbuffer) &&
                           !regs.color_buffers[Shader::MotionVectors::Output] &&
                           regs.depth_buffer.DepthValid() &&
                           regs.depth_buffer.NumSamples() == 1 && !regs.IsClipDisabled() &&
                           regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs;
     }
-    sel.motion = false;
+    // Uncharted: every G-buffer draw takes the motion twin, which the registers alone decide, so
+    // its stages are refreshed once, as the twin. (Refreshing the ordinary stages first and then
+    // the twin's doubled the stage work of every G-buffer draw on the draw-preparation workers:
+    // ~1.2 us a draw, 0.7-1.5 ms a frame at U3's market.)
+    const bool motion_first = motion_possible && Shader::MotionVectors::characters;
+    sel.motion = motion_first;
     sel.ui_squeeze = false;
 
     // First pass to fill render target information needed by shader recompiler
@@ -1362,7 +1475,9 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     }
     if (motion_possible) {
         const auto* vs = sel.infos[static_cast<u32>(Shader::SwStage::Vertex)];
-        if (vs) {
+        if (motion_first) {
+            // Uncharted: the twin already (the rasterizer gives each draw its history).
+        } else if (vs) {
             // Shaders with a bone palette (motion_history.h). Small skeletons (weapons,
             // props) also include static world pieces: the rasterizer gives those
             // history only while their constants change.
@@ -1406,7 +1521,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
         if (all_motion) {
             sel.motion = true;
         }
-        if (sel.motion && !RefreshGraphicsStages(sel)) {
+        if (sel.motion && !motion_first && !RefreshGraphicsStages(sel)) {
             return false;
         }
     }
@@ -1811,7 +1926,14 @@ vk::ShaderModule PipelineCache::TranslateModule(Shader::Info& info,
     auto translate_timer = std::make_optional<SpanTimer>(g_bb_translate_ns);
     std::vector<u32> scaled_code;
     std::span<const u32> program_code = code;
-    if (BbMovieShaderScaled(info.pgm_hash)) {
+    if (BbExposureFix::ExposureShader(info.pgm_hash)) {
+        static bool noted = false;
+        if (!noted) {
+            noted = true;
+            std::printf("Exposure metering fix: on (BB_EXPOSURE_FIX): the two metering shaders are "
+                        "translated with the whole-row column step\n");
+        }
+    } else if (BbMovieShaderScaled(info.pgm_hash)) {
         scaled_code = ScaleMovieShader(code);
         program_code = scaled_code;
     }
@@ -1876,7 +1998,14 @@ static bool MovieShaderSize(u32* width, u32* height) {
 }
 
 bool BbMovieShaderScaled(u64 pgm_hash) {
-    return u32(pgm_hash) == 0xc85d9816u && MovieShaderSize(nullptr, nullptr);
+    // (Also the exposure metering shaders of bbport_exposure_fix.h: translated with the fix, they
+    // are neither loaded from nor saved to the shader cache either.)
+    return (u32(pgm_hash) == 0xc85d9816u && MovieShaderSize(nullptr, nullptr)) ||
+           BbExposureFix::ExposureShader(pgm_hash);
+}
+
+bool BbMovieShaderSize(u64 pgm_hash, u32& width, u32& height) {
+    return u32(pgm_hash) == 0xc85d9816u && MovieShaderSize(&width, &height);
 }
 
 static std::vector<u32> ScaleMovieShader(std::span<const u32> code) {

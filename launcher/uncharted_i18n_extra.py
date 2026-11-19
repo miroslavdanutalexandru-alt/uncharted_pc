@@ -3,6 +3,20 @@
 
 EXTRA_TRANSLATIONS = {
     'de': {
+        'Auto (as Windows reports)':
+        'Auto (wie von Windows gemeldet)',
+        'HDR':
+        'HDR',
+        'Peak brightness (nits)':
+        'Spitzenhelligkeit (Nits)',
+        'Paper white (nits)':
+        'Papierweiß (Nits)',
+        "HDR10 output on an HDR display (turn on 'Use HDR' in the Windows display settings first; without it the game starts in SDR). The games also get the brighter highlights of their own scenes with a render resolution and DLSS, FSR 4, XeSS or TAA on a GeForce; otherwise the game's picture is shown in HDR10 at the paper white below.":
+        'HDR10-Ausgabe auf einem HDR-Bildschirm (schalte zuerst „HDR verwenden“ in den Windows-Anzeigeeinstellungen ein; sonst startet das Spiel in SDR). Die Spiele erhalten mit einer Renderauflösung und DLSS, FSR 4, XeSS oder TAA auf einer GeForce auch die helleren Lichter ihrer eigenen Szenen; sonst wird das Bild des Spiels in HDR10 mit dem Papierweiß unten gezeigt.',
+        "The brightest highlights: set it to your display's peak brightness.":
+        'Die hellsten Lichter: stelle die Spitzenhelligkeit deines Bildschirms ein.',
+        'The brightness of white in the game, the HUD and the menus. 203 is the HDR reference; raise it in a bright room.':
+        'Die Helligkeit von Weiß im Spiel, im HUD und in den Menüs. 203 ist der HDR-Referenzwert; in einem hellen Raum höher stellen.',
         '{} of {} earned · {}%': '{} von {} erhalten · {} %',
         'Version {}': 'Version {}',
         "what's new": 'Neuerungen',
@@ -136,6 +150,10 @@ EXTRA_TRANSLATIONS = {
         'The folder of this game': 'Der Ordner dieses Spiels',
         'Empty: the collection folder.': 'Leer: der Sammlungsordner.',
         'Skip intro logos': 'Intro-Logos überspringen',
+        'Portable: keep the launcher settings in this folder': 'Portabel: Launcher-Einstellungen in diesem Ordner speichern',
+        "The launcher's own settings are kept in launcher_settings.json next to the launcher instead of your Windows user profile (%APPDATA%), so the folder can be moved or copied to another PC with them. Saves and shaders are kept here already, unless you chose another Saves folder above.": 'Die Einstellungen des Launchers liegen in launcher_settings.json neben dem Launcher statt in deinem Windows-Benutzerprofil (%APPDATA%), sodass der Ordner samt Einstellungen verschoben oder auf einen anderen PC kopiert werden kann. Spielstände und Shader liegen bereits hier, außer du hast oben einen anderen Speicherordner gewählt.',
+        'Could not move the launcher settings: {}': 'Die Launcher-Einstellungen konnten nicht verschoben werden: {}',
+        'Collection menu': 'Sammlungsmenü',
         'Starts at the title screen without the Sony, Naughty Dog and Bluepoint logos and their music (they cannot be skipped with a button). All three games.':
         'Startet im Titelbildschirm ohne die Logos von Sony, Naughty Dog und Bluepoint und ihre Musik (sie lassen sich nicht per Taste überspringen). Alle drei Spiele.',
         'Unlock all chapters': 'Alle Kapitel freischalten',
@@ -352,7 +370,7 @@ EXTRA_TRANSLATIONS = {
         'Keyboard and mouse keys': 'Tastatur- und Maustasten',
         'Xbox buttons': 'Xbox-Tasten',
         'Nintendo buttons (B A Y X)': 'Nintendo-Tasten (B A Y X)',
-        'Low latency': 'Niedrige Latenz',
+        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': 'Niedrige Latenz (NVIDIA Reflex / AMD Anti-Lag 2)',
         'Audio': 'Audio',
         'Speakers': 'Lautsprecher',
         'Automatic (the Windows speaker setup)': 'Automatisch (Windows-Lautsprechereinrichtung)',
@@ -360,7 +378,7 @@ EXTRA_TRANSLATIONS = {
         '5.1 surround': '5.1-Surround',
         '7.1 surround': '7.1-Surround',
         'What the games are told the speakers are, which sets the choices in their Audio Output menu (stereo, 5.1, 7.1). Automatic follows the Windows speaker configuration of the default playback device; set it to 5.1 or 7.1 when the games only offer stereo.': 'Was den Spielen als Lautsprecher gemeldet wird; davon hängt die Auswahl in ihrem Menü Audioausgabe ab (Stereo, 5.1, 7.1). Automatisch folgt der Windows-Lautsprecherkonfiguration des Standard-Wiedergabegeräts; stelle 5.1 oder 7.1 ein, wenn die Spiele nur Stereo anbieten.',
-        'On + boost (NVIDIA: GPU clocks stay up)': 'An + Boost (NVIDIA: GPU-Takt bleibt hoch)',
+        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'An + Boost (NVIDIA Reflex Boost: GPU-Takt bleibt hoch)',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.':
         'NVIDIA Reflex auf GeForce-Karten, AMD Anti-Lag 2 auf Radeon-Karten (mit aktuellem Treiber). Das Spiel liest den Controller erst, wenn die GPU für das nächste Bild bereit ist, so erscheinen Eingaben früher. Am meisten hilft es, wenn die GPU die Grenze ist; der FPS-Zähler zeigt es an, wenn es an ist.',
         "PlayStation buttons (the game's own)": 'PlayStation-Tasten (Original des Spiels)',
@@ -421,8 +439,31 @@ EXTRA_TRANSLATIONS = {
         'Reset every setting to its default?': 'Alle Einstellungen auf den Standard zurücksetzen?',
         'All settings are back to their defaults.': 'Alle Einstellungen sind wieder auf dem Standard.',
         'Puts every display, controls, cheats, game and advanced option back to its default. The game folders, the saves folder, the console and launcher languages, the player name and the cover art stay as they are. Your saves are not touched.': 'Setzt alle Optionen für Anzeige, Steuerung, Cheats, Spiel und Erweitert auf den Standard zurück. Die Spielordner, der Spielstandordner, die Konsolen- und Launcher-Sprache, der Spielername und die Cover bleiben, wie sie sind. Deine Spielstände werden nicht verändert.',
+        'HDR (experimental)': 'HDR (experimentell)',
+        'HDR tone mapping': 'HDR-Tone-Mapping',
+        'SDR + highlights': 'SDR + Spitzlichter',
+        'Game curve extended': 'Spielkurve verlängert',
+        'RenoDX tone mapping': 'RenoDX-Tone-Mapping',
+        "How the brighter highlights of the games' own scenes (see HDR above) are made. SDR + highlights: the game's SDR picture as it is; only what is brighter than a knee gets the scene's own brightness. Game curve extended: the game's own film curve up to its turning point, then straight on into HDR. RenoDX tone mapping: the RenoDX tone mapper with its own picture settings. It can also be changed while playing (in-game menu, Insert key, HDR section); the game starts with the choice made here.": 'Wie die helleren Lichter der eigenen Szenen der Spiele (siehe HDR oben) entstehen. SDR + Spitzlichter: das SDR-Bild des Spiels unverändert; nur was heller als ein Kniepunkt ist, erhält die eigene Helligkeit der Szene. Spielkurve verlängert: die eigene Filmkurve des Spiels bis zu ihrem Wendepunkt, danach geradlinig weiter ins HDR. RenoDX-Tone-Mapping: der RenoDX-Tone-Mapper mit eigenen Bildeinstellungen. Lässt sich auch beim Spielen ändern (Menü im Spiel, Taste Einfg, Abschnitt HDR); das Spiel startet mit der hier getroffenen Wahl.',
+        '{} shader files were not saved; they are built again when needed.': '{} Shader-Dateien wurden nicht gespeichert; sie werden bei Bedarf neu erstellt.',
+        '{}: prepared; the shaders are still being saved while you play.': '{}: vorbereitet; die Shader werden noch während des Spielens gespeichert.',
+        'Saving the prepared shaders before the game ends: {} left': 'Die vorbereiteten Shader werden vor dem Spielende gespeichert: noch {}',
     },
     'it': {
+        'Auto (as Windows reports)':
+        'Auto (come indicato da Windows)',
+        'HDR':
+        'HDR',
+        'Peak brightness (nits)':
+        'Luminosità di picco (nit)',
+        'Paper white (nits)':
+        'Bianco carta (nit)',
+        "HDR10 output on an HDR display (turn on 'Use HDR' in the Windows display settings first; without it the game starts in SDR). The games also get the brighter highlights of their own scenes with a render resolution and DLSS, FSR 4, XeSS or TAA on a GeForce; otherwise the game's picture is shown in HDR10 at the paper white below.":
+        "Uscita HDR10 su uno schermo HDR (attiva prima «Usa HDR» nelle impostazioni dello schermo di Windows; altrimenti il gioco parte in SDR). I giochi ottengono anche le luci più brillanti delle loro scene con una risoluzione di rendering e DLSS, FSR 4, XeSS o TAA su una GeForce; altrimenti l'immagine del gioco è mostrata in HDR10 con il bianco carta qui sotto.",
+        "The brightest highlights: set it to your display's peak brightness.":
+        'Le luci più brillanti: impostala sulla luminosità di picco del tuo schermo.',
+        'The brightness of white in the game, the HUD and the menus. 203 is the HDR reference; raise it in a bright room.':
+        "La luminosità del bianco nel gioco, nell'HUD e nei menu. 203 è il riferimento HDR; alzala in una stanza luminosa.",
         '{} of {} earned · {}%': '{} di {} ottenuti · {}%',
         'Version {}': 'Versione {}',
         "what's new": 'novità',
@@ -557,6 +598,10 @@ EXTRA_TRANSLATIONS = {
         'The folder of this game': 'La cartella di questo gioco',
         'Empty: the collection folder.': 'Vuoto: la cartella della raccolta.',
         'Skip intro logos': 'Salta i loghi iniziali',
+        'Portable: keep the launcher settings in this folder': 'Portatile: tieni le impostazioni del launcher in questa cartella',
+        "The launcher's own settings are kept in launcher_settings.json next to the launcher instead of your Windows user profile (%APPDATA%), so the folder can be moved or copied to another PC with them. Saves and shaders are kept here already, unless you chose another Saves folder above.": "Le impostazioni del launcher vengono salvate in launcher_settings.json accanto al launcher invece che nel tuo profilo utente di Windows (%APPDATA%), così la cartella si può spostare o copiare su un altro PC insieme a esse. Salvataggi e shader sono già qui, a meno che tu non abbia scelto un'altra cartella dei salvataggi sopra.",
+        'Could not move the launcher settings: {}': 'Impossibile spostare le impostazioni del launcher: {}',
+        'Collection menu': 'Menu della raccolta',
         'Starts at the title screen without the Sony, Naughty Dog and Bluepoint logos and their music (they cannot be skipped with a button). All three games.':
         'Parte dalla schermata del titolo senza i loghi di Sony, Naughty Dog e Bluepoint e la loro musica (non si possono saltare con un pulsante). In tutti e tre i giochi.',
         'Unlock all chapters': 'Sblocca tutti i capitoli',
@@ -772,7 +817,7 @@ EXTRA_TRANSLATIONS = {
         'Keyboard and mouse keys': 'Tasti di tastiera e mouse',
         'Xbox buttons': 'Pulsanti Xbox',
         'Nintendo buttons (B A Y X)': 'Pulsanti Nintendo (B A Y X)',
-        'Low latency': 'Bassa latenza',
+        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': 'Bassa latenza (NVIDIA Reflex / AMD Anti-Lag 2)',
         'Audio': 'Audio',
         'Speakers': 'Altoparlanti',
         'Automatic (the Windows speaker setup)': 'Automatico (configurazione altoparlanti di Windows)',
@@ -780,7 +825,7 @@ EXTRA_TRANSLATIONS = {
         '5.1 surround': 'Surround 5.1',
         '7.1 surround': 'Surround 7.1',
         'What the games are told the speakers are, which sets the choices in their Audio Output menu (stereo, 5.1, 7.1). Automatic follows the Windows speaker configuration of the default playback device; set it to 5.1 or 7.1 when the games only offer stereo.': 'Ciò che viene comunicato ai giochi sugli altoparlanti, da cui dipendono le scelte nel loro menu Uscita audio (stereo, 5.1, 7.1). Automatico segue la configurazione degli altoparlanti di Windows del dispositivo di riproduzione predefinito; imposta 5.1 o 7.1 se i giochi offrono solo lo stereo.',
-        'On + boost (NVIDIA: GPU clocks stay up)': 'Attivo + boost (NVIDIA: le frequenze della GPU restano alte)',
+        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'Attivo + boost (NVIDIA Reflex Boost: le frequenze della GPU restano alte)',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.':
         'NVIDIA Reflex sulle schede GeForce, AMD Anti-Lag 2 sulle schede Radeon (con un driver recente). Il gioco aspetta a leggere il controller finché la GPU non è pronta per il fotogramma successivo, così ciò che premi si vede prima. Aiuta di più quando il limite è la GPU; il contatore FPS lo mostra quando è attivo.',
         "PlayStation buttons (the game's own)": 'Pulsanti PlayStation (originali del gioco)',
@@ -841,8 +886,31 @@ EXTRA_TRANSLATIONS = {
         'Reset every setting to its default?': 'Ripristinare tutte le impostazioni ai valori predefiniti?',
         'All settings are back to their defaults.': 'Tutte le impostazioni sono tornate ai valori predefiniti.',
         'Puts every display, controls, cheats, game and advanced option back to its default. The game folders, the saves folder, the console and launcher languages, the player name and the cover art stay as they are. Your saves are not touched.': 'Riporta ai valori predefiniti tutte le opzioni di schermo, controlli, trucchi, gioco e avanzate. Le cartelle dei giochi, la cartella dei salvataggi, la lingua della console e del launcher, il nome del giocatore e le copertine restano come sono. I tuoi salvataggi non vengono toccati.',
+        'HDR (experimental)': 'HDR (sperimentale)',
+        'HDR tone mapping': 'Mappatura dei toni HDR',
+        'SDR + highlights': 'SDR + alte luci',
+        'Game curve extended': 'Curva del gioco estesa',
+        'RenoDX tone mapping': 'Mappatura dei toni RenoDX',
+        "How the brighter highlights of the games' own scenes (see HDR above) are made. SDR + highlights: the game's SDR picture as it is; only what is brighter than a knee gets the scene's own brightness. Game curve extended: the game's own film curve up to its turning point, then straight on into HDR. RenoDX tone mapping: the RenoDX tone mapper with its own picture settings. It can also be changed while playing (in-game menu, Insert key, HDR section); the game starts with the choice made here.": "Come nascono le luci più brillanti delle scene dei giochi (vedi HDR sopra). SDR + alte luci: l'immagine SDR del gioco così com'è; solo ciò che è più luminoso di un ginocchio riceve la luminosità propria della scena. Curva del gioco estesa: la curva filmica del gioco fino al suo punto di flesso, poi dritta verso l'HDR. Mappatura dei toni RenoDX: il tone mapper RenoDX con le proprie impostazioni d'immagine. Si può cambiare anche mentre si gioca (menu di gioco, tasto Ins, sezione HDR); il gioco parte con la scelta fatta qui.",
+        '{} shader files were not saved; they are built again when needed.': '{} file di shader non sono stati salvati; vengono ricreati quando servono.',
+        '{}: prepared; the shaders are still being saved while you play.': '{}: preparato; gli shader vengono ancora salvati mentre giochi.',
+        'Saving the prepared shaders before the game ends: {} left': 'Salvataggio degli shader preparati prima della chiusura del gioco: ne mancano {}',
     },
     'ja': {
+        'Auto (as Windows reports)':
+        '自動 (Windows の報告値)',
+        'HDR':
+        'HDR',
+        'Peak brightness (nits)':
+        'ピーク輝度 (nit)',
+        'Paper white (nits)':
+        'ペーパーホワイト (nit)',
+        "HDR10 output on an HDR display (turn on 'Use HDR' in the Windows display settings first; without it the game starts in SDR). The games also get the brighter highlights of their own scenes with a render resolution and DLSS, FSR 4, XeSS or TAA on a GeForce; otherwise the game's picture is shown in HDR10 at the paper white below.":
+        'HDR ディスプレイで HDR10 出力します（先に Windows のディスプレイ設定で「HDR を使用する」をオンにしてください。オフのままだと SDR で起動します）。各ゲームは、描画解像度と GeForce の DLSS・FSR 4・XeSS・TAA を使うと、シーン自体のより明るいハイライトも得られます。それ以外ではゲームの映像を下のペーパーホワイトで HDR10 表示します。',
+        "The brightest highlights: set it to your display's peak brightness.":
+        '最も明るいハイライトです。ディスプレイのピーク輝度に合わせてください。',
+        'The brightness of white in the game, the HUD and the menus. 203 is the HDR reference; raise it in a bright room.':
+        'ゲーム内、HUD、メニューの白の明るさです。203 が HDR の基準値です。明るい部屋では上げてください。',
         '{} of {} earned · {}%': '{} / {} 獲得 · {}%',
         'Version {}': 'バージョン {}',
         "what's new": '新機能',
@@ -977,6 +1045,10 @@ EXTRA_TRANSLATIONS = {
         'The folder of this game': 'このゲームのフォルダー',
         'Empty: the collection folder.': '空欄: コレクションフォルダー。',
         'Skip intro logos': 'オープニングロゴをスキップ',
+        'Portable: keep the launcher settings in this folder': 'ポータブル：ランチャー設定をこのフォルダーに保存',
+        "The launcher's own settings are kept in launcher_settings.json next to the launcher instead of your Windows user profile (%APPDATA%), so the folder can be moved or copied to another PC with them. Saves and shaders are kept here already, unless you chose another Saves folder above.": 'ランチャーの設定を Windows のユーザープロファイル (%APPDATA%) ではなく、ランチャーの隣の launcher_settings.json に保存します。フォルダーを設定ごと移動したり、別の PC にコピーしたりできます。セーブとシェーダーは、上で別のセーブフォルダーを選んでいなければ既にここに保存されています。',
+        'Could not move the launcher settings: {}': 'ランチャーの設定を移動できませんでした: {}',
+        'Collection menu': 'コレクションメニュー',
         'Starts at the title screen without the Sony, Naughty Dog and Bluepoint logos and their music (they cannot be skipped with a button). All three games.':
         'Sony、Naughty Dog、Bluepoint のロゴとその音楽(ボタンではスキップできません)を飛ばしてタイトル画面から始めます。3作品すべてに適用されます。',
         'Unlock all chapters': 'すべてのチャプターを解放',
@@ -1186,7 +1258,7 @@ EXTRA_TRANSLATIONS = {
         'Keyboard and mouse keys': 'キーボードとマウスのキー',
         'Xbox buttons': 'Xbox のボタン',
         'Nintendo buttons (B A Y X)': 'Nintendo のボタン（B A Y X）',
-        'Low latency': '低遅延',
+        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': '低遅延 (NVIDIA Reflex / AMD Anti-Lag 2)',
         'Audio': 'オーディオ',
         'Speakers': 'スピーカー',
         'Automatic (the Windows speaker setup)': '自動（Windowsのスピーカー設定）',
@@ -1194,7 +1266,7 @@ EXTRA_TRANSLATIONS = {
         '5.1 surround': '5.1サラウンド',
         '7.1 surround': '7.1サラウンド',
         'What the games are told the speakers are, which sets the choices in their Audio Output menu (stereo, 5.1, 7.1). Automatic follows the Windows speaker configuration of the default playback device; set it to 5.1 or 7.1 when the games only offer stereo.': 'ゲームに伝えるスピーカー構成です。ゲームのオーディオ出力メニューの選択肢（ステレオ、5.1、7.1）が決まります。自動は既定の再生デバイスのWindowsスピーカー設定に従います。ゲームがステレオしか選べない場合は5.1か7.1にしてください。',
-        'On + boost (NVIDIA: GPU clocks stay up)': 'オン + ブースト（NVIDIA: GPU クロックを高く維持）',
+        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'オン + ブースト（NVIDIA Reflex Boost: GPU クロックを高く維持）',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.':
         'GeForce では NVIDIA Reflex、Radeon では AMD Anti-Lag 2（新しいドライバーが必要）。GPU が次のフレームの準備を終えるまでゲームはコントローラーの読み取りを待つので、入力がより早く画面に反映されます。GPU がボトルネックのときに最も効果があります。オンのときは FPS カウンターに表示されます。',
         "PlayStation buttons (the game's own)": 'PlayStation のボタン（ゲーム本来）',
@@ -1255,8 +1327,31 @@ EXTRA_TRANSLATIONS = {
         'Reset every setting to its default?': 'すべての設定を初期値に戻しますか？',
         'All settings are back to their defaults.': 'すべての設定を初期値に戻しました。',
         'Puts every display, controls, cheats, game and advanced option back to its default. The game folders, the saves folder, the console and launcher languages, the player name and the cover art stay as they are. Your saves are not touched.': '画面、操作、チート、ゲーム、詳細のすべてのオプションを初期値に戻します。ゲームフォルダー、セーブフォルダー、本体と起動ツールの言語、プレイヤー名、カバー画像はそのまま残ります。セーブデータには触れません。',
+        'HDR (experimental)': 'HDR（試験的）',
+        'HDR tone mapping': 'HDR トーンマッピング',
+        'SDR + highlights': 'SDR + ハイライト',
+        'Game curve extended': 'ゲームのカーブを延長',
+        'RenoDX tone mapping': 'RenoDX トーンマッピング',
+        "How the brighter highlights of the games' own scenes (see HDR above) are made. SDR + highlights: the game's SDR picture as it is; only what is brighter than a knee gets the scene's own brightness. Game curve extended: the game's own film curve up to its turning point, then straight on into HDR. RenoDX tone mapping: the RenoDX tone mapper with its own picture settings. It can also be changed while playing (in-game menu, Insert key, HDR section); the game starts with the choice made here.": 'ゲームのシーン自体のより明るいハイライト（上の HDR を参照）の作り方です。SDR + ハイライト：ゲームの SDR 映像をそのまま使い、ニーより明るい部分だけがシーン本来の明るさになります。ゲームのカーブを延長：ゲーム自体のフィルミックカーブを変曲点まで使い、その先はまっすぐ HDR へ延ばします。RenoDX トーンマッピング：独自の画質設定を持つ RenoDX のトーンマッパーです。プレイ中にも変更できます（ゲーム内メニュー、Insert キー、HDR の項目）。ゲームはここで選んだ設定で起動します。',
+        '{} shader files were not saved; they are built again when needed.': 'シェーダーファイル {} 個が保存されませんでした。必要なときに再度作成されます。',
+        '{}: prepared; the shaders are still being saved while you play.': '{}: 準備完了。シェーダーはプレイ中も保存されています。',
+        'Saving the prepared shaders before the game ends: {} left': 'ゲーム終了前に準備したシェーダーを保存しています: 残り {}',
     },
     'es': {
+        'Auto (as Windows reports)':
+        'Automático (según Windows)',
+        'HDR':
+        'HDR',
+        'Peak brightness (nits)':
+        'Brillo máximo (nits)',
+        'Paper white (nits)':
+        'Blanco de papel (nits)',
+        "HDR10 output on an HDR display (turn on 'Use HDR' in the Windows display settings first; without it the game starts in SDR). The games also get the brighter highlights of their own scenes with a render resolution and DLSS, FSR 4, XeSS or TAA on a GeForce; otherwise the game's picture is shown in HDR10 at the paper white below.":
+        'Salida HDR10 en una pantalla HDR (activa antes «Usar HDR» en la configuración de pantalla de Windows; si no, el juego empieza en SDR). Los juegos también obtienen las luces más brillantes de sus propias escenas con una resolución de renderizado y DLSS, FSR 4, XeSS o TAA en una GeForce; si no, la imagen del juego se muestra en HDR10 con el blanco de papel de abajo.',
+        "The brightest highlights: set it to your display's peak brightness.":
+        'Las luces más brillantes: ajústalo al brillo máximo de tu pantalla.',
+        'The brightness of white in the game, the HUD and the menus. 203 is the HDR reference; raise it in a bright room.':
+        'El brillo del blanco en el juego, el HUD y los menús. 203 es la referencia HDR; súbelo en una habitación luminosa.',
         '{} of {} earned · {}%': '{} de {} conseguidos · {}%',
         'Version {}': 'Versión {}',
         "what's new": 'novedades',
@@ -1287,6 +1382,10 @@ EXTRA_TRANSLATIONS = {
         'The folder of this game': 'La carpeta de este juego',
         'Empty: the collection folder.': 'Vacío: la carpeta de la colección.',
         'Skip intro logos': 'Saltar los logotipos iniciales',
+        'Portable: keep the launcher settings in this folder': 'Portátil: guardar los ajustes del launcher en esta carpeta',
+        "The launcher's own settings are kept in launcher_settings.json next to the launcher instead of your Windows user profile (%APPDATA%), so the folder can be moved or copied to another PC with them. Saves and shaders are kept here already, unless you chose another Saves folder above.": 'Los ajustes del launcher se guardan en launcher_settings.json junto al launcher en lugar de en tu perfil de usuario de Windows (%APPDATA%), así la carpeta se puede mover o copiar a otro PC con ellos. Las partidas y los shaders ya se guardan aquí, salvo que hayas elegido otra carpeta de partidas arriba.',
+        'Could not move the launcher settings: {}': 'No se pudieron mover los ajustes del launcher: {}',
+        'Collection menu': 'Menú de la colección',
         'Starts at the title screen without the Sony, Naughty Dog and Bluepoint logos and their music (they cannot be skipped with a button). All three games.':
         'Empieza en la pantalla de título sin los logotipos de Sony, Naughty Dog y Bluepoint ni su música (no se pueden saltar con un botón). En los tres juegos.',
         'Unlock all chapters': 'Desbloquear todos los capítulos',
@@ -1501,7 +1600,7 @@ EXTRA_TRANSLATIONS = {
         'Keyboard and mouse keys': 'Teclas de teclado y ratón',
         'Xbox buttons': 'Botones de Xbox',
         'Nintendo buttons (B A Y X)': 'Botones de Nintendo (B A Y X)',
-        'Low latency': 'Baja latencia',
+        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': 'Baja latencia (NVIDIA Reflex / AMD Anti-Lag 2)',
         'Audio': 'Audio',
         'Speakers': 'Altavoces',
         'Automatic (the Windows speaker setup)': 'Automático (configuración de altavoces de Windows)',
@@ -1509,7 +1608,7 @@ EXTRA_TRANSLATIONS = {
         '5.1 surround': 'Envolvente 5.1',
         '7.1 surround': 'Envolvente 7.1',
         'What the games are told the speakers are, which sets the choices in their Audio Output menu (stereo, 5.1, 7.1). Automatic follows the Windows speaker configuration of the default playback device; set it to 5.1 or 7.1 when the games only offer stereo.': 'Lo que se indica a los juegos sobre los altavoces, que define las opciones de su menú Salida de audio (estéreo, 5.1, 7.1). Automático sigue la configuración de altavoces de Windows del dispositivo de reproducción predeterminado; elige 5.1 o 7.1 si los juegos solo ofrecen estéreo.',
-        'On + boost (NVIDIA: GPU clocks stay up)': 'Activado + boost (NVIDIA: los relojes de la GPU se mantienen altos)',
+        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'Activado + boost (NVIDIA Reflex Boost: los relojes de la GPU se mantienen altos)',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.':
         'NVIDIA Reflex en tarjetas GeForce, AMD Anti-Lag 2 en tarjetas Radeon (con un controlador reciente). El juego espera a leer el mando hasta que la GPU está lista para el siguiente cuadro, así lo que pulsas se ve antes. Ayuda más cuando la GPU es el límite; el contador de FPS lo muestra cuando está activado.',
         "PlayStation buttons (the game's own)": 'Botones de PlayStation (originales del juego)',
@@ -1570,8 +1669,31 @@ EXTRA_TRANSLATIONS = {
         'Reset every setting to its default?': '¿Restablecer todos los ajustes a sus valores predeterminados?',
         'All settings are back to their defaults.': 'Todos los ajustes han vuelto a sus valores predeterminados.',
         'Puts every display, controls, cheats, game and advanced option back to its default. The game folders, the saves folder, the console and launcher languages, the player name and the cover art stay as they are. Your saves are not touched.': 'Devuelve a su valor predeterminado todas las opciones de pantalla, controles, trucos, juego y avanzadas. Las carpetas de los juegos, la carpeta de partidas, los idiomas de la consola y del launcher, el nombre del jugador y las portadas se mantienen. Tus partidas guardadas no se tocan.',
+        'HDR (experimental)': 'HDR (experimental)',
+        'HDR tone mapping': 'Mapeo de tonos HDR',
+        'SDR + highlights': 'SDR + luces altas',
+        'Game curve extended': 'Curva del juego extendida',
+        'RenoDX tone mapping': 'Mapeo de tonos RenoDX',
+        "How the brighter highlights of the games' own scenes (see HDR above) are made. SDR + highlights: the game's SDR picture as it is; only what is brighter than a knee gets the scene's own brightness. Game curve extended: the game's own film curve up to its turning point, then straight on into HDR. RenoDX tone mapping: the RenoDX tone mapper with its own picture settings. It can also be changed while playing (in-game menu, Insert key, HDR section); the game starts with the choice made here.": 'Cómo se crean las luces más brillantes de las propias escenas de los juegos (véase HDR arriba). SDR + luces altas: la imagen SDR del juego tal cual; solo lo que es más brillante que un codo recibe el brillo propio de la escena. Curva del juego extendida: la curva fílmica del juego hasta su punto de inflexión y, desde ahí, recta hacia el HDR. Mapeo de tonos RenoDX: el mapeador de tonos RenoDX con sus propios ajustes de imagen. También se puede cambiar mientras juegas (menú del juego, tecla Insert, sección HDR); el juego empieza con lo elegido aquí.',
+        '{} shader files were not saved; they are built again when needed.': '{} archivos de shaders no se guardaron; se vuelven a crear cuando hacen falta.',
+        '{}: prepared; the shaders are still being saved while you play.': '{}: preparado; los shaders se siguen guardando mientras juegas.',
+        'Saving the prepared shaders before the game ends: {} left': 'Guardando los shaders preparados antes de que termine el juego: quedan {}',
     },
     'pt': {
+        'Auto (as Windows reports)':
+        'Automático (conforme o Windows)',
+        'HDR':
+        'HDR',
+        'Peak brightness (nits)':
+        'Brilho máximo (nits)',
+        'Paper white (nits)':
+        'Branco de papel (nits)',
+        "HDR10 output on an HDR display (turn on 'Use HDR' in the Windows display settings first; without it the game starts in SDR). The games also get the brighter highlights of their own scenes with a render resolution and DLSS, FSR 4, XeSS or TAA on a GeForce; otherwise the game's picture is shown in HDR10 at the paper white below.":
+        'Saída HDR10 em uma tela HDR (ative antes "Usar HDR" nas configurações de vídeo do Windows; sem isso o jogo começa em SDR). Os jogos também ganham os realces mais brilhantes das próprias cenas com uma resolução de renderização e DLSS, FSR 4, XeSS ou TAA em uma GeForce; caso contrário, a imagem do jogo é mostrada em HDR10 com o branco de papel abaixo.',
+        "The brightest highlights: set it to your display's peak brightness.":
+        'Os realces mais brilhantes: ajuste para o brilho máximo da sua tela.',
+        'The brightness of white in the game, the HUD and the menus. 203 is the HDR reference; raise it in a bright room.':
+        'O brilho do branco no jogo, no HUD e nos menus. 203 é a referência HDR; aumente em um ambiente claro.',
         '{} of {} earned · {}%': '{} de {} conquistados · {}%',
         'Version {}': 'Versão {}',
         "what's new": 'novidades',
@@ -1602,6 +1724,10 @@ EXTRA_TRANSLATIONS = {
         'The folder of this game': 'A pasta deste jogo',
         'Empty: the collection folder.': 'Vazio: a pasta da coleção.',
         'Skip intro logos': 'Pular logotipos iniciais',
+        'Portable: keep the launcher settings in this folder': 'Portátil: manter as configurações do launcher nesta pasta',
+        "The launcher's own settings are kept in launcher_settings.json next to the launcher instead of your Windows user profile (%APPDATA%), so the folder can be moved or copied to another PC with them. Saves and shaders are kept here already, unless you chose another Saves folder above.": 'As configurações do launcher ficam em launcher_settings.json ao lado do launcher em vez do seu perfil de usuário do Windows (%APPDATA%), assim a pasta pode ser movida ou copiada para outro PC com elas. Saves e shaders já ficam aqui, a menos que você tenha escolhido outra pasta de saves acima.',
+        'Could not move the launcher settings: {}': 'Não foi possível mover as configurações do launcher: {}',
+        'Collection menu': 'Menu da coletânea',
         'Starts at the title screen without the Sony, Naughty Dog and Bluepoint logos and their music (they cannot be skipped with a button). All three games.':
         'Começa na tela de título sem os logotipos da Sony, Naughty Dog e Bluepoint e sua música (eles não podem ser pulados com um botão). Nos três jogos.',
         'Unlock all chapters': 'Desbloquear todos os capítulos',
@@ -1817,7 +1943,7 @@ EXTRA_TRANSLATIONS = {
         'Keyboard and mouse keys': 'Teclas de teclado e mouse',
         'Xbox buttons': 'Botões de Xbox',
         'Nintendo buttons (B A Y X)': 'Botões de Nintendo (B A Y X)',
-        'Low latency': 'Baixa latência',
+        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': 'Baixa latência (NVIDIA Reflex / AMD Anti-Lag 2)',
         'Audio': 'Áudio',
         'Speakers': 'Alto-falantes',
         'Automatic (the Windows speaker setup)': 'Automático (configuração de alto-falantes do Windows)',
@@ -1825,7 +1951,7 @@ EXTRA_TRANSLATIONS = {
         '5.1 surround': 'Surround 5.1',
         '7.1 surround': 'Surround 7.1',
         'What the games are told the speakers are, which sets the choices in their Audio Output menu (stereo, 5.1, 7.1). Automatic follows the Windows speaker configuration of the default playback device; set it to 5.1 or 7.1 when the games only offer stereo.': 'O que é informado aos jogos sobre os alto-falantes, que define as opções do menu Saída de áudio deles (estéreo, 5.1, 7.1). Automático segue a configuração de alto-falantes do Windows do dispositivo de reprodução padrão; escolha 5.1 ou 7.1 quando os jogos só oferecem estéreo.',
-        'On + boost (NVIDIA: GPU clocks stay up)': 'Ativado + boost (NVIDIA: os clocks da GPU ficam altos)',
+        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'Ativado + boost (NVIDIA Reflex Boost: os clocks da GPU ficam altos)',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.':
         'NVIDIA Reflex em placas GeForce, AMD Anti-Lag 2 em placas Radeon (com um driver recente). O jogo espera para ler o controle até a GPU estar pronta para o próximo quadro, então o que você aperta aparece antes. Ajuda mais quando a GPU é o limite; o contador de FPS mostra quando está ativado.',
         "PlayStation buttons (the game's own)": 'Botões de PlayStation (originais do jogo)',
@@ -1886,8 +2012,31 @@ EXTRA_TRANSLATIONS = {
         'Reset every setting to its default?': 'Redefinir todas as configurações para o padrão?',
         'All settings are back to their defaults.': 'Todas as configurações voltaram ao padrão.',
         'Puts every display, controls, cheats, game and advanced option back to its default. The game folders, the saves folder, the console and launcher languages, the player name and the cover art stay as they are. Your saves are not touched.': 'Volta ao padrão todas as opções de tela, controles, trapaças, jogo e avançadas. As pastas dos jogos, a pasta de jogos salvos, os idiomas do console e do launcher, o nome do jogador e as capas continuam como estão. Seus jogos salvos não são alterados.',
+        'HDR (experimental)': 'HDR (experimental)',
+        'HDR tone mapping': 'Mapeamento de tons HDR',
+        'SDR + highlights': 'SDR + realces',
+        'Game curve extended': 'Curva do jogo estendida',
+        'RenoDX tone mapping': 'Mapeamento de tons RenoDX',
+        "How the brighter highlights of the games' own scenes (see HDR above) are made. SDR + highlights: the game's SDR picture as it is; only what is brighter than a knee gets the scene's own brightness. Game curve extended: the game's own film curve up to its turning point, then straight on into HDR. RenoDX tone mapping: the RenoDX tone mapper with its own picture settings. It can also be changed while playing (in-game menu, Insert key, HDR section); the game starts with the choice made here.": 'Como são criados os realces mais brilhantes das próprias cenas dos jogos (veja HDR acima). SDR + realces: a imagem SDR do jogo como ela é; só o que é mais brilhante que um joelho recebe o brilho próprio da cena. Curva do jogo estendida: a curva fílmica do próprio jogo até o seu ponto de inflexão e, a partir daí, reta até o HDR. Mapeamento de tons RenoDX: o mapeador de tons RenoDX com seus próprios ajustes de imagem. Também pode ser alterado durante o jogo (menu do jogo, tecla Insert, seção HDR); o jogo começa com a escolha feita aqui.',
+        '{} shader files were not saved; they are built again when needed.': '{} arquivos de shaders não foram salvos; eles são criados de novo quando necessário.',
+        '{}: prepared; the shaders are still being saved while you play.': '{}: preparado; os shaders ainda estão sendo salvos enquanto você joga.',
+        'Saving the prepared shaders before the game ends: {} left': 'Salvando os shaders preparados antes de o jogo fechar: faltam {}',
     },
     'fr': {
+        'Auto (as Windows reports)':
+        'Auto (valeur indiquée par Windows)',
+        'HDR':
+        'HDR',
+        'Peak brightness (nits)':
+        'Luminosité maximale (nits)',
+        'Paper white (nits)':
+        'Blanc papier (nits)',
+        "HDR10 output on an HDR display (turn on 'Use HDR' in the Windows display settings first; without it the game starts in SDR). The games also get the brighter highlights of their own scenes with a render resolution and DLSS, FSR 4, XeSS or TAA on a GeForce; otherwise the game's picture is shown in HDR10 at the paper white below.":
+        "Sortie HDR10 sur un écran HDR (activez d'abord « Utiliser le HDR » dans les paramètres d'affichage de Windows ; sinon le jeu démarre en SDR). Les jeux obtiennent aussi les hautes lumières plus vives de leurs propres scènes avec une résolution de rendu et DLSS, FSR 4, XeSS ou TAA sur une GeForce ; sinon l'image du jeu est affichée en HDR10 au blanc papier ci-dessous.",
+        "The brightest highlights: set it to your display's peak brightness.":
+        'Les hautes lumières les plus vives : réglez-la sur la luminosité maximale de votre écran.',
+        'The brightness of white in the game, the HUD and the menus. 203 is the HDR reference; raise it in a bright room.':
+        'La luminosité du blanc dans le jeu, le HUD et les menus. 203 est la référence HDR ; augmentez-la dans une pièce claire.',
         '{} of {} earned · {}%': '{} sur {} obtenus · {} %',
         'Version {}': 'Version {}',
         "what's new": 'nouveautés',
@@ -1918,6 +2067,10 @@ EXTRA_TRANSLATIONS = {
         'The folder of this game': 'Le dossier de ce jeu',
         'Empty: the collection folder.': 'Vide : le dossier de la collection.',
         'Skip intro logos': 'Passer les logos d’introduction',
+        'Portable: keep the launcher settings in this folder': 'Portable : garder les réglages du lanceur dans ce dossier',
+        "The launcher's own settings are kept in launcher_settings.json next to the launcher instead of your Windows user profile (%APPDATA%), so the folder can be moved or copied to another PC with them. Saves and shaders are kept here already, unless you chose another Saves folder above.": 'Les réglages du lanceur sont enregistrés dans launcher_settings.json à côté du lanceur au lieu de votre profil utilisateur Windows (%APPDATA%) : le dossier peut ainsi être déplacé ou copié sur un autre PC avec eux. Les sauvegardes et les shaders sont déjà ici, sauf si vous avez choisi un autre dossier de sauvegardes plus haut.',
+        'Could not move the launcher settings: {}': 'Impossible de déplacer les réglages du lanceur : {}',
+        'Collection menu': 'Menu de la collection',
         'Starts at the title screen without the Sony, Naughty Dog and Bluepoint logos and their music (they cannot be skipped with a button). All three games.':
         'Démarre à l’écran titre sans les logos Sony, Naughty Dog et Bluepoint ni leur musique (ils ne peuvent pas être passés avec un bouton). Pour les trois jeux.',
         'Unlock all chapters': 'Débloquer tous les chapitres',
@@ -2134,7 +2287,7 @@ EXTRA_TRANSLATIONS = {
         'Keyboard and mouse keys': 'Touches du clavier et de la souris',
         'Xbox buttons': 'Boutons Xbox',
         'Nintendo buttons (B A Y X)': 'Boutons Nintendo (B A Y X)',
-        'Low latency': 'Faible latence',
+        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': 'Faible latence (NVIDIA Reflex / AMD Anti-Lag 2)',
         'Audio': 'Audio',
         'Speakers': 'Haut-parleurs',
         'Automatic (the Windows speaker setup)': 'Automatique (configuration des haut-parleurs de Windows)',
@@ -2142,7 +2295,7 @@ EXTRA_TRANSLATIONS = {
         '5.1 surround': 'Surround 5.1',
         '7.1 surround': 'Surround 7.1',
         'What the games are told the speakers are, which sets the choices in their Audio Output menu (stereo, 5.1, 7.1). Automatic follows the Windows speaker configuration of the default playback device; set it to 5.1 or 7.1 when the games only offer stereo.': 'Ce qui est indiqué aux jeux sur les haut-parleurs, ce qui fixe les choix de leur menu Sortie audio (stéréo, 5.1, 7.1). Automatique suit la configuration des haut-parleurs de Windows du périphérique de lecture par défaut ; choisis 5.1 ou 7.1 si les jeux ne proposent que la stéréo.',
-        'On + boost (NVIDIA: GPU clocks stay up)': 'Activé + boost (NVIDIA : les fréquences du GPU restent hautes)',
+        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'Activé + boost (NVIDIA Reflex Boost : les fréquences du GPU restent hautes)',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.':
         'NVIDIA Reflex sur les cartes GeForce, AMD Anti-Lag 2 sur les cartes Radeon (avec un pilote récent). Le jeu attend que le GPU soit prêt pour l’image suivante avant de lire la manette : ce que vous appuyez s’affiche plus tôt. Cela aide surtout quand le GPU est la limite ; le compteur de FPS l’indique quand il est activé.',
         "PlayStation buttons (the game's own)": 'Boutons PlayStation (d’origine)',
@@ -2203,11 +2356,22 @@ EXTRA_TRANSLATIONS = {
         'Reset every setting to its default?': 'Réinitialiser tous les paramètres à leur valeur par défaut ?',
         'All settings are back to their defaults.': 'Tous les paramètres sont revenus à leur valeur par défaut.',
         'Puts every display, controls, cheats, game and advanced option back to its default. The game folders, the saves folder, the console and launcher languages, the player name and the cover art stay as they are. Your saves are not touched.': "Remet à leur valeur par défaut toutes les options d'affichage, de commandes, de triches, de jeu et avancées. Les dossiers des jeux, le dossier des sauvegardes, les langues de la console et du launcher, le nom du joueur et les jaquettes restent tels quels. Vos sauvegardes ne sont pas touchées.",
+        'HDR (experimental)': 'HDR (expérimental)',
+        'HDR tone mapping': 'Mappage tonal HDR',
+        'SDR + highlights': 'SDR + hautes lumières',
+        'Game curve extended': 'Courbe du jeu prolongée',
+        'RenoDX tone mapping': 'Mappage tonal RenoDX',
+        "How the brighter highlights of the games' own scenes (see HDR above) are made. SDR + highlights: the game's SDR picture as it is; only what is brighter than a knee gets the scene's own brightness. Game curve extended: the game's own film curve up to its turning point, then straight on into HDR. RenoDX tone mapping: the RenoDX tone mapper with its own picture settings. It can also be changed while playing (in-game menu, Insert key, HDR section); the game starts with the choice made here.": "Comment sont créées les hautes lumières plus vives des scènes des jeux (voir HDR ci-dessus). SDR + hautes lumières : l'image SDR du jeu telle quelle ; seul ce qui est plus lumineux qu'un coude reçoit la luminosité propre de la scène. Courbe du jeu prolongée : la courbe filmique du jeu jusqu'à son point d'inflexion, puis tout droit vers le HDR. Mappage tonal RenoDX : le mappeur tonal RenoDX avec ses propres réglages d'image. Modifiable aussi en jouant (menu en jeu, touche Inser, section HDR) ; le jeu démarre avec le choix fait ici.",
+        '{} shader files were not saved; they are built again when needed.': "{} fichiers de shaders n'ont pas été enregistrés ; ils sont recréés au besoin.",
+        '{}: prepared; the shaders are still being saved while you play.': '{} : préparé ; les shaders sont encore enregistrés pendant que vous jouez.',
+        'Saving the prepared shaders before the game ends: {} left': 'Enregistrement des shaders préparés avant la fermeture du jeu : encore {}',
     },
     # Russian (EU-Russian CUSA02344 players): poncho-ajmv's translation from the upstream port (PR #713)
     # where the English text is the same as ours, the rest translated for this port; the shared
     # launcher's Russian (bbport_lang) fills in the Steam texts. Not checked by native speakers yet.
     'ru': {
+        'Auto (as Windows reports)':
+        'Авто (по данным Windows)',
         # from PR #713 (poncho-ajmv)
         '\n— the game exited (code {}) —\n': '\n— игра завершилась (код {}) —\n',
         '144 FPS (experimental)': '144 кадра/с (экспериментально)',
@@ -2516,7 +2680,7 @@ EXTRA_TRANSLATIONS = {
         'In the background the game starts at once but stutters until it is done.': 'В фоне игра запускается сразу, но подтормаживает, пока подготовка не закончится.',
         'In the background while playing': 'В фоне во время игры',
         'Keep the controller working in the background': 'Геймпад работает и в фоне',
-        'Low latency': 'Низкая задержка',
+        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': 'Низкая задержка (NVIDIA Reflex / AMD Anti-Lag 2)',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.': 'NVIDIA Reflex на картах GeForce, AMD Anti-Lag 2 на картах Radeon (с недавним драйвером). Игра читает геймпад, только когда видеокарта готова к следующему кадру, поэтому нажатия видны быстрее. Больше всего помогает, когда упор в видеокарту; счётчик FPS показывает, что функция включена.',
         'Native (the window, or the screen in fullscreen)': 'Родное (окно или экран в полноэкранном режиме)',
         'Nintendo buttons (B A Y X)': 'Кнопки Nintendo (B A Y X)',
@@ -2527,7 +2691,7 @@ EXTRA_TRANSLATIONS = {
         'Off only while aiming': 'Выключено только при прицеливании',
         'Official releases': 'Официальные выпуски',
         "On (the games' own)": 'Включено (как в играх)',
-        'On + boost (NVIDIA: GPU clocks stay up)': 'Включено + ускорение (NVIDIA: частоты видеокарты не снижаются)',
+        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'Включено + ускорение (NVIDIA Reflex Boost: частоты видеокарты не снижаются)',
         'On a screen or window wider than 16:9 (21:9, 32:9) gameplay shows more at the sides and fills it. Menus, loading screens and cutscene videos stay 16:9; the in-game HUD is stretched for now. Always fill never switches to 16:9 (if the switching misfires for you): menus, loading screens and videos are then stretched.': 'На экране или в окне шире 16:9 (21:9, 32:9) игровой процесс показывает больше по бокам и заполняет его. Меню, экраны загрузки и видеоролики остаются 16:9; игровой интерфейс пока растянут. «Всегда заполнять» никогда не переключается на 16:9 (если переключение у вас срабатывает неверно): тогда меню, экраны загрузки и видео растягиваются.',
         'Original picture': 'Исходная картинка',
         "Other regions' releases of a known game version. The first start then reads all the game files (about 60 GB) once to find the shaders. This can take a very long time: leave it running, a progress bar shows how far it is.": 'Издания других регионов известной версии игры. Тогда первый запуск один раз прочитает все файлы игры (около 60 ГБ), чтобы найти шейдеры. Это может занять очень много времени: не прерывайте его, полоса прогресса показывает, сколько осталось.',
@@ -2558,6 +2722,10 @@ EXTRA_TRANSLATIONS = {
         'Shows at most this many frames per second, generated frames included. It only lowers the rate: a limit at or above what the frame rate (and frame generation) give changes nothing. Lower it for a steadier picture on a slower PC or to save power.': 'Показывает не больше этого числа кадров в секунду, включая сгенерированные. Он только снижает частоту: предел на уровне или выше того, что дают частота кадров (и генерация кадров), ничего не меняет. Понизьте его для более ровной картинки на медленном ПК или для экономии энергии.',
         'Shows more of the scene in every direction, also when aiming and in cutscenes.': 'Показывает больше сцены во все стороны, также при прицеливании и в роликах.',
         'Skip intro logos': 'Пропускать логотипы при запуске',
+        'Portable: keep the launcher settings in this folder': 'Портативный режим: хранить настройки лаунчера в этой папке',
+        "The launcher's own settings are kept in launcher_settings.json next to the launcher instead of your Windows user profile (%APPDATA%), so the folder can be moved or copied to another PC with them. Saves and shaders are kept here already, unless you chose another Saves folder above.": 'Настройки лаунчера хранятся в launcher_settings.json рядом с лаунчером, а не в профиле пользователя Windows (%APPDATA%), поэтому папку можно перенести или скопировать на другой ПК вместе с ними. Сохранения и шейдеры и так хранятся здесь, если выше не выбрана другая папка сохранений.',
+        'Could not move the launcher settings: {}': 'Не удалось перенести настройки лаунчера: {}',
+        'Collection menu': 'Меню сборника',
         "Skip the friends' stats notice": 'Пропускать сообщение о статистике друзей',
         'Sleep (saves CPU)': 'Сон (экономит процессор)',
         'Speed': 'Скорость',
@@ -2599,6 +2767,21 @@ EXTRA_TRANSLATIONS = {
         'No Reload': 'Без перезарядки',
         'One-Hit Kills': 'Убийство с одного удара',
         'Infinite Grenades': 'Бесконечные гранаты',
+        'HDR': 'HDR',
+        'Peak brightness (nits)': 'Пиковая яркость (нит)',
+        'Paper white (nits)': 'Опорный белый (нит)',
+        "HDR10 output on an HDR display (turn on 'Use HDR' in the Windows display settings first; without it the game starts in SDR). The games also get the brighter highlights of their own scenes with a render resolution and DLSS, FSR 4, XeSS or TAA on a GeForce; otherwise the game's picture is shown in HDR10 at the paper white below.": 'Вывод HDR10 на HDR-дисплей (сначала включите «Использовать HDR» в параметрах дисплея Windows; иначе игра запустится в SDR). С разрешением рендеринга и DLSS, FSR 4, XeSS или TAA на GeForce игры получают также более яркие блики собственных сцен; иначе картинка игры показывается в HDR10 с опорным белым, заданным ниже.',
+        "The brightest highlights: set it to your display's peak brightness.": 'Самые яркие блики: укажите пиковую яркость вашего дисплея.',
+        'The brightness of white in the game, the HUD and the menus. 203 is the HDR reference; raise it in a bright room.': 'Яркость белого в игре, интерфейсе и меню. 203 — эталон HDR; в светлой комнате увеличьте.',
+        'HDR (experimental)': 'HDR (экспериментально)',
+        'HDR tone mapping': 'Тональное отображение HDR',
+        'SDR + highlights': 'SDR + блики',
+        'Game curve extended': 'Продлённая кривая игры',
+        'RenoDX tone mapping': 'Тональное отображение RenoDX',
+        "How the brighter highlights of the games' own scenes (see HDR above) are made. SDR + highlights: the game's SDR picture as it is; only what is brighter than a knee gets the scene's own brightness. Game curve extended: the game's own film curve up to its turning point, then straight on into HDR. RenoDX tone mapping: the RenoDX tone mapper with its own picture settings. It can also be changed while playing (in-game menu, Insert key, HDR section); the game starts with the choice made here.": 'Как создаются более яркие блики собственных сцен игр (см. HDR выше). SDR + блики: SDR-картинка игры как есть; только то, что ярче точки перегиба, получает собственную яркость сцены. Продлённая кривая игры: собственная кинокривая игры до точки поворота, дальше по прямой в HDR. Тональное отображение RenoDX: тональный преобразователь RenoDX со своими настройками изображения. Можно менять и во время игры (игровое меню, клавиша Insert, раздел HDR); игра запускается с выбранным здесь вариантом.',
+        '{} shader files were not saved; they are built again when needed.': '{} файлов шейдеров не сохранено; при необходимости они будут созданы заново.',
+        '{}: prepared; the shaders are still being saved while you play.': '{}: подготовлено; шейдеры ещё сохраняются во время игры.',
+        'Saving the prepared shaders before the game ends: {} left': 'Сохранение подготовленных шейдеров перед закрытием игры: осталось {}',
     },
 }
 

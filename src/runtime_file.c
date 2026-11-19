@@ -390,7 +390,8 @@ static int commit_file(const File *f) {
 #endif
     return 0;
 }
-/* BB_SKIP_INTRO=1: the logo movie the three Uncharted games play at boot (Sony, Naughty Dog and
+/* BB_SKIP_INTRO=1 (the fallback: probe.c movie_start_called keeps the games from asking for the movie at all,
+   when it finds the movie manager): the logo movie the three Uncharted games play at boot (Sony, Naughty Dog and
    Bluepoint: shareddata/movies/ps4/sce-ndi-logos.bsf, a raw H.264 stream of 689 frames, black
    for its first 49) opens as a stand-in that keeps only those 49 black pictures, padded to the
    original size. The logos cannot be skipped with a button. Reported missing, opened empty or
@@ -408,6 +409,15 @@ static int skip_intro_file(const char *guest,const char *file) {
     return skip_intro_enabled() && name && !strcmp(name+1,file);
 }
 static int skip_intro_movie(const char *guest) { return skip_intro_file(guest,"sce-ndi-logos.bsf"); }
+/* Movie streams (.bsf) opened so far: the ultrawide switch (vk_rasterizer.cpp TakeSceneFrame) takes an
+   open as a movie about to start (its first picture follows a few frames later). */
+volatile int runtime_movie_opens;
+static void note_movie_open(const char *guest) {
+    const size_t n=strlen(guest);
+    if (n<4 || strcmp(guest+n-4,".bsf")) return;
+    __atomic_add_fetch(&runtime_movie_opens,1,__ATOMIC_RELEASE);
+    printf("Runtime: movie stream opened: %s\n",guest);
+}
 /* All operations return >=0 or -(host errno); wrappers adapt the convention. */
 static int64_t do_open(const char *guest,int flags,int mode) {
     if (game_path(guest) && (flags & (3|0x8|0x400|0x800))) return -EROFS;
@@ -419,6 +429,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     char path[1024];
     int e=translate(guest,path,sizeof(path));
     if (e) return -e;
+    note_movie_open(guest);
     /* bbport (variant list prototype, BB_OPEN_LOG=1): when each game file is opened (wall-clock ms, as the
        compile log's), to measure how far ahead of their shaders' first use the level paks arrive. */
     static int open_log=-1;
@@ -609,6 +620,18 @@ static void touch_for_write(void *buffer,uint64_t size) {
  * complete loses data (U2's script module: 16384 of 392775 bytes, issue #101; streamed level
  * data). Files are read until the request is done or the file ends, touching the rest again.
  * offset -1: at the file position. */
+extern const volatile uint64_t *runtime_game_frame_count;
+/* BB_READ_LOG=1 (diagnosis): reads of 64 KiB or more with their guest address and the game frame */
+static void log_read(const void *buffer,uint64_t size,ssize_t n) {
+    static int on=-1;
+    if (on<0) { const char *e=getenv("BB_READ_LOG"); on=e && e[0]=='1'; }
+    if (!on || size<65536) return;
+    const volatile uint64_t *f=runtime_game_frame_count;
+    printf("File read: %#llx +%#llx (%lld) frame %llu\n",(unsigned long long)(uintptr_t)buffer,(unsigned long long)size,
+           (long long)n,f ? (unsigned long long)*f : 0ull);
+}
+static ssize_t read_full_inner(int h,void *buffer,uint64_t size,int64_t offset);
+void bbgpu_note_streamed(uint64_t addr,uint64_t size); /* gpu/shim/bbgpu.cpp: upload ahead to the GPU */
 #ifndef _WIN32
 /* Linux: the kernel never raises the guest-page fault for a read() into a protected page, it
  * returns EFAULT or stops short, so the retries below could still end with part of the data
@@ -616,7 +639,7 @@ static void touch_for_write(void *buffer,uint64_t size) {
  * per-thread host buffer and copied in user space: a protected guest page faults in memcpy like
  * any guest write and the handler unprotects it. */
 #define BOUNCE_SIZE (4u<<20)
-static ssize_t read_full(int h,void *buffer,uint64_t size,int64_t offset) {
+static ssize_t read_full_inner(int h,void *buffer,uint64_t size,int64_t offset) {
     static __thread unsigned char *bounce;
     if (!bounce && !(bounce=malloc(BOUNCE_SIZE))) return -1;
     unsigned char *at=buffer;
@@ -633,8 +656,16 @@ static ssize_t read_full(int h,void *buffer,uint64_t size,int64_t offset) {
     }
     return (ssize_t)done;
 }
-#else
+#endif
 static ssize_t read_full(int h,void *buffer,uint64_t size,int64_t offset) {
+    const ssize_t n=read_full_inner(h,buffer,size,offset);
+    log_read(buffer,size,n);
+    /* bulk file data (asset streaming) the GPU may read later: its upload can start now */
+    if (n>=65536) bbgpu_note_streamed((uint64_t)(uintptr_t)buffer,(uint64_t)n);
+    return n;
+}
+#ifdef _WIN32
+static ssize_t read_full_inner(int h,void *buffer,uint64_t size,int64_t offset) {
     unsigned char *at=buffer;
     uint64_t done=0;
     int retries=0;

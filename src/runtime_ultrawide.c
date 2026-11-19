@@ -53,24 +53,13 @@ void runtime_ultrawide_select(int wide) {
     }
 }
 
-/* A writable page within 2 GiB of the code (rel32 from the stubs). */
+/* A writable page within 2 GiB of the code (rel32 from the stubs): from the pool reserved near the
+ * image before the GPU started (`code` is the image). */
+void *runtime_near_image_alloc(size_t size); /* runtime_memory.c */
 static float *alloc_near(uint8_t *code, uint64_t size) {
-#ifdef _WIN32
-    const uintptr_t base = ((uintptr_t)code + size + 0xffff) & ~(uintptr_t)0xffff;
-    for (uintptr_t step = 0; step < (1800ull << 20); step += 1u << 16) {
-        void *p = VirtualAlloc((void *)(base + step), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (p) return (float *)p;
-        if ((uintptr_t)code > step + (2u << 20)) {
-            p = VirtualAlloc((void *)((((uintptr_t)code - step) & ~(uintptr_t)0xffff) - 0x10000), 4096,
-                             MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            if (p) return (float *)p;
-        }
-    }
-#else
     (void)code;
     (void)size;
-#endif
-    return NULL;
+    return (float *)runtime_near_image_alloc(4096);
 }
 
 typedef struct {
@@ -204,6 +193,129 @@ static int output_size(unsigned *w, unsigned *h) {
 static int render_resolution(const uint8_t *code, uint64_t size, uint64_t image_end, unsigned *width,
                              unsigned *height);
 
+/* U1's ordinary camera constructor (US 1.02: 0x2cb3e0) creates a right-handed
+ * basis; its reflection constructor (0x2cb590) reflects all three vectors and
+ * therefore reverses that handedness. Preserve square, positive-handed cameras
+ * (including the non-90-degree flashlight), but still widen mirrored views.
+ * Finite negative determinants identify reflected views. Zero/non-finite bases
+ * retain the old zoom~=1 cube-face guard rather than changing unknown cameras.
+ * The three basis vectors precede inverse aspect F by 0x40, 0x30 and 0x20.
+ *
+ * Preserve the complete guest red zone, flags, XMM/YMM registers and MXCSR.
+ * Legacy SSE touches only the saved low 128 bits of XMM0-2. Scratch is below
+ * the red zone; a temporary masked MXCSR prevents malformed camera data from
+ * raising a new floating-point exception while classifying the basis. */
+static uint8_t *emit_u1_camera_guard(uint8_t *c, uint8_t *back, uint8_t base,
+                                     uint32_t field, uint32_t lo_bits, uint32_t hi_bits) {
+#define EMIT(...) do { const uint8_t bytes[] = {__VA_ARGS__}; memcpy(c, bytes, sizeof(bytes)); c += sizeof(bytes); } while (0)
+    uint8_t *aspect_jump[2], *unknown_jump[3], *zoom_jump[2], *negative_jump;
+    EMIT(0x48, 0x8d, 0xa4, 0x24, 0x80, 0xff, 0xff, 0xff, 0x9c); /* lea rsp,[rsp-128]; pushfq */
+    for (int b = 0; b < 2; ++b) {
+        if (base >= 8) *c++ = 0x41;
+        EMIT(0x81, (uint8_t)(0xb8 | (base & 7)));
+        if ((base & 7) == 4) *c++ = 0x24;
+        memcpy(c, &field, 4);
+        memcpy(c + 4, b ? &hi_bits : &lo_bits, 4);
+        c += 8;
+        EMIT(0x0f, b ? 0x87 : 0x82); /* ja/jb apply, rel32 */
+        aspect_jump[b] = c; c += 4;
+    }
+    EMIT(0x48, 0x8d, 0x64, 0x24, 0xc0,       /* lea rsp,[rsp-64] */
+         0x0f, 0x11, 0x04, 0x24,             /* movups [rsp],xmm0 */
+         0x0f, 0x11, 0x4c, 0x24, 0x10,       /* movups [rsp+16],xmm1 */
+         0x0f, 0x11, 0x54, 0x24, 0x20,       /* movups [rsp+32],xmm2 */
+         0x0f, 0xae, 0x5c, 0x24, 0x30,       /* stmxcsr [rsp+48] */
+         0xc7, 0x44, 0x24, 0x34, 0x80, 0x1f, 0, 0, /* masked, round-to-nearest MXCSR */
+         0x0f, 0xae, 0x54, 0x24, 0x34);      /* ldmxcsr [rsp+52] */
+    /* movups xmm(reg),[base+disp32], including r12's SIB byte. */
+#define LOAD_BASIS(reg, offset) do { \
+        const uint32_t disp = field - (offset); \
+        if (base >= 8) *c++ = 0x41; \
+        EMIT(0x0f, 0x10, (uint8_t)(0x80 | ((reg) << 3) | (base & 7))); \
+        if ((base & 7) == 4) *c++ = 0x24; \
+        memcpy(c, &disp, 4); c += 4; \
+    } while (0)
+    LOAD_BASIS(0, 0x40);
+    LOAD_BASIS(1, 0x30);
+    EMIT(0x0f, 0x28, 0xd0,                   /* movaps xmm2,xmm0 */
+         0x0f, 0xc6, 0xc0, 0xc9,             /* shufps xmm0,xmm0,yzx */
+         0x0f, 0xc6, 0xc9, 0xd2,             /* shufps xmm1,xmm1,zxy */
+         0x0f, 0x59, 0xc1);                  /* mulps xmm0,xmm1 */
+    LOAD_BASIS(1, 0x30);
+    EMIT(0x0f, 0xc6, 0xd2, 0xd2,             /* shufps xmm2,xmm2,zxy */
+         0x0f, 0xc6, 0xc9, 0xc9,             /* shufps xmm1,xmm1,yzx */
+         0x0f, 0x59, 0xd1,                   /* mulps xmm2,xmm1 */
+         0x0f, 0x5c, 0xc2);                  /* subps xmm0,xmm2: cross(right,up) */
+    LOAD_BASIS(1, 0x20);
+    EMIT(0x0f, 0x59, 0xc1,                   /* mulps xmm0,xmm1 */
+         0x0f, 0x28, 0xc8,                   /* movaps xmm1,xmm0 */
+         0x0f, 0x12, 0xd0,                   /* movhlps xmm2,xmm0: z to low lane */
+         0x0f, 0xc6, 0xc9, 0x55,             /* y to low lane */
+         0xf3, 0x0f, 0x58, 0xc1,             /* addss xmm0,xmm1 */
+         0xf3, 0x0f, 0x58, 0xc2);            /* addss xmm0,xmm2: determinant */
+    EMIT(0x66, 0x0f, 0x76, 0xd2,             /* pcmpeqd xmm2,xmm2 */
+         0x66, 0x0f, 0x72, 0xd2, 0x01,       /* psrld xmm2,1: clear sign bit */
+         0x0f, 0x28, 0xc8, 0x0f, 0x54, 0xca, /* xmm1 = abs(determinant) */
+         0x66, 0x0f, 0x72, 0xd2, 0x17,
+         0x66, 0x0f, 0x72, 0xf2, 0x17,       /* xmm2 = positive infinity */
+         0x0f, 0x2e, 0xca, 0x0f, 0x8a);      /* ucomiss abs(det),+inf; jp unknown */
+    unknown_jump[0] = c; c += 4;
+    EMIT(0x0f, 0x83);                         /* jae unknown: +/-infinity */
+    unknown_jump[1] = c; c += 4;
+    EMIT(0x0f, 0x57, 0xd2, 0x0f, 0x2e, 0xc2, 0x0f, 0x82); /* det<0: reflected view */
+    negative_jump = c; c += 4;
+    EMIT(0x0f, 0x84);                         /* det==0: unknown basis */
+    unknown_jump[2] = c; c += 4;
+#define RESTORE_SCRATCH() EMIT( \
+         0x0f, 0x10, 0x04, 0x24, \
+         0x0f, 0x10, 0x4c, 0x24, 0x10, \
+         0x0f, 0x10, 0x54, 0x24, 0x20, \
+         0x0f, 0xae, 0x54, 0x24, 0x30, \
+         0x48, 0x8d, 0x64, 0x24, 0x40)
+#define RESTORE_FLAGS() EMIT(0x9d, 0x48, 0x8d, 0xa4, 0x24, 0x80, 0, 0, 0)
+    RESTORE_SCRATCH();
+    RESTORE_FLAGS();
+    *c++ = 0xe9; /* positive square camera: return without scaling */
+    int32_t rel = (int32_t)(back - (c + 4));
+    memcpy(c, &rel, 4); c += 4;
+    for (int b = 0; b < 3; ++b) {
+        rel = (int32_t)(c - (unknown_jump[b] + 4));
+        memcpy(unknown_jump[b], &rel, 4);
+    }
+    RESTORE_SCRATCH();
+    /* Unknown handedness: preserve precisely the upstream 90-degree cube test. */
+    for (int b = 0; b < 2; ++b) {
+        const uint32_t zoom = field + 4;
+        if (base >= 8) *c++ = 0x41;
+        EMIT(0x81, (uint8_t)(0xb8 | (base & 7)));
+        if ((base & 7) == 4) *c++ = 0x24;
+        memcpy(c, &zoom, 4);
+        memcpy(c + 4, b ? &hi_bits : &lo_bits, 4);
+        c += 8;
+        EMIT(0x0f, b ? 0x87 : 0x82);
+        zoom_jump[b] = c; c += 4;
+    }
+    RESTORE_FLAGS();
+    *c++ = 0xe9;
+    rel = (int32_t)(back - (c + 4));
+    memcpy(c, &rel, 4); c += 4;
+    rel = (int32_t)(c - (negative_jump + 4));
+    memcpy(negative_jump, &rel, 4);
+    RESTORE_SCRATCH();
+    for (int b = 0; b < 2; ++b) {
+        rel = (int32_t)(c - (aspect_jump[b] + 4));
+        memcpy(aspect_jump[b], &rel, 4);
+        rel = (int32_t)(c - (zoom_jump[b] + 4));
+        memcpy(zoom_jump[b], &rel, 4);
+    }
+    RESTORE_FLAGS();
+#undef RESTORE_FLAGS
+#undef RESTORE_SCRATCH
+#undef LOAD_BASIS
+#undef EMIT
+    return c; /* mirrored, non-cube unknown, or non-square camera: apply the usual multiplier */
+}
+
 void runtime_patch_ultrawide(uint8_t *code, uint64_t size, uint64_t image_end) {
     const char *mode = getenv("BB_ULTRAWIDE");
     const int off = mode && mode[0] == '0' && mode[1] == 0;
@@ -314,10 +426,27 @@ void runtime_patch_ultrawide(uint8_t *code, uint64_t size, uint64_t image_end) {
     while (pad > 0 && code[pad - 1] == 0) --pad;
     const uint64_t cave = (pad + 0x100 + 0xff) & ~(uint64_t)0xff;
     const int screen_only = !getenv("BB_ULTRAWIDE_ALL_CAMERAS");
-    const uint64_t stride = screen_only ? 0x58 : 0x40; /* the cube face check: 4 compares */
+    /* run.py sets the current executable again after each collection game switch. U1's
+     * flashlight uses a square camera whose zoom is not 1: widening it clips the beam's
+     * falloff into a hard circle. Preserve square positive-handed U1 cameras, while its
+     * reflected cameras still widen. U2/U3 retain their original cube-face check. */
+    const char *exe = getenv("BB_EXE");
+    const int u1_guard = exe && strcmp(exe, "eboot.bin") == 0;
+    const uint64_t stride = screen_only ? (u1_guard ? 0x1c0 : 0x58) : 0x40;
     if (cave + 0x20 + (uint64_t)ns * stride + 0x80 > size) {
         printf("Ultrawide: no room at the end of the game code, not applied\n");
         return;
+    }
+    if (screen_only && u1_guard) {
+        /* The guard's length does not depend on the camera or the bounds; its longest form (an r12 base: SIB bytes)
+         * plus the original read (up to 10 bytes), the vmulss and the jump back (13) must fit in one stub. */
+        uint8_t trial[0x200];
+        const uint64_t used = (uint64_t)(emit_u1_camera_guard(trial, trial, 12, field, 0, 0) - trial);
+        if (used + 10 + 13 > stride) {
+            printf("Ultrawide: the U1 camera check (%llu bytes) does not fit its stub, not applied\n",
+                   (unsigned long long)used);
+            return;
+        }
     }
     /* Constants: k, 1/k (after a division), k/fov, fov/k. They live in a writable block near the
      * code so the presenter can switch them per frame (runtime_ultrawide_select): menus, title
@@ -358,7 +487,9 @@ void runtime_patch_ultrawide(uint8_t *code, uint64_t size, uint64_t image_end) {
      * are both 1 within 0.5% (a 90 degree cube face) is left alone; every other camera is widened,
      * the screen's views and the reflections too: square reflection cameras (U3's pub mirror,
      * water) kept a 16:9 view while the widened screen sampled them, so the screen's ultrawide
-     * sides showed the reflection's clamped edge (bands, 2026-10-24). The check keeps the flags
+     * sides showed the reflection's clamped edge (bands, 2026-10-24). U1's handedness guard
+     * additionally preserves its non-90-degree flashlight without excluding reflected views.
+     * The check keeps the flags
      * (pushfq/popfq): some reads sit between a compare and its jump. */
     const float square_lo = 0.995f, square_hi = 1.005f;
     uint32_t lo_bits, hi_bits;
@@ -372,7 +503,9 @@ void runtime_patch_ultrawide(uint8_t *code, uint64_t size, uint64_t image_end) {
         memcpy(c, code + at, len);
         c += len;
         uint8_t *apply_jump[4] = {NULL, NULL, NULL, NULL};
-        if (screen_only) {
+        if (screen_only && u1_guard) {
+            c = emit_u1_camera_guard(c, code + at + len, base, field, lo_bits, hi_bits);
+        } else if (screen_only) {
             *c++ = 0x9c; /* pushfq */
             for (int b = 0; b < 4; ++b) {
                 /* cmp dword [base + F (+4 for the zoom)], imm32: below 0.995 (jb) or above 1.005
@@ -1076,4 +1209,327 @@ void runtime_patch_resolution(uint8_t *code, uint64_t size, uint64_t image_end) 
            "render target heaps %.1f + %.1f MiB%s, GPU memory %.1f MiB (%.1f free), direct %.1f MiB, BB_DMEM_MB %s)\n",
            width, height, blocks, sizes, loads, limits, movies ? "1920x1080" : "not patched", heaps[0] / 1048576.0, heaps[1] / 1048576.0,
            moved ? " (0x85 in the CPU context)" : "", total / 1048576.0, free_size / 1048576.0, direct_total / 1048576.0, getenv("BB_DMEM_MB") ? getenv("BB_DMEM_MB") : "unset");
+}
+
+/* PROTOTYPE (DLSS rework 7, BB_PROJECTION_JITTER=1, off by default): the upscaler's sub-pixel jitter in the game's
+ * own projection, as the inFAMOUS Second Son port does it (idea from Liondarkz/issn_pc), instead of a viewport
+ * offset on the scene's draws. Uncharted 1, 2 and 3, versions 1.00 and 1.02 (the game programs are the same in every
+ * region); the code is recognised by its bytes, nothing happens in any other program.
+ *
+ * Each game's render camera update (rbx = the camera) builds the projection rows (row vectors: clip = view * P) in
+ * four registers, stores them at [rbx+0x90..0xc0] and joins at one instruction (a load of the view matrix's first
+ * row from [rbx+0x50]) for view x projection, then view x a second projection whose third row waits on the stack
+ * (U2, U3) or is a constant loaded later (U1); the inverse is taken from [rbx+0x90..] afterwards. At the join a
+ * stub adds (x, y, 0, 0) from a slot to the third row (register, stored copy, the second projection's): clip x, y
+ * += offset * view z, a shift of the whole picture by that offset in NDC. Perspective cameras whose aspect field is
+ * not 1 only: orthographic ones (sun shadows) and square ones (cube faces, spot shadow maps, U1's flashlight) keep
+ * their projection; a reflection camera with the screen's aspect is jittered too.
+ * The slot is written by the GPU thread once per shown frame (TemporalUpscaler::OnFrameStart); the game builds its
+ * camera ahead of the frame drawn, so the jitter a frame really used is read back from the velocity pass's constants
+ * (CameraMotion::OnVelocityConstants). */
+float *runtime_projection_jitter_slot;
+/* The game side's cycle: the GPU side publishes it (table: up to 128 entries of four floats, x, y, 0, 0, in the
+ * projection's units; phases: how many), and every camera build takes table[frame % phases] by the game's own frame
+ * number (frame: KickJob's lastFrameNumber, see pj_emit_phase). Null: not available (then the slot, as above). */
+float *runtime_projection_jitter_table;
+volatile uint32_t *runtime_projection_jitter_phases;
+const volatile uint32_t *runtime_projection_jitter_frame;
+/* Set by the GPU side: 1 on NVIDIA's driver, 0 on another, -1 not known yet (no longer decides the projection jitter). */
+int runtime_gpu_nvidia = -1;
+/* Which game's program was recognised when the code was patched (1, 2, 3; 0: none / not yet): read by the GPU side. */
+int runtime_uncharted_game;
+/* KickJob's lastFrameNumber (the number of the last frame whose draw script was kicked), whatever
+ * BB_PROJECTION_JITTER says; NULL: not found. Read by the low latency log (probe.c, game_frame_start). */
+const volatile uint64_t *runtime_draw_frame_number;
+/* g_frameState.m_frameCount, the game's own frame number (+1 per frame in its main loop, the number it passes as its
+ * flip argument); NULL: not found. Set by probe.c (install_game_frame_start) before the game runs; read by the low
+ * latency mode and by the reports that name the game frame (bbgpu_game_frame_text). */
+const volatile uint64_t *runtime_game_frame_count;
+
+typedef struct {
+    const char *name;
+    uint64_t start;        /* the camera update */
+    uint8_t start_bytes[12];
+    uint64_t join;         /* the 5-byte load of [rbx+0x50] after the projection is stored */
+    uint8_t join_bytes[10];
+    uint32_t ortho;        /* [rbx + ortho] != 0: orthographic */
+    uint32_t aspect;       /* [rbx + aspect]: the aspect field (1: a square camera) */
+    uint8_t row;           /* xmm register of the projection's third row at the join (< 8) */
+    int32_t stack_row;     /* [rbp + stack_row]: the second projection's third row, or 0 */
+    uint64_t const_row;    /* or: its 8-byte load into xmm8 from a rip-relative constant (c5 78 28 05 rel32), or 0 */
+    uint64_t frame_site;   /* the game's draw script frame check (drawscript.cpp KickJob): mov rax, [rip + lastFrameNumber]; inc rax */
+} ProjectionJitterGame;
+
+static const ProjectionJitterGame projection_jitter_games[] = {
+    {"Uncharted 1 1.02", 0x2c9660, {0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00},
+     0x2c9c0a, {0xc5, 0xf8, 0x28, 0x63, 0x50, 0xc5, 0xf8, 0x28, 0x6b, 0x60}, 0x2a4, 0x290, 1, 0, 0x2c9d79, 0xf1d02},
+    {"Uncharted 2 1.02", 0x9dc750, {0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x81, 0xec, 0x28, 0x01, 0x00, 0x00},
+     0x9dcd4e, {0xc5, 0xf8, 0x28, 0x43, 0x50, 0xc4, 0xe3, 0x79, 0x04, 0xc8}, 0x280, 0x250, 2, -0x120, 0, 0x4b91d1},
+    {"Uncharted 3 1.02", 0x11c0d30, {0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x81, 0xec, 0x08, 0x01, 0x00, 0x00},
+     0x11c1823, {0xc5, 0xf8, 0x28, 0x43, 0x50, 0xc4, 0xe3, 0x79, 0x04, 0xc8}, 0x268, 0x250, 7, -0x110, 0, 0xc19172},
+    /* Version 1.00: U1 and U2 as 1.02 at other addresses; U3 compiled with other registers. */
+    {"Uncharted 1 1.00", 0x2c9070, {0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00},
+     0x2c961a, {0xc5, 0xf8, 0x28, 0x63, 0x50, 0xc5, 0xf8, 0x28, 0x6b, 0x60}, 0x2a4, 0x290, 1, 0, 0x2c9789, 0xf1c42},
+    {"Uncharted 2 1.00", 0x3e2c50, {0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x81, 0xec, 0x28, 0x01, 0x00, 0x00},
+     0x3e324d, {0xc5, 0xf8, 0x28, 0x43, 0x50, 0xc4, 0xe3, 0x79, 0x04, 0xc8}, 0x280, 0x250, 2, -0x120, 0, 0x1d2913},
+    {"Uncharted 3 1.00", 0x80a2f0, {0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x81, 0xec, 0x08, 0x01, 0x00, 0x00},
+     0x80af1b, {0xc5, 0xf8, 0x28, 0x43, 0x50, 0xc4, 0xe3, 0x79, 0x04, 0xc8}, 0x268, 0x250, 5, -0x110, 0, 0x3b2cca},
+};
+
+#ifdef _WIN32
+/* The stub's test: jumps to the skip label (its two rel8 bytes are returned for fixing up) unless the camera is a
+ * perspective one whose aspect is not 1. */
+static uint8_t *pj_emit_test(uint8_t *c, const ProjectionJitterGame *g, uint8_t **skip1, uint8_t **skip2) {
+    const float lo = 0.995f, hi = 1.005f;
+    *c++ = 0x80; *c++ = 0xbb; memcpy(c, &g->ortho, 4); c += 4; *c++ = 0x00;  /* cmp byte [rbx+ortho], 0 */
+    *c++ = 0x0f; *c++ = 0x85; *skip1 = c; c += 4;                            /* jne skip (rel32) */
+    *c++ = 0x81; *c++ = 0xbb; memcpy(c, &g->aspect, 4); c += 4; memcpy(c, &lo, 4); c += 4; /* cmp dword [rbx+aspect], 0.995 */
+    *c++ = 0x72; uint8_t *apply = c++;                                       /* jb apply */
+    *c++ = 0x81; *c++ = 0xbb; memcpy(c, &g->aspect, 4); c += 4; memcpy(c, &hi, 4); c += 4; /* cmp dword [rbx+aspect], 1.005 */
+    *c++ = 0x0f; *c++ = 0x86; *skip2 = c; c += 4;                            /* jbe skip (square; rel32) */
+    *apply = (uint8_t)(c - (apply + 1));
+    return c;
+}
+
+static uint8_t *pj_rel(uint8_t *c, const void *target) {
+    const int32_t rel = (int32_t)((intptr_t)target - (intptr_t)(c + 4));
+    memcpy(c, &rel, 4);
+    return c + 4;
+}
+
+/* rdx = the address of this build's jitter, table[frame % phases] (rdx is saved by the caller of this emission, rax
+ * here). The frame number is the one the game's draw script job of this frame was kicked with (drawscript.cpp KickJob:
+ * lastFrameNumber, which the game itself asserts steps by exactly 1 per frame). */
+static uint8_t *pj_emit_phase(uint8_t *c, const uint8_t *frame, const uint32_t *phases, const float *table) {
+    const uint32_t frame32 = (uint32_t)(uintptr_t)frame, table32 = (uint32_t)(uintptr_t)table;
+    *c++ = 0x50;                                                          /* push rax */
+    *c++ = 0x8b; *c++ = 0x04; *c++ = 0x25; memcpy(c, &frame32, 4); c += 4; /* mov eax, [frame] */
+    *c++ = 0x31; *c++ = 0xd2;                                             /* xor edx, edx */
+    *c++ = 0xf7; *c++ = 0x35; c = pj_rel(c, phases);                      /* div dword [phases] */
+    *c++ = 0xc1; *c++ = 0xe2; *c++ = 0x04;                                /* shl edx, 4 */
+    *c++ = 0x48; *c++ = 0x81; *c++ = 0xc2; memcpy(c, &table32, 4); c += 4; /* add rdx, table */
+    *c++ = 0x58;                                                          /* pop rax */
+    return c;
+}
+
+/* The stub page (8 KiB, executable): within rel32 of the whole image (the join sites jump to it, it jumps back) and
+ * wholly below 2 GiB (the stub addresses the game's frame number and the cycle table with 32-bit absolute
+ * displacements). Taken by runtime_reserve_projection_jitter right after the image is mapped, before the GPU starts:
+ * a player's Radeon (RX 7800 XT, driver 2.0.416) had taken every 64 KiB step of the 1.8 GiB above the image by the
+ * time the patch ran (image at 0xb600000 and 0xbc00000), so the projection jitter was never installed there. */
+static uint8_t *pj_page;
+static char pj_page_why[160];
+#define PJ_PAGE 8192u
+#define PJ_LIMIT UINT64_C(0x7fff0000) /* the page's end stays below 2 GiB */
+
+/* Free / reserved / committed address space between the image's end and the 2 GiB limit (why no page was found). */
+static void pj_describe(uintptr_t from, char *out, size_t out_size) {
+    uint64_t free_bytes = 0, reserved = 0, committed = 0, largest_free = 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    for (uintptr_t at = from; at < PJ_LIMIT && VirtualQuery((void *)at, &mbi, sizeof(mbi)) == sizeof(mbi);) {
+        const uintptr_t end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        const uint64_t n = (end > PJ_LIMIT ? PJ_LIMIT : end) - at;
+        if (mbi.State == MEM_FREE) { free_bytes += n; if (n > largest_free) largest_free = n; }
+        else if (mbi.State == MEM_RESERVE) reserved += n;
+        else committed += n;
+        if (end <= at) break;
+        at = end;
+    }
+    snprintf(out, out_size, "from %#llx to 2 GiB: %llu MiB reserved, %llu MiB in use, %llu MiB free (largest %llu KiB)",
+             (unsigned long long)from, (unsigned long long)(reserved >> 20), (unsigned long long)(committed >> 20),
+             (unsigned long long)(free_bytes >> 20), (unsigned long long)(largest_free >> 10));
+}
+
+/* BB_TEST_TAKE_NEAR_IMAGE (test only, off by default): takes every free 64 KiB block between the image and 2 GiB, as
+ * the Radeon driver had: "after" = once the page is reserved (the driver starting after it, as now), "before" = first
+ * (the order of 0.3.6.57 and before, where the page was looked for at patch time, after the GPU had started). */
+static void pj_take_near_image(uintptr_t from) {
+    uint64_t taken = 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    for (uintptr_t at = (from + 0xffff) & ~(uintptr_t)0xffff; at < PJ_LIMIT && VirtualQuery((void *)at, &mbi, sizeof(mbi)) == sizeof(mbi);) {
+        const uintptr_t end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        if (mbi.State == MEM_FREE) {
+            const uintptr_t stop = end > PJ_LIMIT ? (uintptr_t)PJ_LIMIT : end;
+            if (stop > at && VirtualAlloc((void *)at, stop - at, MEM_RESERVE, PAGE_NOACCESS)) taken += stop - at;
+        }
+        if (end <= at) break;
+        at = (end + 0xffff) & ~(uintptr_t)0xffff;
+    }
+    printf("Test: BB_TEST_TAKE_NEAR_IMAGE: %llu MiB between the image and 2 GiB taken\n", (unsigned long long)(taken >> 20));
+}
+#endif
+
+void runtime_reserve_projection_jitter(unsigned char *image, uint64_t size) {
+#ifdef _WIN32
+    const char *env = getenv("BB_PROJECTION_JITTER");
+    if (env && env[0] == '0') return;
+    const char *take = getenv("BB_TEST_TAKE_NEAR_IMAGE");
+    const uintptr_t start = (uintptr_t)image, from = (start + size + 0xffff) & ~(uintptr_t)0xffff;
+    if (take && !strcmp(take, "before")) pj_take_near_image(from);
+    for (uintptr_t at = from; at + PJ_PAGE <= PJ_LIMIT && at + PJ_PAGE - start < UINT64_C(0x7ff00000) && !pj_page; at += 1u << 16)
+        pj_page = VirtualAlloc((void *)at, PJ_PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    if (!pj_page) pj_describe(from, pj_page_why, sizeof(pj_page_why));
+    if (take && !strcmp(take, "after")) pj_take_near_image(from);
+#else
+    (void)image; (void)size;
+#endif
+}
+
+void runtime_patch_projection_jitter(uint8_t *code, uint64_t size) {
+    /* On by default for a recognised game program, with every GPU (NVIDIA; from 0.3.6.57 AMD and Intel too, where the
+     * vertex shaders keep their jitter code and are given no offset while the projection carries the jitter).
+     * BB_PROJECTION_JITTER=0: off. Whenever it is not installed the upscaler jitters as before, with its fixes. */
+#ifdef _WIN32
+    for (unsigned i = 0; i < sizeof(projection_jitter_games) / sizeof(projection_jitter_games[0]); ++i) {
+        const ProjectionJitterGame *t = &projection_jitter_games[i];
+        if (size >= t->join + 0x400 && !memcmp(code + t->start, t->start_bytes, sizeof(t->start_bytes)) &&
+            !memcmp(code + t->join, t->join_bytes, sizeof(t->join_bytes))) {
+            runtime_uncharted_game = t->name[10] - '0'; /* "Uncharted N ..." */
+            const uint8_t *s = t->frame_site && t->frame_site + 10 <= size ? code + t->frame_site : NULL;
+            if (s && s[0] == 0x48 && s[1] == 0x8b && s[2] == 0x05 && s[7] == 0x48 && s[8] == 0xff && s[9] == 0xc0) {
+                int32_t rel; /* mov rax, [rip + lastFrameNumber]; inc rax */
+                memcpy(&rel, s + 3, 4);
+                runtime_draw_frame_number = (const volatile uint64_t *)(s + 7 + rel);
+            }
+        }
+    }
+#endif
+    const char *env = getenv("BB_PROJECTION_JITTER");
+    if (env && env[0] == '0') {
+        printf("Projection jitter: off (BB_PROJECTION_JITTER=0): the upscaler jitter and its fixes as in 0.3.6.57\n");
+        return;
+    }
+#ifdef _WIN32
+    const ProjectionJitterGame *g = NULL;
+    for (unsigned i = 0; i < sizeof(projection_jitter_games) / sizeof(projection_jitter_games[0]) && !g; ++i) {
+        const ProjectionJitterGame *t = &projection_jitter_games[i];
+        static const uint8_t const_load[4] = {0xc5, 0x78, 0x28, 0x05}; /* vmovaps xmm8, [rip + rel32] */
+        if (size >= t->join + 0x400 && !memcmp(code + t->start, t->start_bytes, sizeof(t->start_bytes)) &&
+            !memcmp(code + t->join, t->join_bytes, sizeof(t->join_bytes)) &&
+            (!t->const_row || !memcmp(code + t->const_row, const_load, sizeof(const_load))))
+            g = t;
+    }
+    if (!g) {
+        printf("Projection jitter: not a known game program (Uncharted 1, 2, 3 versions 1.00 and 1.02): the upscaler "
+               "jitter and its fixes as in 0.3.6.57\n");
+        return;
+    }
+    /* The stubs, and the slot at +0x800: the page reserved when the image was mapped (runtime_reserve_projection_jitter),
+     * within rel32 of the code and below 2 GiB. */
+    uint8_t *page = pj_page;
+    if (!page) {
+        printf("Projection jitter: no free memory within reach of the game code below 2 GiB when the image was mapped "
+               "(%s): the upscaler jitter and its fixes as in 0.3.6.57\n", pj_page_why[0] ? pj_page_why : "not reserved");
+        return;
+    }
+    if ((uintptr_t)page + PJ_PAGE - (uintptr_t)code >= UINT64_C(0x7ff00000)) {
+        printf("Projection jitter: the page reserved at %p is out of rel32 reach of the code at %p: the upscaler jitter "
+               "and its fixes as in 0.3.6.57\n", (void *)page, (void *)code);
+        return;
+    }
+    float *slot = (float *)(page + 0x800);
+    uint8_t *c = page, *skip1, *skip2;
+    const uint8_t r = g->row;
+    c = pj_emit_test(c, g, &skip1, &skip2);
+    /* The jitter of this build, addressed by rdx (saved on the stack: the function's frame is allocated down to rsp,
+     * nothing of it lies below; the flags are dead here, the test above already changed them).
+     * Game side (the default): the game's own frame number decides it: table[frame % phases]. The frame number is the
+     * one the game's draw script job of this frame was kicked with (drawscript.cpp KickJob: lastFrameNumber, which the
+     * game itself asserts steps by exactly 1 per frame); every camera build of a frame reads it, whatever job thread
+     * builds it and in whatever order (0.3.6.57 stepped the phase after the build of one "frame clock" camera, which
+     * the game's job threads sometimes built before other cameras of its frame or after the first of the next: two
+     * frames with one jitter, the upscaler told another; on a Radeon in more than half the frames).
+     * BB_PROJECTION_JITTER_GAME=0, or a game program whose frame check is not found: the slot, one value per shown
+     * frame written by the upscaler (as before 0.3.6.57's game side). */
+    uint32_t *phases = (uint32_t *)(page + 0x814);
+    float *table = (float *)(page + 0x1000);
+    const char *game_env = getenv("BB_PROJECTION_JITTER_GAME");
+    const uint8_t *frame_site = g->frame_site ? code + g->frame_site : NULL;
+    const uint8_t *frame = NULL;
+    if (frame_site && frame_site[0] == 0x48 && frame_site[1] == 0x8b && frame_site[2] == 0x05 && frame_site[7] == 0x48 &&
+        frame_site[8] == 0xff && frame_site[9] == 0xc0) { /* mov rax, [rip + lastFrameNumber]; inc rax */
+        int32_t rel;
+        memcpy(&rel, frame_site + 3, 4);
+        frame = frame_site + 7 + rel;
+    }
+    const char *fade_env = getenv("BB_JITTER_FADE"); /* a value per frame from the upscaler: the slot */
+    const int game_on = !(game_env && game_env[0] == '0') && !(fade_env && fade_env[0] == '1') && frame &&
+                        (uintptr_t)(frame + 8) < 0x7fffffffu && (uintptr_t)(page + 0x2000) < 0x7fffffffu;
+    *phases = 1; /* table[0] = 0: no jitter until the upscaler writes the cycle */
+    const uint32_t slot32 = (uint32_t)(uintptr_t)slot;
+    *c++ = 0x52;                                                              /* push rdx */
+    if (game_on) {
+        c = pj_emit_phase(c, frame, phases, table);
+    } else {
+        *c++ = 0xba; memcpy(c, &slot32, 4); c += 4;                           /* mov edx, slot */
+    }
+    *c++ = 0xc5; *c++ = (uint8_t)(0x80 | ((~r & 15) << 3)); *c++ = 0x58; *c++ = (uint8_t)((r << 3) | 2); /* vaddps xmmR, xmmR, [rdx] */
+    *c++ = 0xc5; *c++ = 0xf8; *c++ = 0x29; *c++ = (uint8_t)(0x83 | (r << 3));
+    *c++ = 0xb0; *c++ = 0x00; *c++ = 0x00; *c++ = 0x00;                   /* vmovaps [rbx+0xb0], xmmR */
+    if (g->stack_row) {
+        *c++ = 0xc5; *c++ = 0xf8; *c++ = 0x28; *c++ = 0x85; memcpy(c, &g->stack_row, 4); c += 4; /* vmovaps xmm0, [rbp+d] */
+        *c++ = 0xc5; *c++ = 0xf8; *c++ = 0x58; *c++ = 0x02;                                      /* vaddps xmm0, xmm0, [rdx] */
+        *c++ = 0xc5; *c++ = 0xf8; *c++ = 0x29; *c++ = 0x85; memcpy(c, &g->stack_row, 4); c += 4; /* vmovaps [rbp+d], xmm0 */
+    }
+    *c++ = 0x5a;                                                              /* pop rdx */
+    pj_rel(skip1, c);
+    pj_rel(skip2, c);
+    memcpy(c, g->join_bytes, 5); c += 5;                                  /* the replaced load */
+    *c++ = 0xe9; c = pj_rel(c, code + g->join + 5);                       /* jmp back */
+    if ((size_t)(c - page) > 0x800) { /* the slot follows at +0x800 */
+        printf("Projection jitter: stub too long (%zu bytes): the upscaler jitter and its fixes as in 0.3.6.57\n",
+               (size_t)(c - page));
+        return;
+    }
+    uint8_t *load = NULL, *stub = NULL;
+    if (g->const_row) {
+        /* The second projection's third row is a constant loaded into xmm8: the load, then the same test and add
+         * (at +0xd00: free up to the cycle table at +0x1000). */
+        stub = (c = page + 0xd00);
+        load = code + g->const_row;
+        int32_t rel;
+        memcpy(&rel, load + 4, 4);
+        *c++ = 0xc5; *c++ = 0x78; *c++ = 0x28; *c++ = 0x05; c = pj_rel(c, load + 8 + rel); /* vmovaps xmm8, [constant] */
+        c = pj_emit_test(c, g, &skip1, &skip2);
+        *c++ = 0x52;                                                                         /* push rdx */
+        if (game_on) {
+            c = pj_emit_phase(c, frame, phases, table);
+        } else {
+            *c++ = 0xba; memcpy(c, &slot32, 4); c += 4;                                      /* mov edx, slot */
+        }
+        *c++ = 0xc5; *c++ = 0x38; *c++ = 0x58; *c++ = 0x02;                                  /* vaddps xmm8, xmm8, [rdx] */
+        *c++ = 0x5a;                                                                         /* pop rdx */
+        pj_rel(skip1, c);
+        pj_rel(skip2, c);
+        *c++ = 0xe9; c = pj_rel(c, load + 8);                                               /* jmp back */
+        if ((size_t)(c - page) > 0x1000) {
+            printf("Projection jitter: second stub too long: the upscaler jitter and its fixes as in 0.3.6.57\n");
+            return;
+        }
+    }
+    /* Both stubs are written: the game code jumps to them. */
+    uint8_t *site = code + g->join;
+    site[0] = 0xe9;
+    pj_rel(site + 1, page);
+    if (load) {
+        load[0] = 0xe9;
+        pj_rel(load + 1, stub);
+        load[5] = 0x0f; load[6] = 0x1f; load[7] = 0x00;                                     /* 3-byte nop */
+    }
+    if (game_on) {
+        runtime_projection_jitter_table = table;
+        runtime_projection_jitter_phases = phases;
+        runtime_projection_jitter_frame = (const volatile uint32_t *)frame;
+    }
+    runtime_projection_jitter_slot = slot;
+    printf("Projection jitter: the game's projection takes the upscaler jitter (%s, camera update join at %#llx, "
+           "stub at %p; BB_PROJECTION_JITTER=0 turns it off); each frame's jitter %s\n", g->name,
+           (unsigned long long)g->join, (void *)page,
+           game_on ? "follows the game's frame number (its draw script's frame check)"
+                   : frame ? "is one value per shown frame (BB_PROJECTION_JITTER_GAME=0)"
+                           : "is one value per shown frame (the game's frame check was not found)");
+#else
+    (void)code;
+    (void)size;
+#endif
 }

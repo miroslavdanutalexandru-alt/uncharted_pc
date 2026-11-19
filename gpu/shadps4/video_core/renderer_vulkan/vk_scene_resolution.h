@@ -25,7 +25,22 @@ public:
     ~SceneTargets();
     bool SetSize(SceneResolution::Size);
     SceneResolution::Size Size() const { return size; }
-    bool Reduced() const { return size != SceneResolution::Native(); }
+    bool Reduced() const { return size != native; }
+    /// The game's own target size (SceneResolution::Native(): 1920x1080 or BB_GAME_RES; or the size
+    /// BB_RENDER_RES patched in): proxies stand in for targets of this size and of half of it. Also
+    /// makes the scene size that size.
+    void SetNative(SceneResolution::Size value);
+    SceneResolution::Size Native() const { return native; }
+    /// The scene size as the shaders' FragCoord conversion takes it: that code multiplies by
+    /// SceneResolution::Native() / width and height (constants in every translated shader, cached
+    /// ones too: 1920x1080, or BB_GAME_RES), so for another native size (BB_RENDER_RES) the width
+    /// and height are given in those terms.
+    u32 PackedForShaders() const {
+        const auto shader = SceneResolution::Native();
+        const u32 w = u32(std::lround(double(shader.width) * size.width / native.width));
+        const u32 h = u32(std::lround(double(shader.height) * size.height / native.height));
+        return SceneResolution::Pack({std::max(1u, w), std::max(1u, h)});
+    }
     /// A reduced proxy can stand in for the image: a 1920x1080 scene target or, scaled by
     /// the same factor, a half-resolution (960x540) one (toggle SceneHalfRes).
     bool Eligible(const VideoCore::Image&) const;
@@ -97,6 +112,7 @@ private:
     Runtime& runtime;
     Lookup lookup;
     SceneResolution::Size size = SceneResolution::Native();
+    SceneResolution::Size native = SceneResolution::Native();
     std::unordered_map<u64, std::unique_ptr<Entry>> entries; ///< by Key(uid, level)
     std::unordered_set<u64> tracked; ///< uids with proxies
     bool copying = false;

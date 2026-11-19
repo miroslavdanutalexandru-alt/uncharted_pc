@@ -69,9 +69,9 @@ bool SceneTargets::ShaderResampled(const VideoCore::Image& image) const {
 }
 // 1 for the scene size, 2 for half resolution (the game's post-processing chain), else 0.
 // Half resolution needs a scene size that halves exactly: the proxy keeps the scene's factor,
-// so the shaders' FragCoord conversion (native / scene width) stays correct for it.
-static u32 SizeDivisor(const VideoCore::ImageInfo& i, SceneResolution::Size scene) {
-    const auto native = SceneResolution::Native();
+// so the shaders' FragCoord conversion (shader constant / scene width, PackedForShaders) stays correct for it.
+static u32 SizeDivisor(const VideoCore::ImageInfo& i, SceneResolution::Size scene,
+                       SceneResolution::Size native) {
     if (i.size.width == native.width && i.size.height == native.height) return 1;
     if (i.size.width == native.width / 2 && i.size.height == native.height / 2 &&
         native.width % 2 == 0 && native.height % 2 == 0 && scene.width % 2 == 0 &&
@@ -82,7 +82,7 @@ static u32 SizeDivisor(const VideoCore::ImageInfo& i, SceneResolution::Size scen
 }
 bool SceneTargets::Eligible(const VideoCore::Image& image) const {
     const auto& i = image.info;
-    const u32 div = SizeDivisor(i, size);
+    const u32 div = SizeDivisor(i, size, native);
     if (!div || i.size.depth != 1 || i.resources.layers != 1 || i.num_samples != 1 ||
         i.props.is_block || !image.backing || image.backing->num_samples != 1) {
         return false;
@@ -95,13 +95,18 @@ bool SceneTargets::Eligible(const VideoCore::Image& image) const {
     return Blittable(image.backing->image.image_ci.format) || ShaderResampled(image);
 }
 bool SceneTargets::EligibleScene(const VideoCore::Image& image) const {
-    const auto native = SceneResolution::Native();
     return image.info.size.width == native.width && image.info.size.height == native.height &&
            Eligible(image);
 }
 SceneResolution::Size SceneTargets::ProxySize(const VideoCore::Image& image, u32 level) const {
-    const u32 div = std::max(1u, SizeDivisor(image.info, size));
+    const u32 div = std::max(1u, SizeDivisor(image.info, size, native));
     return {std::max(1u, size.width / div >> level), std::max(1u, size.height / div >> level)};
+}
+void SceneTargets::SetNative(SceneResolution::Size value) {
+    if (value == native) return;
+    native = value;
+    size = value; // not reduced until SetSize says so
+    std::printf("Scene resolution: the game's targets are %ux%u\n", native.width, native.height);
 }
 bool SceneTargets::SetSize(SceneResolution::Size next) {
     if (next == size) return false;
@@ -422,7 +427,11 @@ SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level) {
 vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
                                  const VideoCore::ImageViewInfo& info) {
     for (const auto& [key,view] : e.views) if (key == info) return *view;
-    const auto aspect = original.info.props.is_depth
+    // A depth image's stencil aspect: asked for with the format S8 (TemporalUpscaler, the motion vectors).
+    const bool stencil = original.info.props.is_depth && info.format == vk::Format::eS8Uint &&
+                         (original.aspect_mask & vk::ImageAspectFlagBits::eStencil);
+    const auto aspect = stencil ? vk::ImageAspectFlags(vk::ImageAspectFlagBits::eStencil)
+        : original.info.props.is_depth
         ? (info.is_storage ? original.aspect_mask : vk::ImageAspectFlags(vk::ImageAspectFlagBits::eDepth))
         : vk::ImageAspectFlags(vk::ImageAspectFlagBits::eColor);
     const auto format = original.info.props.is_depth ? original.backing->image.image_ci.format : info.format;

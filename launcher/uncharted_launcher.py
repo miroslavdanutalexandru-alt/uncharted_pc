@@ -42,10 +42,15 @@ DATA_DIR = Path(os.environ.get('BB_DATA_DIR', PORT_DIR))
 # expanduser, not Path.home(): started without USERPROFILE or HOME, the launcher still opens.
 CONFIG_DIR = Path(os.environ.get('APPDATA') or os.path.expanduser('~')) / 'uncharted-launcher'
 CONFIG_FILE = CONFIG_DIR / 'settings.json'
+# Portable (Game page): the launcher's settings live in this file next to the launcher instead of %APPDATA%;
+# the file being there is the switch.
+PORTABLE_FILE = DATA_DIR / 'launcher_settings.json'
+if PORTABLE_FILE.is_file():
+    CONFIG_DIR, CONFIG_FILE = DATA_DIR, PORTABLE_FILE
 NAME = 'Uncharted'
 AUTHOR = 'SuperMedo · fork by Mevlock'  # shown after 'by '
 # This build; GitHub release tags are v<VERSION> (their digits are compared).
-VERSION = '0.3.6.56'  # fork: upstream 0.3.6 + this fork's changes
+VERSION = '0.3.6.59'  # fork: upstream 0.3.6 + this fork's changes
 # Fork: updates come from this fork's own releases (the latest one; -pre tags are published as normal releases).
 RELEASES_API = 'https://api.github.com/repos/Mevlock/uncharted_pc-dev/releases/latest'
 RELEASES_PAGE = 'https://github.com/Mevlock/uncharted_pc-dev/releases/latest'
@@ -54,7 +59,7 @@ RELEASES_PAGE = 'https://github.com/Mevlock/uncharted_pc-dev/releases/latest'
 UPDATES = False
 UPDATE_DIR = Path(tempfile.gettempdir()) / 'uncharted-update'
 # Never copied over an installation by an update (the package does not hold them either).
-USER_FILES = ('user', 'out', 'art', 'bbport.ini', 'input.ini', 'last_run.log')
+USER_FILES = ('user', 'out', 'art', 'bbport.ini', 'input.ini', 'last_run.log', 'launcher_settings.json')
 MAX_LOG_LINES = 6000
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
@@ -67,6 +72,7 @@ GAMES = [
     ('u2', 'Among Thieves', 'Uncharted 2 · 2009', 'big2-ps4_Shipping.elf'),
     ('u3', "Drake's Deception", 'Uncharted 3 · 2011', 'big3-ps4_Shipping.elf'),
 ]
+PORTABLE_HINT = "The launcher's own settings are kept in launcher_settings.json next to the launcher instead of your Windows user profile (%APPDATA%), so the folder can be moved or copied to another PC with them. Saves and shaders are kept here already, unless you chose another Saves folder above."
 # Console language (system parameter 1), as the PS4 numbers them.
 LANGUAGES = [('1', 'English (United States)'), ('18', 'English (United Kingdom)'), ('2', 'French'),
              ('22', 'French (Canada)'), ('4', 'German'), ('5', 'Italian'), ('3', 'Spanish'),
@@ -149,6 +155,12 @@ DEPTH_OF_FIELD = [('1', "On (the games' own)"), ('aim', 'Off only while aiming')
 # Anisotropic filtering of scene textures (BB_ANISO; 0 = the game's own).
 ANISOTROPY = [('0', "Off (the game's own)"), ('4', '4x'), ('8', '8x'), ('16', '16x')]
 SHARPENING = [('off', 'Off'), ('1000', 'Low'), ('500', 'Medium'), ('250', 'High'), ('0', 'Maximum')]
+# HDR10 output (BB_HDR, BB_HDR_PEAK_NITS, BB_HDR_PAPER_WHITE; off by default).
+HDR_MODES = [('off', 'Off'), ('on', 'On')]
+# Scene HDR tone mapping (BB_HDR_SCENE_MODE; the in-game menu's Tone mapping starts from this choice).
+HDR_TONE_MODES = [('2', 'SDR + highlights'), ('1', 'Game curve extended'), ('0', 'RenoDX tone mapping')]
+HDR_PEAK_NITS = [('auto', 'Auto (as Windows reports)'), ('400', '400'), ('600', '600'), ('800', '800'), ('1000', '1000'), ('1500', '1500'), ('2000', '2000'), ('4000', '4000'), ('10000', '10000')]
+HDR_PAPER_WHITE = [('80', '80'), ('100', '100'), ('150', '150'), ('203', '203'), ('250', '250'), ('300', '300'), ('400', '400'), ('500', '500')]
 # Temporal anti-aliasing at the render resolution (BB_UPSCALER): it takes the scene before the
 # games' post-processing with their own motion vectors, so it replaces their edge smoothing. At a
 # reduced render resolution (Uncharted 3: Quality, Balanced, Performance) it also upscales.
@@ -165,7 +177,7 @@ AA_SHARPNESS = [('0', 'Off'), ('0.2', 'Low'), ('0.4', 'Medium'), ('0.7', 'High')
 # Frames generated between two of the game's (BB_FRAME_GEN, BB_FRAME_GEN_MULTIPLIER).
 FRAME_GENERATION = [('off', 'Off'), ('fsr3', 'AMD FSR 3 Frame Generation (any GPU)'),
                     ('dlss', 'NVIDIA DLSS Frame Generation (GeForce RTX 40/50)')]
-LOW_LATENCY = [('0', 'Off'), ('1', 'On'), ('2', 'On + boost (NVIDIA: GPU clocks stay up)')]
+LOW_LATENCY = [('0', 'Off'), ('1', 'On'), ('2', 'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)')]
 # The speaker layout the games are told (BB_SPEAKERS; from drakolordx7's upstream change, PR #392).
 SPEAKERS = [('auto', 'Automatic (the Windows speaker setup)'), ('2', 'Stereo'), ('6', '5.1 surround'),
             ('8', '7.1 surround')]
@@ -282,8 +294,8 @@ FIX_CHOICES = [('auto', 'Automatic'), ('on', 'On'), ('off', 'Off')]
 # Saves page: how many automatic backups (taken before a game starts) stay.
 BACKUP_KEEP = [(n, n) for n in ('3', '5', '10', '20', '50')]
 
-APP_DEFAULTS = {'game_dir': '', 'game_dir_u1': '', 'game_dir_u2': '', 'game_dir_u3': '', 'user_dir': '', 'start': 'u1', 'language': '1', 'ui_language': '', 'player_name': '',
-                'fullscreen': False, 'perf_log': False, 'pause_in_background': False, 'present_mode': 'Mailbox', 'frame_rate': '60', 'fps_limit': '0', 'show_fps': False, 'bloom': True, 'depth_of_field': '1', 'skip_intro': False, 'job_threads': 'auto', 'unlock_chapters': False, 'unlock_rewards': False, 'prep_unknown_versions': False, 'skip_friends_notice': True, 'anisotropy': '0', 'full_res_textures': False, 'hires_shadows': False,
+APP_DEFAULTS = {'game_dir': '', 'game_dir_u1': '', 'game_dir_u2': '', 'game_dir_u3': '', 'user_dir': '', 'portable': False, 'start': 'u1', 'language': '1', 'ui_language': '', 'player_name': '',
+                'fullscreen': False, 'perf_log': False, 'pause_in_background': False, 'present_mode': 'Mailbox', 'frame_rate': '60', 'fps_limit': '0', 'show_fps': False, 'hdr': 'off', 'hdr_tone': '2', 'hdr_peak_nits': '1000', 'hdr_paper_white': '203', 'bloom': True, 'depth_of_field': '1', 'skip_intro': False, 'job_threads': 'auto', 'unlock_chapters': False, 'unlock_rewards': False, 'prep_unknown_versions': False, 'skip_friends_notice': True, 'anisotropy': '0', 'full_res_textures': False, 'hires_shadows': False,
                 'window_size': '1920x1080', 'render_resolution': '1080', 'ultrawide': 'auto', 'fov': '100', 'scaler': 'fsr1', 'sharpening': '500',
                 'anti_aliasing': 'off', 'dlss_model': 'default', 'aa_sharpness': '0.2', 'frame_generation': 'off', 'low_latency': '0',
                 'frame_gen_multiplier': '2', 'speakers': 'auto', 'extra_env': '', 'close_on_play': False,
@@ -487,6 +499,15 @@ def shader_list(key):
     """The variant list shipped for one game (shaders/<game>_variants.txt) and its pipeline keys, or None."""
     ship = PORT_DIR / 'shaders' / f'{key}_variants.txt'
     return (ship, ship.with_name(f'{key}_keys.txt')) if ship.is_file() else None
+
+
+CLEARED_CACHE = 'cache.cleared-'  # user/cache renamed by Clear shader cache, waiting to be deleted
+
+
+def delete_cleared_caches():
+    """Deletes the caches set aside by Clear shader cache (also ones a closed launcher left half deleted)."""
+    for folder in (DATA_DIR / 'user').glob(f'{CLEARED_CACHE}*'):
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def shader_cache_dirs(s, key):
@@ -1023,7 +1044,16 @@ def game_environment(s, start=None):
     env['BB_FOV'] = str(s.get('fov') or '100')
     if not s.get('bloom', True):
         env['BB_BLOOM'] = '0'
+    # HDR10 output (the renderer falls back to SDR, and logs why, without an HDR10 display).
+    if str(s.get('hdr') or 'off') == 'on':
+        env['BB_HDR'] = '1'
+        env['BB_HDR_PEAK_NITS'] = str(s.get('hdr_peak_nits') or '1000')
+        env['BB_HDR_PAPER_WHITE'] = str(s.get('hdr_paper_white') or '203')
+        tone = str(s.get('hdr_tone') or '2')
+        env['BB_HDR_SCENE_MODE'] = tone if tone in ('0', '1', '2') else '2'
     env['BB_DOF'] = str(s.get('depth_of_field') or '1')
+    # The logo movie (off by default). The faster boot (the vblank runs fast from the shader preparation's end until
+    # the title, paused while the logos play) is on for everyone in the port itself (BB_FAST_BOOT=0: off).
     if s.get('skip_intro', False):
         env['BB_SKIP_INTRO'] = '1'
     if s.get('unlock_chapters', False):
@@ -1143,6 +1173,7 @@ def load_settings():
     his new mouse look, is not applied. A missing 'mouse_camera_vertical' takes its default, 2.0.)"""
     saved = load_json(CONFIG_FILE, {})
     settings = {**APP_DEFAULTS, **saved}
+    settings['portable'] = CONFIG_FILE == PORTABLE_FILE
     if import_game_controls(settings):   # the in-game menu's Controls page changed them in the last game
         try:
             CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -1195,6 +1226,7 @@ class Launcher:
         if self.app.get('notes_seen') != VERSION and not self.app.get('notes_hide_after_update'):
             root.after(900, self.show_new_notes)
         threading.Thread(target=self.find_vram, daemon=True).start()
+        threading.Thread(target=delete_cleared_caches, daemon=True).start()
         if UPDATES and self.app.get('check_updates', True):
             threading.Thread(target=self.check_update, daemon=True).start()
 
@@ -1682,6 +1714,9 @@ class Launcher:
             side='left', padx=(self.px(24), 0))
         self.pill(row, _('Desktop shortcut'), self.shortcut, background=SURFACE, padding=(14, 6)).pack(
             side='left', padx=(self.px(8), 0))
+        # The collection's own menu (it lives in Uncharted 1's eboot.bin): pick any of the three games, as on the PS4.
+        self.pill(row, _('Collection menu'), lambda: self.play(collection=True), background=SURFACE,
+                  padding=(14, 6)).pack(side='left', padx=(self.px(8), 0))
         self.ready = tk.Label(shell, text='', bg=SURFACE, fg=MUTED, font=self.font_ui_sm,
                               wraplength=self.px(820), justify='left')
         self.ready.pack(anchor='w', padx=self.px(22), pady=(0, self.px(16)))
@@ -1986,6 +2021,8 @@ class Launcher:
                     on_change=self.refresh)
         self.folder(f, 'user_dir', _('Saves folder'), _('Where saves and the shader cache are kept'),
                     _('Empty: the user folder next to the launcher.'))
+        self.check(f, 'portable', _('Portable: keep the launcher settings in this folder'), _(PORTABLE_HINT))
+        self.var('portable').trace_add('write', lambda *_a: self.set_portable(self.var('portable').get()))
         self.section(f, _('Separate game folders'))
         self.note(f, _('Only when the games are not in one collection folder (each dumped on its own). A game with '
                        'a folder here is taken from it; the others from the collection folder above.'), top=2)
@@ -2084,6 +2121,19 @@ class Launcher:
                  _('FSR 1 keeps edges sharp when the image is enlarged; bilinear is softer.'))
         self.row(f, _('Sharpening'), self.choice(f, 'sharpening', SHARPENING, 34),
                  _('AMD RCAS on the final picture (after FSR 1 when the image is enlarged, also at native size).'))
+        self.section(f, _('HDR (experimental)'))
+        self.row(f, _('HDR'), self.choice(f, 'hdr', HDR_MODES, 34),
+                 _("HDR10 output on an HDR display (turn on 'Use HDR' in the Windows display settings first; without it the game starts in SDR). The games also get the brighter highlights of their own scenes with a render resolution and DLSS, FSR 4, XeSS or TAA on a GeForce; otherwise the game's picture is shown in HDR10 at the paper white below."))
+        self.row(f, _('HDR tone mapping'), self.choice(f, 'hdr_tone', HDR_TONE_MODES, 34),
+                 _("How the brighter highlights of the games' own scenes (see HDR above) are made. SDR + highlights: the game's SDR "
+                   "picture as it is; only what is brighter than a knee gets the scene's own brightness. Game curve extended: the "
+                   "game's own film curve up to its turning point, then straight on into HDR. RenoDX tone mapping: the RenoDX tone "
+                   "mapper with its own picture settings. It can also be changed while playing (in-game menu, Insert key, HDR "
+                   "section); the game starts with the choice made here."))
+        self.row(f, _('Peak brightness (nits)'), self.choice(f, 'hdr_peak_nits', HDR_PEAK_NITS, 34),
+                 _("The brightest highlights: set it to your display's peak brightness."))
+        self.row(f, _('Paper white (nits)'), self.choice(f, 'hdr_paper_white', HDR_PAPER_WHITE, 34),
+                 _('The brightness of white in the game, the HUD and the menus. 203 is the HDR reference; raise it in a bright room.'))
         self.section(f, _('Anti-aliasing'))
         self.aa_box = self.row(f, _('Anti-aliasing'), self.choice(f, 'anti_aliasing', self.aa_modes(), 34),
                  _('Temporal anti-aliasing with the games\' own motion vectors: smoother edges and less '
@@ -2130,7 +2180,7 @@ class Launcher:
         self.row(f, _('Multiplier'), self.choice(f, 'frame_gen_multiplier', FRAME_GEN_MULTIPLIERS, 34),
                  _('FSR 3 makes one frame (2×). DLSS makes up to three on a GeForce RTX 50 (4×), '
                    'one on an RTX 40.'))
-        self.row(f, _('Low latency'), self.choice(f, 'low_latency', LOW_LATENCY, 34),
+        self.row(f, _('Low latency (NVIDIA Reflex / AMD Anti-Lag 2)'), self.choice(f, 'low_latency', LOW_LATENCY, 34),
                  _('NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). '
                    'The game waits to read the controller until the GPU is ready for the next frame, so '
                    'what you press shows sooner. It helps most when the GPU is the limit; the FPS '
@@ -2969,6 +3019,23 @@ class Launcher:
                                   else _('Preparing the game; it opens in its own window…'), fg=GOLD)
         self.detect_controller()
 
+    def set_portable(self, on):
+        """Moves the launcher's settings between %APPDATA% and launcher_settings.json next to the launcher."""
+        global CONFIG_DIR, CONFIG_FILE
+        if on == (CONFIG_FILE == PORTABLE_FILE):
+            return
+        appdata = Path(os.environ.get('APPDATA') or os.path.expanduser('~')) / 'uncharted-launcher'
+        old_file = CONFIG_FILE
+        CONFIG_DIR, CONFIG_FILE = (DATA_DIR, PORTABLE_FILE) if on else (appdata, appdata / 'settings.json')
+        try:
+            self.collect()   # writes the settings to the new place
+            if not on:
+                PORTABLE_FILE.unlink(missing_ok=True)
+        except OSError as error:
+            CONFIG_DIR, CONFIG_FILE = old_file.parent, old_file
+            self.var('portable').set(not on)
+            self.messagebox.showerror(NAME, _('Could not move the launcher settings: {}').format(error))
+
     def collect(self):
         for key, v in self.vars.items():
             self.app[key] = v.get()
@@ -3110,9 +3177,11 @@ class Launcher:
             (folder / f'prepared_{lists[0].stem}').unlink(missing_ok=True)
         self.play(prepare=True)
 
-    def play(self, prepare=False):
+    def play(self, prepare=False, collection=False):
         if self.process:
             return
+        if collection:  # Uncharted 1's executable with its collection menu (the skip stays off this once)
+            self.var('start').set('u1')
         if prepare and not shader_list(self.current()['start']):
             self.messagebox.showinfo(NAME, _('There is no shader list for this game yet.'))
             return
@@ -3139,6 +3208,8 @@ class Launcher:
             except (OSError, uncharted_saves.SaveError) as error:
                 self.append(_('Automatic backup failed: {}').format(error) + '\n')
         env = game_environment(self.app)
+        if collection:
+            env.pop('BB_SKIP_COLLECTION_MENU', None)
         self.show_imported_controls()
         if prepare:
             # No window and no game (BB_PREPARE_ONLY): the progress comes back as PREP lines for the bar.
@@ -3172,6 +3243,8 @@ class Launcher:
         self.job = GameJob(self.process)
         self.entered, self.last_problem, self.stopping = False, '', False
         self.prep_shown = False
+        # The preparation page closed with shader files still being saved behind the game, and what the exit left.
+        self.prep_behind, self.exit_left = False, 0
         if not closing:
             self.reader = threading.Thread(target=self.read_output, args=(self.process,), daemon=True)
             self.reader.start()
@@ -3249,16 +3322,24 @@ class Launcher:
                         except OSError:
                             pass
                     self.detect_controller()
-                    if prepared and code == 0 and not self.stopping:
-                        self.status.configure(text=_('Shaders prepared.'), fg=GOLD)
-                    elif prepared and self.stopping:
-                        self.status.configure(text=_('Preparation stopped; it continues next time.'), fg=MUTED)
-                    # It failed to start or crashed (not Stop, not closing the window): say why.
-                    elif not self.stopping and (code != 0 or not self.entered):
+                    def crashed():
                         reason = self.last_problem or _('see the Log page')
                         self.status.configure(text=_('The game stopped: {}').format(reason[:110]),
                                               fg='#e07a4f')
                         self.show('log')
+                    # It crashed (not Stop, not closing the window): say why, also with files left unsaved.
+                    if not self.stopping and code != 0:
+                        crashed()
+                    elif self.exit_left:
+                        self.status.configure(text=_('{} shader files were not saved; they are built again when '
+                                                     'needed.').format(self.exit_left), fg=MUTED)
+                    elif prepared and code == 0 and not self.stopping:
+                        self.status.configure(text=_('Shaders prepared.'), fg=GOLD)
+                    elif prepared and self.stopping:
+                        self.status.configure(text=_('Preparation stopped; it continues next time.'), fg=MUTED)
+                    # It failed to start (not Stop, not closing the window): say why.
+                    elif not self.stopping and not self.entered:
+                        crashed()
                 elif item.startswith('PREP '):
                     self.show_preparation(item)
                     self.prep_shown = True
@@ -3279,8 +3360,39 @@ class Launcher:
                         if getattr(self, 'prep_shown', False) and not self.preparing:
                             self.prep_shown = False
                             title = next(t for k, t, _s, _e in GAMES if k == self.app['start'])
+                            # The page closed with files still to save (a slow disk): prepared once they are saved.
+                            text = _('{}: prepared; the shaders are still being saved while you play.') \
+                                if self.prep_behind else _('{}: shaders prepared.')
+                            self.prep_status.configure(text=text.format(title), fg=GOLD)
+                    elif item.startswith('Preparation: ') and 'behind the game' in item and 'saved under' in item:
+                        self.prep_behind = True
+                    elif item.startswith('Preparation: every shader file saved'):
+                        if self.prep_behind:
+                            self.prep_behind = False
+                            title = next(t for k, t, _s, _e in GAMES if k == self.app['start'])
                             self.prep_status.configure(text=_('{}: shaders prepared.').format(title), fg=GOLD)
+                    elif item.startswith('Preparation: ') and 'shader files could not be saved: no prepared marker' in item:
+                        # The game could not write the prepared marker (files it could not save): not prepared, so the
+                        # run ends with the "files were not saved" message instead of "Shaders prepared.".
+                        try:
+                            self.exit_left = max(1, int(item.split()[1]))
+                        except (IndexError, ValueError):
+                            self.exit_left = 1
+                    elif item.startswith('Shader cache at exit: '):
+                        # The game is saving the shader files still queued before it ends (as long as saving goes on).
+                        words = item.split()
+                        if 'saving' in words or words[-1] == 'left':
+                            left = next((w for w in words if w.isdigit()), '')
+                            self.status.configure(text=_('Saving the prepared shaders before the game ends: {} '
+                                                         'left').format(left), fg=GOLD)
+                        elif 'left after' in item:
+                            try:
+                                self.exit_left = int(item.split('writes pending, ')[1].split()[0])
+                            except (IndexError, ValueError):
+                                self.exit_left = 0
                     elif item.startswith('Switching to '):
+                        self.exit_left = 0   # the next game of the collection starts its own count
+                        self.prep_behind = False
                         self.status.configure(text=_('Starting the next game of the collection…'), fg=GOLD)
                     self.append(item)
         except queue.Empty:
@@ -3550,9 +3662,18 @@ class Launcher:
         threading.Thread(target=work, daemon=True).start()
 
     def clear_cache(self):
+        """The cache folder is renamed at once (the next start finds none) and deleted on a thread. Deleting it here
+        held the window for as long as the deletion took: minutes with a large cache, and the launcher looked hung."""
         if self.process:
             return
-        shutil.rmtree(DATA_DIR / 'user' / 'cache', ignore_errors=True)
+        cache = DATA_DIR / 'user' / 'cache'
+        if cache.exists():
+            try:
+                cache.rename(cache.with_name(f'{CLEARED_CACHE}{time.time_ns()}'))
+            except OSError as error:
+                self.messagebox.showerror(NAME, str(error))
+                return
+            threading.Thread(target=delete_cleared_caches, daemon=True).start()
         self.messagebox.showinfo(NAME, _('Shader cache cleared. The next start stutters for a while as it is rebuilt.'))
 
     def shortcut(self):

@@ -240,7 +240,7 @@ private:
     }
     void WaitWarm();
     /// The driver cache blob was written by this device and driver version.
-    bool DriverCacheHeaderMatches(const std::vector<char>& data) const;
+    bool DriverCacheHeaderMatches(const char* data, size_t size) const;
     void SaveDriverCache();
     size_t DriverCacheSize();
     void DriverCacheSaver(std::stop_token stop);

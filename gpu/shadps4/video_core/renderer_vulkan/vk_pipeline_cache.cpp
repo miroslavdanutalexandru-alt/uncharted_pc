@@ -576,10 +576,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                 // header, VkPipelineCacheHeaderVersionOne, names the device and driver) is not
                 // handed over: the spec asks drivers to ignore it, but Intel's Windows driver
                 // crashes on a blob from NVIDIA (igc64.dll, a read of 0x30) instead.
-                if (!initial_data.empty() && !DriverCacheHeaderMatches(initial_data)) {
+                if (initial_size != 0 && !DriverCacheHeaderMatches(initial_data.get(), initial_size)) {
                     LOG_INFO(Render_Vulkan,
                              "Driver pipeline cache is from another GPU or driver version: not used");
-                    initial_data.clear();
+                    initial_data.reset();
+                    initial_size = 0;
                 }
             }
         }
@@ -626,18 +627,18 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     }
 }
 
-bool PipelineCache::DriverCacheHeaderMatches(const std::vector<char>& data) const {
+bool PipelineCache::DriverCacheHeaderMatches(const char* data, size_t size) const {
     // VkPipelineCacheHeaderVersionOne: headerSize, headerVersion, vendorID, deviceID, UUID.
     constexpr size_t HeaderSize = 16 + VK_UUID_SIZE;
-    if (data.size() < HeaderSize) {
+    if (!data || size < HeaderSize) {
         return false;
     }
     u32 header[4]{};
-    std::memcpy(header, data.data(), sizeof(header));
+    std::memcpy(header, data, sizeof(header));
     const auto uuid = instance.GetPipelineCacheUUID();
     return header[0] >= HeaderSize && header[1] == u32(vk::PipelineCacheHeaderVersion::eOne) &&
            header[2] == instance.GetVendorID() && header[3] == instance.GetDeviceID() &&
-           std::memcmp(data.data() + 16, uuid.data(), VK_UUID_SIZE) == 0;
+           std::memcmp(data + 16, uuid.data(), VK_UUID_SIZE) == 0;
 }
 
 PipelineCache::~PipelineCache() {

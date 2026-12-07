@@ -310,7 +310,9 @@ void runtime_scenesize_prepare(unsigned char *base, uint64_t size) {
     void (__attribute__((ms_abi)) *const fn[3])(uint64_t, uint64_t, uint64_t, uint64_t, const uint64_t *) = {
         setup_entry, create_colour, create_depth};
     for (int i = 0; i < 3; ++i)
-        sites[i] = (RuntimeGuestCallback){names[i], at[i], prologue, sizeof(prologue), sizeof(prologue), fn[i], NULL};
+        sites[i] = (RuntimeGuestCallback){names[i], NULL, 0, sizeof(prologue),
+                                          (RuntimeGuestFn)(void (*)(void))fn[i], NULL, at[i], prologue,
+                                          sizeof(prologue), 1};   /* (custom build: its pattern/flat_regs layout) */
     site_count = 3;
     runtime_scene_own_size = 1;
     printf("Scene size: the game draws its scene at %ux%u, output %ux%u (BB_SCENE_OWN_SIZE=1, parts %s): display config "

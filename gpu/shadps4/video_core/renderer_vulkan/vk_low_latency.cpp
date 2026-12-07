@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bbport: low latency mode (vk_low_latency.h).
 
-#include "bbport_trace.h"
 #include "video_core/renderer_vulkan/vk_low_latency.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -19,11 +19,7 @@
 
 #include "core/emulator_settings.h"
 #include "core/libraries/videoout/driver.h"
-#include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
-#include "../../../dlss_bridge/bbport_dlss_bridge.h"
-
-void BbHitchMark(char code); // gpu/shim/bbport_sampler.cpp (BB_HITCH_TIMELINE)
 
 namespace Vulkan::LowLatency {
 namespace {
@@ -53,11 +49,6 @@ u64 sleep_value = 0; ///< swapchain_mutex
 
 std::mutex swapchain_mutex;
 VkSwapchainKHR swapchain = VK_NULL_HANDLE;
-
-/// NVIDIA Reflex PC Latency Stats (bbport_dlss.dll's optional exports, its bbport_pclstats.cpp): the same markers
-/// and ids as an ETW event, for PresentMon, FrameView and the NVIDIA overlay's PC latency. Set once in OnDevice
-/// (Reflex only; BB_PCLSTATS=0: off); null: none.
-BbPclStatsMarkerFn pcl_marker = nullptr;
 
 /// The runtime found no frame start of the game (SetFrameSource): off from then on.
 std::atomic<bool> no_source{false};
@@ -217,7 +208,12 @@ s64 last_target = 0; ///< frame thread: the last frame's wake time (BB_LATENCY_T
 std::atomic<u64> paced{0}, unpaced{0}; ///< counts for BB_LATENCY_TRACE
 std::atomic<s64> slept_ns{0};
 
-/// Even presents (BB_EVEN_PRESENT=0: off). Shown as soon as it is done, a frame's present interval
+/// Even presents: OFF by default (opt-in: BB_EVEN_PRESENT=1, the launcher's Frame pacing setting), with
+/// the short-spin holds (BB_EVEN_RELEASE=4, vk_present_release.h): the present work is submitted just
+/// before its target, so the GPU spins for well under a millisecond. 0.3.6.60.1 had turned them off:
+/// the GPU hold of 0.3.6.59 (BB_EVEN_RELEASE=1) spun a shader on the GPU until each target, which
+/// kept GPU usage near 100% even at a 60 FPS cap and cost FPS on GPU-limited cards (RTX 3060 laptop,
+/// 1440p DLSS Quality: under 60, sometimes under 50). Shown as soon as it is done, a frame's present interval
 /// was the period plus the change in its render time (the frame start's slot plus its own time):
 /// under G-SYNC each refresh lasts that interval (QD-OLED: brightness flicker, U3 at 120 on a
 /// 165 Hz panel), and the paced frame clock stepped the world by the start intervals while the
@@ -233,10 +229,16 @@ std::atomic<s64> slept_ns{0};
 /// L changes are world steps too, so it moves by at most 0.1 ms per frame up and 10 us per frame
 /// down (only when 1 ms too high); it is learnt again whenever pacing stops (loads, the boot). A
 /// frame later than its target is shown when it is done.
-const bool even = [] {
+/// Turned off for the session when the presenter has no GPU holds on this device (EvenPresentsOff):
+/// the presenter thread's hold had no GPU-bound step-aside, so a GPU that does not fit its frames
+/// lost FPS to it.
+std::atomic<bool> even{[] {
     const char* env = std::getenv("BB_EVEN_PRESENT");
-    return !(env && env[0] == '0');
-}();
+    return env && env[0] == '1';
+}()};
+bool Even() {
+    return even.load(std::memory_order_relaxed);
+}
 constexpr u32 Ring = 256;
 struct FrameSlot {
     std::atomic<u64> id{0};
@@ -286,13 +288,38 @@ const s64 slack_ns = [] {
 /// frame's release and the moment its own last work was queued (its flip): GPU-bound, the work is
 /// all queued before the GPU is free, so this is its GPU time; CPU-bound, only the tail after the
 /// last submission. On at a median over ~4 s of 0.9 x the period, off again under 0.8 x.
+/// That missed a GPU that only just keeps up (2026-11-19, a player's RTX 3060 laptop at 60: under
+/// 60 FPS with the holds, fine without): when the game queues its frame's work over most of its
+/// CPU frame and the GPU follows it, the last work is queued after the last frame's release and
+/// the "own time" is only the short tail after it, however busy the GPU is; and a frame that idled
+/// to its target leaves its spare time unused, so a slow frame after a fast one misses its target.
+/// So it is also on when the holds themselves make frames late: over ~4 s, 5% or more of the
+/// frames (BB_EVEN_GPU_BOUND_LATE, percent) late although they would have been on time without the
+/// delay the last frame's hold put on their GPU work (ready - delay <= target), and only frames
+/// whose last work was queued before that hold ended: their GPU time then all came after the hold,
+/// so the GPU, not the CPU, made them miss. A frame whose work came later (the CPU short of the cap:
+/// U2 at 144 on a 9800X3D, 2026-11-20, 26 of 512 such frames turned the holds off at a GPU own time
+/// of 2.6 of 6.9 ms) never counts. GPU-bound that way, the targets lie more than a period plus the
+/// CPU's frame after the slot (the offset learns the GPU's lag), so the next frame's work is all
+/// queued while the hold runs: the laptop case is seen. Off again only after a stay of 10 s,
+/// doubled (to 40 s at most) whenever it comes back within 60 s of going off: a check that cannot
+/// see the cost while nothing is held must not hold and drop by turns.
 const bool gpu_bound_check = [] {
     const char* env = std::getenv("BB_EVEN_GPU_BOUND");
     return !(env && env[0] == '0');
 }();
+const u32 gpu_bound_late_pct = [] {
+    const char* env = std::getenv("BB_EVEN_GPU_BOUND_LATE");
+    return env && env[0] ? u32(std::clamp(std::atoi(env), 1, 100)) : 5u;
+}();
 std::atomic<bool> gpu_bound{false};
 std::array<s64, 512> gpu_own{};
+std::array<u8, 512> hold_cost{}; ///< 1: late only because of the last frame's hold (presenter)
 u64 gpu_own_count = 0; ///< presenter thread
+s64 bound_since = 0, bound_left = 0; ///< presenter: when it went on / off last
+s64 bound_stay = 10'000'000'000;     ///< presenter: the stay before it may go off
+bool bound_local = false;            ///< presenter: on by its own check (Stop clears gpu_bound)
+std::atomic<u32> hold_cost_permille{0}; ///< for the log
 /// Stop (pacing ends: loads, menus) starts the GPU-bound check afresh: frame thread -> presenter.
 std::atomic<u64> gpu_own_epoch{0};
 u64 gpu_own_epoch_seen = 0; ///< presenter thread
@@ -344,11 +371,86 @@ void Queued(u64 id) {
     queued_last.store(id, std::memory_order_relaxed);
 }
 
+/// The paced clock's time for frames that are not held (2026-11-20, U2 GPU-bound at ~80 FPS under a
+/// 144 cap: the GPU-bound check had the holds off, the world stepped by the targets, i.e. the frame
+/// starts, while the frames were shown when the GPU was done: Nate jerked now and then). Held, the
+/// clock is the target (the frames are shown at it). Not held, the clock is where the frame will be
+/// shown: the last frame whose showing is known (presenter: shown_id/shown_at) plus the smoothed
+/// present interval per frame since, approached by 1/4 a frame from the last clock plus that
+/// interval (a correction is spread, never a jump; p64c pulled toward the targets instead, which
+/// lie where the frames start, not where they are shown). "Not held" is decided from the frames
+/// before (whether a frame will be held is not known at its start): the GPU-bound step-aside, or
+/// more than 8 of the last 16 shown frames not held (late ones too: in p64c 411 such frames still
+/// stepped by the targets). Coming back to held frames, the rest of the difference to the target
+/// goes by 1/8 a frame.
+std::atomic<s64> shown_interval{0}; ///< presenter -> frame thread: smoothed present interval (all shown frames)
+std::atomic<u64> shown_id{0};       ///< presenter: the last frame whose showing is known
+std::atomic<s64> shown_at{0};       ///< and when it was shown (its release)
+std::atomic<u32> unheld_history{0}; ///< presenter: the last 16 shown frames, bit set = not held
+s64 clock_last = 0, clock_last_raw = 0; ///< frame thread: the last frame's clock and target
+s64 clock_last_start = 0; ///< frame thread: the last frame's start (its lead: clock_last - this)
+std::array<std::atomic<u64>, Ring> clock_id{};
+std::array<std::atomic<s64>, Ring> clock_at{};
+std::atomic<u64> clock_unheld{0}; ///< frames whose clock followed the present cadence (for the log)
+
+/// `jump`: the part of this frame's offset change beyond its usual rate (the first offset after a
+/// stop is set at once, the targets moving by up to 2 periods in one frame): held, it is spread as
+/// any other difference to the target, by 1/8 a frame.
+s64 PacedClock(u64 id, s64 raw, s64 period, s64 jump) {
+    s64 clock = raw;
+    if (clock_last && std::abs(raw - clock_last_raw) < 100'000'000) {
+        const bool unheld = gpu_bound.load(std::memory_order_relaxed) ||
+                            std::popcount(unheld_history.load(std::memory_order_relaxed) & 0xffffu) > 8;
+        const s64 interval = shown_interval.load(std::memory_order_relaxed);
+        const u64 known = shown_id.load(std::memory_order_acquire);
+        if (unheld && interval > 0 && known && known < id && id - known <= 8) {
+            const s64 expected = shown_at.load(std::memory_order_relaxed) + s64(id - known) * interval;
+            const s64 next = clock_last + interval;
+            // far off (a hitch, a load): where it is expected at once
+            clock = std::abs(expected - next) > 50'000'000 ? expected : next + (expected - next) / 4;
+            clock_unheld.fetch_add(1, std::memory_order_relaxed);
+        } else if (unheld) {
+            clock = clock_last + std::max<s64>(raw - clock_last_raw, period / 2); // no cadence known yet
+        } else {
+            // held: the target, after a stretch not held (or a stop, or an offset jump) the rest of
+            // the difference going by 1/8
+            const s64 rest = (clock_last - clock_last_raw - jump) * 7 / 8;
+            clock = raw + (std::abs(rest) > 20'000 ? rest : 0);
+        }
+        clock = std::max(clock, clock_last + 100'000); // never back
+    }
+    clock_last = clock;
+    clock_last_raw = raw;
+    return clock;
+}
+
+/// The frame clock of a frame with no present target (pacing stopped: a movie, a load, a flip rate
+/// change; or even presents off), starting at `start`: its start, plus what is left of the last
+/// frames' lead over their starts, going by 1/8 a frame (the last paced frame's clock was its
+/// target, up to 2 periods after its start: dropping that lead in one frame stepped the world back,
+/// and the game's unsigned step wrapped). Never back, as PacedClock. current_target: the clock while
+/// a lead is left, else 0 (the frame start's own time).
+s64 UnpacedClock(s64 start) {
+    s64 clock = start;
+    if (clock_last && start - clock_last_start < 100'000'000) {
+        const s64 rest = (clock_last - clock_last_start) * 7 / 8;
+        if (std::abs(rest) > 20'000) {
+            clock = std::max(start + rest, clock_last + 100'000);
+        }
+    }
+    clock_last = clock;
+    clock_last_raw = clock_last_start = start;
+    current_target.store(clock != start ? clock : 0, std::memory_order_relaxed);
+    return clock;
+}
+
 void Stop() {
     last_wake = 0;
+    shown_interval.store(0, std::memory_order_relaxed);
+    shown_id.store(0, std::memory_order_relaxed);
+    unheld_history.store(0, std::memory_order_relaxed);
     gpu_bound.store(false, std::memory_order_relaxed);
     gpu_own_epoch.fetch_add(1, std::memory_order_release);
-    current_target.store(0, std::memory_order_relaxed);
     offset = offset_goal = 0;
     lag_base = lag_count.load(std::memory_order_acquire);
     Libraries::VideoOut::SetStartPaced(false);
@@ -399,7 +501,7 @@ void BeforeFrame(u64 id) {
     if (period <= 0 || queued_last.load(std::memory_order_relaxed) + 8 < id) {
         Stop();
         unpaced.fetch_add(1, std::memory_order_relaxed);
-        NoteStep(id, now);
+        NoteStep(id, UnpacedClock(now));
         return;
     }
     // The frame's slot: one period after the last one's, at most one period in the past (as the
@@ -412,17 +514,28 @@ void BeforeFrame(u64 id) {
     const s64 wake = std::max(now, slot);
     last_wake = slot;
     last_target = wake;
-    if (even) {
+    if (Even()) {
+        const s64 offset_before = offset;
         UpdateOffset(period, id);
+        // an offset change beyond its usual rate (0.1 ms a frame): the first after a stop
+        const s64 change = offset - offset_before;
+        const s64 jump = change - std::clamp<s64>(change, -100'000, 100'000);
         FrameSlot& entry = frames[id % Ring];
         entry.id.store(0, std::memory_order_relaxed);
         entry.slot.store(slot, std::memory_order_relaxed);
         entry.target.store(slot + offset, std::memory_order_relaxed);
         entry.id.store(id, std::memory_order_release);
-        current_target.store(slot + offset, std::memory_order_relaxed);
+        // the frame clock's time (probe.c): the target, or not held the present cadence (PacedClock)
+        const s64 clock = PacedClock(id, slot + offset, period, jump);
+        clock_last_start = wake;
+        clock_at[id % Ring].store(clock, std::memory_order_relaxed);
+        clock_id[id % Ring].store(id, std::memory_order_release);
+        current_target.store(clock, std::memory_order_relaxed);
         last_target = slot + offset; // the trace's target: the present target
+        NoteStep(id, clock);
+    } else {
+        NoteStep(id, UnpacedClock(wake)); // even presents off (EvenPresentsOff): what is left of a lead
     }
-    NoteStep(id, even ? slot + offset : wake);
     Libraries::VideoOut::SetStartPaced(true);
     paced.fetch_add(1, std::memory_order_relaxed);
     if (wake > now) {
@@ -538,9 +651,12 @@ void GateNote(u64 id, s64 period, u64 draw_tick) {
         release_queue.load(std::memory_order_relaxed)) {
         return; // with the release queue nothing on the GPU queue waits for a hold
     }
-    if (now >= HoldEnd(id) || gpu_bound.load(std::memory_order_relaxed)) {
-        return; // done after its hold's end (its GPU work is still being queued), or not held
+    if (now >= HoldEnd(id)) {
+        return; // done after its hold's end (its GPU work is still being queued)
     }
+    // GPU-bound (frames not held) the gate stays: it keeps the blit ahead of the next frame's GPU
+    // work, which it would otherwise wait behind (shown later by that work, the next one sooner);
+    // the wait is the presenter's queueing on a CPU that is not the limit
     const s64 flip = s64(id) - 1;
     std::scoped_lock lk{gate_mutex};
     // deadline: one period after the target (a frame that never comes to the presenter)
@@ -572,11 +688,17 @@ bool GateNeeded(u64 tick) {
     return GateFor(tick) != nullptr;
 }
 
-void NoteFirstSubmit(u64 tick) {
+/// Short-spin holds (mode 4): the present work is submitted only just before its target, so the
+/// gate holds the next frame's first draw submission much longer than with mode 1; its "could
+/// start" time (own delay, GpuTimes) is then when it came to the gate, not when the gate let it go
+/// (else the gate's wait stayed in the offset's samples and fed the offset, as m1_gate).
+std::atomic<bool> short_spin{false};
+
+void NoteFirstSubmit(u64 tick, s64 at = 0) {
     u64 id = first_pending_id.load(std::memory_order_acquire);
     if (id != 0 && tick > first_pending_tick.load(std::memory_order_relaxed) &&
         first_pending_id.compare_exchange_strong(id, 0, std::memory_order_acq_rel)) {
-        first_submit_at[id % Ring].store(Now(), std::memory_order_relaxed);
+        first_submit_at[id % Ring].store(at ? at : Now(), std::memory_order_relaxed);
         first_submit_id[id % Ring].store(id, std::memory_order_release);
     }
 }
@@ -614,7 +736,8 @@ void GateBeforeSubmit(u64 tick, bool recorder) {
         g_async_gated_tick.store(0, std::memory_order_release);
     }
     lk.unlock();
-    NoteFirstSubmit(tick); // submitted now: after the wait
+    // submitted now: after the wait (short spin: when it came, see short_spin)
+    NoteFirstSubmit(tick, short_spin.load(std::memory_order_relaxed) ? start : 0);
     const s64 end = Now();
     gate_waits.fetch_add(1, std::memory_order_relaxed);
     gate_wait_ns.fetch_add(end - start, std::memory_order_relaxed);
@@ -657,6 +780,50 @@ void Sample(u64 id, s64 ready) {
     lag_count.store(n + 1, std::memory_order_release);
 }
 
+/// Every 5 s (presenter): |world step - present interval| per frame, held and not held (us).
+std::vector<float> step_off_held, step_off_unheld;
+u64 step_over_held = 0, step_over_unheld = 0; ///< frames more than 2 ms off (a visible jerk, as a guess)
+s64 step_off_window = 0;
+void StepOffReport() {
+    const s64 now = Now();
+    if (!step_off_window) {
+        step_off_window = now;
+    }
+    if (now - step_off_window < 5'000'000'000) {
+        return;
+    }
+    const auto stats = [](std::vector<float>& v, double& mean, double& p99) {
+        mean = p99 = 0;
+        if (v.empty()) {
+            return;
+        }
+        double sum = 0;
+        for (const float x : v) {
+            sum += x;
+        }
+        mean = sum / double(v.size());
+        const size_t k = std::min(v.size() - 1, v.size() * 99 / 100);
+        std::nth_element(v.begin(), v.begin() + k, v.end());
+        p99 = v[k];
+    };
+    double hm, hp, um, up;
+    stats(step_off_held, hm, hp);
+    stats(step_off_unheld, um, up);
+    std::printf("Even presents: world step vs present interval, 5 s (us): held %zu frames mean %.0f p99 %.0f, %llu "
+                "over 2 ms | not held %zu frames mean %.0f p99 %.0f, %llu over 2 ms (%llu clock steps by the "
+                "present cadence, shown interval %.2f ms)%s\n",
+                step_off_held.size(), hm, hp, static_cast<unsigned long long>(step_over_held),
+                step_off_unheld.size(), um, up, static_cast<unsigned long long>(step_over_unheld),
+                static_cast<unsigned long long>(clock_unheld.exchange(0)),
+                double(shown_interval.load(std::memory_order_relaxed)) / 1e6,
+                gpu_bound.load(std::memory_order_relaxed) ? " GPU-bound" : "");
+    std::fflush(stdout);
+    step_off_held.clear();
+    step_off_unheld.clear();
+    step_over_held = step_over_unheld = 0;
+    step_off_window = now;
+}
+
 /// A GPU hold has run (presenter, a frame or two later): game frame `id`'s blit was done on the
 /// GPU at `ready`, its present released at `release`. The offset's sample is ready - slot less the
 /// delay the last frame's hold put on this frame's GPU work (on the game's queue the next frame's
@@ -686,33 +853,103 @@ void GpuTimes(u64 id, s64 ready, s64 release) {
     if (const u64 epoch = gpu_own_epoch.load(std::memory_order_acquire); epoch != gpu_own_epoch_seen) {
         gpu_own_epoch_seen = epoch; // a new paced stretch: its own history
         gpu_own_count = 0;
+        // Stop turned it off; within its stay it stays on (a load does not make the GPU faster)
+        if (bound_local && Now() - bound_since < bound_stay) {
+            gpu_bound.store(true, std::memory_order_relaxed);
+        } else if (bound_local) {
+            bound_local = false;
+            bound_left = Now();
+        }
     }
     if (gpu_bound_check && !release_queue.load(std::memory_order_relaxed) &&
         times_id[(id - 1) % Ring] == id - 1 && flip_id[id % Ring].load(std::memory_order_acquire) == id) {
         const s64 from = std::max(times_release[(id - 1) % Ring], flip_at[id % Ring].load(std::memory_order_relaxed));
+        // The hold's cost to this frame: its delay, but no more than the GPU's time after the later
+        // of the hold's end and the frame's last submission (a frame whose work came in late, a CPU
+        // spike, was not made late by the hold; a GPU that worked through a backlog was)
+        const s64 cost = std::min(own_delay, ready - from);
+        // all its work queued before the last hold ended (else the CPU made it late, not the hold)
+        const bool queued_in_time = flip_at[id % Ring].load(std::memory_order_relaxed) < times_release[(id - 1) % Ring];
+        hold_cost[gpu_own_count % hold_cost.size()] =
+            queued_in_time && cost > 0 && ready > target && ready - cost <= target;
         gpu_own[gpu_own_count++ % gpu_own.size()] = ready - from;
         const s64 period = Libraries::VideoOut::FrameCapPeriodNs();
         if (period > 0 && (gpu_own_count & 15) == 0) {
             const u64 window = std::clamp<s64>(4'000'000'000 / period, 32, s64(gpu_own.size()));
             const u32 n = u32(std::min<u64>(gpu_own_count, window));
             std::array<s64, 512> copy;
+            u32 costly = 0;
             for (u32 i = 0; i < n; ++i) {
                 copy[i] = gpu_own[(gpu_own_count - 1 - i) % gpu_own.size()];
+                costly += hold_cost[(gpu_own_count - 1 - i) % hold_cost.size()];
             }
             std::nth_element(copy.begin(), copy.begin() + n / 2, copy.begin() + n);
             const s64 median = copy[n / 2];
             gpu_own_median.store(median, std::memory_order_relaxed);
+            hold_cost_permille.store(costly * 1000 / n, std::memory_order_relaxed);
             const bool was = gpu_bound.load(std::memory_order_relaxed);
-            const bool now_bound = was ? median * 10 >= period * 8 : median * 10 >= period * 9;
+            const s64 at = Now();
+            // on: the GPU's own time near the period, or the holds making frames late (64 frames
+            // at least, so a burst at the stretch's start does not decide it)
+            const bool costs = n >= 64 && costly * 100 >= n * gpu_bound_late_pct;
+            const bool now_bound = was ? median * 10 >= period * 8 || costs || at - bound_since < bound_stay
+                                       : median * 10 >= period * 9 || costs;
             if (now_bound != was) {
+                if (now_bound) {
+                    // back within 60 s of going off: it costs again, so a longer stay
+                    bound_stay = bound_left && at - bound_left < 60'000'000'000
+                                     ? std::min<s64>(bound_stay * 2, 40'000'000'000)
+                                     : 10'000'000'000;
+                    bound_since = at;
+                } else {
+                    bound_left = at;
+                }
                 gpu_bound.store(now_bound, std::memory_order_relaxed);
                 gpu_bound_changes.fetch_add(1, std::memory_order_relaxed);
+                bound_local = now_bound;
+                std::printf("Even presents: %s (GPU own time median %.2f ms of %.2f, %u of %u frames late by the "
+                            "holds)\n",
+                            now_bound ? "GPU-bound: paced frames not held" : "the GPU fits again: paced frames held",
+                            double(median) / 1e6, double(period) / 1e6, costly, n);
+                if (now_bound) {
+                    std::printf("Even presents: GPU-bound for %.0f s at least\n", double(bound_stay) / 1e9);
+                }
+                std::fflush(stdout);
             }
         }
+    }
+    // The world step against the present interval (the frames are shown at `release`: the hold's
+    // end, or when done if not held), and the not held frames' present interval for PacedClock.
+    if (times_id[(id - 1) % Ring] == id - 1) {
+        const s64 interval = release - times_release[(id - 1) % Ring];
+        const bool not_held = release - ready < 20'000;
+        const s64 period = Libraries::VideoOut::FrameCapPeriodNs();
+        // the present cadence of all shown frames (hitches left out), and which were not held
+        if (period > 0 && interval > period / 4 && interval < 4 * period) {
+            const s64 was = shown_interval.load(std::memory_order_relaxed);
+            shown_interval.store(was ? was + (interval - was) / 8 : interval, std::memory_order_relaxed);
+        }
+        unheld_history.store((unheld_history.load(std::memory_order_relaxed) << 1) | (not_held ? 1u : 0u),
+                             std::memory_order_relaxed);
+        if (clock_id[id % Ring].load(std::memory_order_acquire) == id &&
+            clock_id[(id - 1) % Ring].load(std::memory_order_acquire) == id - 1) {
+            const s64 step = clock_at[id % Ring].load(std::memory_order_relaxed) -
+                             clock_at[(id - 1) % Ring].load(std::memory_order_relaxed);
+            const float off = float(std::abs(step - interval)) / 1e3f;
+            if (off > 2000.0f) {
+                ++(not_held ? step_over_unheld : step_over_held);
+            }
+            if (off < 100'000.0f) {
+                (not_held ? step_off_unheld : step_off_held).push_back(off);
+            }
+        }
+        StepOffReport();
     }
     times_id[id % Ring] = id;
     times_ready[id % Ring] = ready;
     times_release[id % Ring] = release;
+    shown_at.store(release, std::memory_order_relaxed);
+    shown_id.store(id, std::memory_order_release);
     own_delay_ns.fetch_add(own_delay, std::memory_order_relaxed);
     const u64 n = lag_count.load(std::memory_order_relaxed);
     lags[n % Samples].store(ready - slot - own_delay, std::memory_order_relaxed);
@@ -778,9 +1015,6 @@ u32 MinimumIntervalUs() {
 void Marker(VkLatencyMarkerNV marker, u64 id) {
     if (!id) {
         return;
-    }
-    if (pcl_marker) {
-        pcl_marker(static_cast<uint32_t>(marker), id); // an ETW flag test when no tool listens
     }
     std::scoped_lock lk{swapchain_mutex};
     if (!swapchain) {
@@ -1081,7 +1315,7 @@ void Print(u64 current) {
                       double(Pace::slept_ns.exchange(0)) / 1e6 / double(std::max<u64>(1, n)),
                       static_cast<unsigned long long>(Pace::unpaced.exchange(0)));
     }
-    if (Pace::even && at < sizeof(line)) {
+    if (Pace::Even() && at < sizeof(line)) {
         const u64 h = Pace::held.exchange(0), l = Pace::late.exchange(0);
         at += std::snprintf(line + at, sizeof(line) - at,
                             " | even: offset %.2f, held %llu by %.2f, late %llu by %.2f, gate %llu waits %.2f, %llu timeouts, %llu yields",
@@ -1097,11 +1331,12 @@ void Print(u64 current) {
         if (Pace::gpu_release.load(std::memory_order_relaxed) && at < sizeof(line)) {
             const u64 r = Pace::release_n.exchange(0);
             at += std::snprintf(line + at, sizeof(line) - at,
-                                " | GPU hold: %llu, hold %.2f, own delay %.2f, GPU own %.2f%s (%llu changes), off target %.3f (max %.3f, %llu over 0.2)",
+                                " | GPU hold: %llu, hold %.2f, own delay %.2f, GPU own %.2f, late by holds %.1f%%%s (%llu changes), off target %.3f (max %.3f, %llu over 0.2)",
                                 static_cast<unsigned long long>(r),
                                 double(Pace::release_hold_ns.exchange(0)) / 1e6 / double(std::max<u64>(1, r)),
                                 double(Pace::own_delay_ns.exchange(0)) / 1e6 / double(std::max<u64>(1, r)),
                                 double(Pace::gpu_own_median.load()) / 1e6,
+                                double(Pace::hold_cost_permille.load()) / 10.0,
                                 Pace::gpu_bound.load() ? " GPU-BOUND: not held" : "",
                                 static_cast<unsigned long long>(Pace::gpu_bound_changes.exchange(0)),
                                 double(Pace::release_err_ns.exchange(0)) / 1e6 / double(std::max<u64>(1, h)),
@@ -1146,15 +1381,24 @@ bool StartPacingRequested() {
 }
 
 s64 PresentTarget(s64 flip_arg) {
-    return Pace::even && flip_arg >= 0 ? Pace::Target(static_cast<u64>(flip_arg) + 1) : 0;
+    return Pace::Even() && flip_arg >= 0 ? Pace::Target(static_cast<u64>(flip_arg) + 1) : 0;
 }
 
 bool EvenPresents() {
-    return Pace::even && Pace::enabled;
+    return Pace::Even() && Pace::enabled;
+}
+
+void EvenPresentsOff(const char* why) {
+    if (!Pace::even.exchange(false, std::memory_order_relaxed)) {
+        return; // off already (BB_EVEN_PRESENT=0, or said once)
+    }
+    std::printf("Even presents: off (%s): frames are shown as they come, as with BB_EVEN_PRESENT=0\n", why);
+    std::fflush(stdout);
+    Pace::GatePost(Pace::gate_noted_a.load(std::memory_order_acquire)); // nothing waits at the gate any more
 }
 
 s64 PresentHoldEnd(s64 flip_arg) {
-    if (!Pace::even || flip_arg < 0 || Pace::gpu_bound.load(std::memory_order_relaxed)) {
+    if (!Pace::Even() || flip_arg < 0 || Pace::gpu_bound.load(std::memory_order_relaxed)) {
         return 0;
     }
     return Pace::HoldEnd(static_cast<u64>(flip_arg) + 1);
@@ -1176,8 +1420,14 @@ void MarkOutOfBandPresentQueue(vk::Queue queue) {
 void SetGpuHolds(int mode) {
     Pace::gpu_release.store(mode >= 1, std::memory_order_relaxed);
     Pace::release_queue.store(mode == 2, std::memory_order_relaxed);
+    Pace::short_spin.store(mode == 4, std::memory_order_relaxed);
     std::printf("Even presents: paced frames held %s\n",
-                mode == 2 ? "on the release queue" : mode == 1 ? "on the GPU in the game's queue" : "on the presenter thread");
+                mode == 4   ? "in the game's queue, submitted just before the target, the GPU spinning only the "
+                              "last part (short spin)"
+                : mode == 3 ? "in the game's queue, the GPU idle until our thread releases them (host-timed)"
+                : mode == 2 ? "on the release queue"
+                : mode == 1 ? "on the GPU in the game's queue"
+                            : "on the presenter thread");
 }
 
 bool GpuRelease() {
@@ -1185,7 +1435,7 @@ bool GpuRelease() {
 }
 
 void PresentGpuTimes(s64 flip_arg, s64 ready_ns, s64 release_ns) {
-    if (Pace::even && flip_arg >= 0) {
+    if (Pace::Even() && flip_arg >= 0) {
         Pace::GpuTimes(static_cast<u64>(flip_arg) + 1, ready_ns, release_ns);
         if (Trace::on) {
             Trace::StampAt(static_cast<u64>(flip_arg) + 1, Trace::Ready, ready_ns);
@@ -1195,7 +1445,7 @@ void PresentGpuTimes(s64 flip_arg, s64 ready_ns, s64 release_ns) {
 }
 
 void PresentReadyAndWait(s64 flip_arg) {
-    if (Pace::even && flip_arg >= 0 && !Pace::timed.load(std::memory_order_relaxed)) {
+    if (Pace::Even() && flip_arg >= 0 && !Pace::timed.load(std::memory_order_relaxed)) {
         Pace::ReadyAndWait(static_cast<u64>(flip_arg) + 1);
     }
 }
@@ -1204,18 +1454,18 @@ void GateAfterFlip(s64 flip_arg, u64 draw_tick) {
     if (flip_arg >= 0) {
         Pace::gpu_flip_arg.store(flip_arg, std::memory_order_relaxed);
     }
-    if (Pace::even && flip_arg >= 0) {
+    if (Pace::Even() && flip_arg >= 0) {
         Pace::GateNote(static_cast<u64>(flip_arg) + 1, Libraries::VideoOut::FrameCapPeriodNs(),
                        draw_tick);
     }
 }
 
 bool GateNeeded(u64 tick) {
-    return Pace::even && Pace::GateNeeded(tick);
+    return Pace::Even() && Pace::GateNeeded(tick);
 }
 
 void GateBeforeSubmit(u64 tick, bool recorder) {
-    if (Pace::even) {
+    if (Pace::Even()) {
         Pace::GateBeforeSubmit(tick, recorder);
     }
 }
@@ -1229,7 +1479,7 @@ void GateYieldEnd() {
 }
 
 void GatePostSubmitted(s64 flip_arg) {
-    if (Pace::even && flip_arg >= 0) {
+    if (Pace::Even() && flip_arg >= 0) {
         Pace::GatePost(flip_arg);
     }
 }
@@ -1239,13 +1489,13 @@ void SetTimedPresents(bool on) {
 }
 
 void PresentQueued(s64 flip_arg) {
-    if (Pace::even && flip_arg >= 0 && Pace::timed.load(std::memory_order_relaxed)) {
+    if (Pace::Even() && flip_arg >= 0 && Pace::timed.load(std::memory_order_relaxed)) {
         Pace::Sample(static_cast<u64>(flip_arg) + 1, Pace::Now());
     }
 }
 
 void PresentFlipped(s64 flip_arg, s64 flip_ns) {
-    if (!Pace::even || flip_arg < 0) {
+    if (!Pace::Even() || flip_arg < 0) {
         return;
     }
     const u64 id = static_cast<u64>(flip_arg) + 1;
@@ -1364,24 +1614,6 @@ void OnDevice(vk::Device dev) {
         }
         std::printf("Low latency: NVIDIA Reflex %s%s\n",
                     sleep_on ? "on" : "off (markers only)", boost ? " + boost" : "");
-        // PC Latency Stats: the same markers as ETW events (NVIDIA GPUs only, as the Reflex SDK's licence).
-        const char* pcl = std::getenv("BB_PCLSTATS");
-        if (pcl && pcl[0] == '0') {
-            std::printf("Low latency: PCLStats off (BB_PCLSTATS=0)\n");
-        } else {
-            const auto init = reinterpret_cast<BbPclStatsInitFn>(DlssBridgeExport("BbPclStatsInit"));
-            const auto marker =
-                reinterpret_cast<BbPclStatsMarkerFn>(DlssBridgeExport("BbPclStatsMarker"));
-            if (init && marker && init()) {
-                pcl_marker = marker;
-                std::printf("Low latency: PCLStats markers on (PC latency for PresentMon, FrameView "
-                            "and the NVIDIA overlay)\n");
-            } else {
-                std::printf("Low latency: no PCLStats (%s)\n",
-                            init && marker ? "the bridge could not start it"
-                                           : "bbport_dlss.dll missing or without it");
-            }
-        }
     } else {
         anti_lag_update = reinterpret_cast<PFN_vkAntiLagUpdateAMD>(load("vkAntiLagUpdateAMD"));
         if (!anti_lag_update) {
@@ -1447,8 +1679,6 @@ void SetFrameSource(bool found) {
 }
 
 void GameFrameStart(u64 frame, u64 kicked) {
-    BbHitchMark('S');
-    BbTrace::Record(BbTrace::GameFrameStart, frame);
     if (!On()) {
         // the frame rate cap alone (the low latency mode off or not supported here)
         const u64 id = frame + 1;

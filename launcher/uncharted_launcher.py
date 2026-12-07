@@ -12,6 +12,7 @@ needs no Python installation.
 """
 import copy
 import ctypes
+import http.client
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ import queue
 import re
 import runpy
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -28,6 +30,7 @@ import time
 import urllib.request
 import webbrowser
 import zipfile
+import zlib
 
 FROZEN = getattr(sys, 'frozen', False)
 PORT_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent.parent
@@ -50,16 +53,45 @@ if PORTABLE_FILE.is_file():
 NAME = 'Uncharted'
 AUTHOR = 'SuperMedo · fork by Mevlock'  # shown after 'by '
 # This build; GitHub release tags are v<VERSION> (their digits are compared).
-VERSION = '0.3.6.59'  # fork: upstream 0.3.6 + this fork's changes
+VERSION = '0.3.6.68'  # fork: upstream 0.3.6 + this fork's changes
 # Fork: updates come from this fork's own releases (the latest one; -pre tags are published as normal releases).
 RELEASES_API = 'https://api.github.com/repos/Mevlock/uncharted_pc-dev/releases/latest'
 RELEASES_PAGE = 'https://github.com/Mevlock/uncharted_pc-dev/releases/latest'
+# Every release (Advanced > Version): the same repository's list, newest 100.
+RELEASES_LIST_API = 'https://api.github.com/repos/Mevlock/uncharted_pc-dev/releases?per_page=100'
 # This custom build (Mevlock's dev merged into drakolordx7's community build with local fixes) never updates
 # itself or offers an update: a release would replace it. True brings the update check and offer back.
 UPDATES = False
 UPDATE_DIR = Path(tempfile.gettempdir()) / 'uncharted-update'
+# What went wrong after a version switch that worked (the switcher has no window): outside UPDATE_DIR, which the
+# launcher's start clears.
+SWITCH_LOG = Path(tempfile.gettempdir()) / 'uncharted-switch.log'
 # Never copied over an installation by an update (the package does not hold them either).
 USER_FILES = ('user', 'out', 'art', 'bbport.ini', 'input.ini', 'last_run.log', 'launcher_settings.json')
+# Advanced > Version: other releases of the port, none older than OLDEST_SWITCH_VERSION. The release left is kept
+# in versions/<version> next to the launcher (only the most recent one, about 390 MB), for a switch back without a
+# download; Remove backups deletes versions/.
+OLDEST_SWITCH_VERSION = (0, 3, 6, 57)
+VERSIONS_DIR = PORT_DIR / 'versions'
+# versions/.incoming: a downloaded release copied to the installation's drive before a switch (%TEMP% on another).
+INCOMING_DIR = '.incoming'
+# What a release needs to start (every package has them): a kept backup or a source without one of them is not whole.
+WHOLE_RELEASE = ('Uncharted.exe', '_internal', 'bin')
+# The exact release of a package (its tag, as v0.3.6.65.1-test), written by a release build (package.sh): VERSION has
+# no tag suffix, so a test build's backup would otherwise pass for the release with the same number.
+RELEASE_FILE = 'release.txt'
+KEEP_BACKUPS = 1
+# The first release with Advanced > Version: an older one comes back to the newest through its Update button.
+FIRST_SWITCH_VERSION = (0, 3, 6, 65)
+# The top-level entries of the Windows package (packaging/windows/package.sh): what a version switch moves into
+# the backup, together with whatever else the incoming release ships.
+PROGRAM_FILES = ('Uncharted.exe', '_internal', 'Play Uncharted.exe', 'bin', 'launcher', 'scripts', 'shaders',
+                 'notes', 'licenses', 'run.py', 'LICENSE', 'README.txt', 'commit.txt', RELEASE_FILE)
+# Never moved or replaced by a version switch: the player's files, the backups, the opt-in FSR 4 download.
+SWITCH_KEEP = USER_FILES + ('versions', 'fsr4_shaders')
+# The folders a player chooses (the saves folder with the shader cache, the game folders): never inside what a
+# version switch moves or Remove backups deletes (folders_inside).
+PLAYER_FOLDERS = ('user_dir', 'game_dir', 'game_dir_u1', 'game_dir_u2', 'game_dir_u3')
 MAX_LOG_LINES = 6000
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
@@ -89,6 +121,15 @@ FRAME_RATES = [('60', '60 FPS (as on PS4)'), ('120', '120 FPS'), ('144', '144 FP
 # A cap on the frames shown per second (BB_FPS_LIMIT), apart from the rate the games run at:
 # 30 or 45 for a slower PC or a laptop on battery, 90 for a 90 Hz screen.
 # The game's idle job threads (BB_JOB_SLEEP): spinning keeps the camera smooth; sleeping saves CPU.
+# Even presents (vk_low_latency.cpp): each frame shown at an even moment, the world stepped by the same
+# steps. Off (the default setting): BB_EVEN_PRESENT=0, each frame shown as soon as it is ready; Balanced:
+# BB_EVEN_PRESENT=1 with the game's short GPU holds (BB_EVEN_RELEASE=4 when unset); Smoothest: also the full GPU
+# hold (BB_EVEN_RELEASE=1). Every choice sets BB_EVEN_PRESENT; the Environment field still wins over it.
+FRAME_PACING = [('balanced', 'Balanced'), ('smoothest', 'Smoothest (uses more GPU)'), ('off', 'Off')]
+# Even presents are off in the game unless BB_EVEN_PRESENT=1 (opt-in); Smoothest adds the full GPU hold.
+FRAME_PACING_ENV = {'balanced': (('BB_EVEN_PRESENT', '1'),),
+                    'smoothest': (('BB_EVEN_PRESENT', '1'), ('BB_EVEN_RELEASE', '1')),
+                    'off': (('BB_EVEN_PRESENT', '0'),)}
 JOB_THREADS = [('auto', 'Automatic (spin on CPUs with more than 8 threads)'), ('spin', 'Spin (smoothest camera)'),
                ('sleep', 'Sleep (saves CPU)')]
 FPS_LIMITS = [('0', 'Off (the frame rate above)'), ('30', '30 FPS'), ('45', '45 FPS'),
@@ -172,12 +213,14 @@ XESS = ('xess', 'Intel XeSS (Native AA, any GPU)')
 # L and M are the DLSS 4.5 models.
 DLSS_MODELS = [('default', "Driver default (K, DLSS 4)"), ('K', 'K (DLSS 4)'),
                ('L', 'L (DLSS 4.5)'), ('M', 'M (DLSS 4.5)')]
-AA_SHARPNESS = [('0', 'Off'), ('0.2', 'Low'), ('0.4', 'Medium'), ('0.7', 'High'), ('1.0', 'Very high'),
+# 'auto' (FSR quality fix 4): the port picks the upscaler's own default (BbSettings::AutoSharpness: FSR 3.1 0.5,
+# the others Low); a level chosen here is kept as it is.
+AA_SHARPNESS = [('auto', 'Default (per anti-aliasing)'), ('0', 'Off'), ('0.2', 'Low'), ('0.4', 'Medium'), ('0.7', 'High'), ('1.0', 'Very high'),
                 ('1.5', 'Maximum')]
 # Frames generated between two of the game's (BB_FRAME_GEN, BB_FRAME_GEN_MULTIPLIER).
 FRAME_GENERATION = [('off', 'Off'), ('fsr3', 'AMD FSR 3 Frame Generation (any GPU)'),
                     ('dlss', 'NVIDIA DLSS Frame Generation (GeForce RTX 40/50)')]
-LOW_LATENCY = [('0', 'Off'), ('1', 'On'), ('2', 'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)')]
+LOW_LATENCY = [('0', 'Off'), ('1', 'On'), ('2', 'On + boost (NVIDIA: GPU clocks stay up)')]
 # The speaker layout the games are told (BB_SPEAKERS; from drakolordx7's upstream change, PR #392).
 SPEAKERS = [('auto', 'Automatic (the Windows speaker setup)'), ('2', 'Stereo'), ('6', '5.1 surround'),
             ('8', '7.1 surround')]
@@ -295,15 +338,15 @@ FIX_CHOICES = [('auto', 'Automatic'), ('on', 'On'), ('off', 'Off')]
 BACKUP_KEEP = [(n, n) for n in ('3', '5', '10', '20', '50')]
 
 APP_DEFAULTS = {'game_dir': '', 'game_dir_u1': '', 'game_dir_u2': '', 'game_dir_u3': '', 'user_dir': '', 'portable': False, 'start': 'u1', 'language': '1', 'ui_language': '', 'player_name': '',
-                'fullscreen': False, 'perf_log': False, 'pause_in_background': False, 'present_mode': 'Mailbox', 'frame_rate': '60', 'fps_limit': '0', 'show_fps': False, 'hdr': 'off', 'hdr_tone': '2', 'hdr_peak_nits': '1000', 'hdr_paper_white': '203', 'bloom': True, 'depth_of_field': '1', 'skip_intro': False, 'job_threads': 'auto', 'unlock_chapters': False, 'unlock_rewards': False, 'prep_unknown_versions': False, 'skip_friends_notice': True, 'anisotropy': '0', 'full_res_textures': False, 'hires_shadows': False,
+                'fullscreen': False, 'perf_log': False, 'pause_in_background': False, 'present_mode': 'Mailbox', 'frame_rate': '60', 'fps_limit': '0', 'frame_pacing': 'off', 'show_fps': False, 'hdr': 'off', 'hdr_tone': '2', 'hdr_peak_nits': '1000', 'hdr_paper_white': '203', 'bloom': True, 'depth_of_field': '1', 'skip_intro': False, 'job_threads': 'auto', 'unlock_chapters': False, 'unlock_rewards': False, 'prep_unknown_versions': False, 'skip_friends_notice': True, 'anisotropy': '0', 'full_res_textures': False, 'hires_shadows': False, 'character_motion': False,
                 'window_size': '1920x1080', 'render_resolution': '1080', 'ultrawide': 'auto', 'fov': '100', 'scaler': 'fsr1', 'sharpening': '500',
-                'anti_aliasing': 'off', 'dlss_model': 'default', 'aa_sharpness': '0.2', 'frame_generation': 'off', 'low_latency': '0',
+                'anti_aliasing': 'off', 'dlss_model': 'default', 'aa_sharpness': 'auto', 'frame_generation': 'off', 'low_latency': '0',
                 'frame_gen_multiplier': '2', 'speakers': 'auto', 'extra_env': '', 'close_on_play': False,
                 'shader_preparation': 'before', 'preparation_speed': 'all',
                 'mouse_look': True, 'mouse_sensitivity': '1.0', 'mouse_invert_y': False,
                 'mouse_aim_sensitivity': '1.0', 'mouse_vertical': '1.0', 'mouse_camera_vertical': '2.0',
                 'free_view_smoothing': False, 'key_icons': False, 'aim_assist': 'on',
-                'pad_invert_y': False, 'pad_background': False, 'pad_vibration': True, 'pad_vibration_strength': '100', 'walk_speed': '65', 'button_prompts': 'auto', 'xbox_style': 'antik', 'key_bindings': {}, 'pad_bindings': {}, 'check_updates': True, 'notes_hide_after_update': False,
+                'pad_invert_y': False, 'pad_background': False, 'pad_vibration': True, 'pad_vibration_strength': '100', 'walk_speed': '65', 'button_prompts': 'auto', 'xbox_style': 'antik', 'key_bindings': {}, 'pad_bindings': {}, 'check_updates': True, 'show_test_builds': False, 'notes_hide_after_update': False,
                 'auto_backup': True, 'backup_keep': '10', **{key: 'auto' for key in FIXES},
                 'trophy_game': 'u1', 'art_banner': '', 'art_u1': '', 'art_u2': '', 'art_u3': '', 'art_crops': {},
                 **{f'{game}_infinite_{cheat}': False for game, _t, _s, _e in GAMES for cheat in ('health', 'ammo')},
@@ -519,22 +562,62 @@ def shader_cache_dirs(s, key):
     return [p for p in root.glob(f"{info['id']}*") if p.is_dir() and '.' not in p.name]
 
 
+SHADER_PACK = 'shaders.pack'  # the game's shader cache file in each cache folder (gpu .../cache_pack.h)
+
+# The game's shader cache versions (ShaderBinaryVersion.ShaderMetaVersion.PipelineKeyVersion in
+# vk_pipeline_serialization.cpp); tests/test_shader_cache_version.py fails when they differ.
+SHADER_CACHE_VERSIONS = '26.18.10'
+# The port's name in the pack header (bytes 32-47, zero-padded; cache_pack.h PortName). All zero: a pack of this port's
+# test builds before 2026-11-22. Any other name, or another magic: another program's file.
+SHADER_PACK_PORT = b'Uncharted PC'.ljust(16, b'\0')
+
+
+def shader_pack_id(folder):
+    """The id of a cache folder's shaders.pack (16 hex digits, as the game's prepared marker names it), or None.
+    The header: 8-byte magic BBSHPACK, format version (u32), header size (u32), id (u64), little-endian."""
+    try:
+        with open(folder / SHADER_PACK, 'rb') as pack:
+            head = pack.read(64)
+    except OSError:
+        return None
+    if len(head) < 64 or head[:8] != b'BBSHPACK' or int.from_bytes(head[8:12], 'little') != 1 or \
+            head[32:48] not in (SHADER_PACK_PORT, bytes(16)):
+        return None
+    return f"{int.from_bytes(head[16:24], 'little'):016x}"
+
+
+SHADER_MARKER = 'shaders.pack.prepared_'  # + the list's name: the game's prepared marker (cache_storage.h, MarkerPath)
+# The third line of the game's prepared markers (cache_storage.h, MarkerIdentity): only this port writes it.
+SHADER_MARKER_IDENTITY = 'by Uncharted PC (bbport), shader pack format 1'
+
+
 def shaders_prepared(s, key):
-    """True when the game left a marker for the current list (its size in it), False when not, None with no list.
-    The marker's line may go on after the size: AMD and Intel graphics write '<size> clip-jitter <version>' (the
-    upscaler jitter in the vertex shaders changes their pipelines). Comparing the whole line, the launcher said 'not
-    prepared yet' on those cards after every preparation while the game itself found the marker."""
+    """True when the game left its prepared marker for the current list, the current shader cache versions and the
+    shader pack beside it, False when not, None with no list. The marker (shaders.pack.prepared_<list>) has three
+    lines: '<list size> [clip-jitter <version>] cache <shader cache versions>', 'pack <id>' and this port's identity.
+    The clip-jitter part is left out of the comparison: AMD and Intel graphics write it (the upscaler jitter in the
+    vertex shaders changes their pipelines), and comparing it the launcher said 'not prepared yet' on those cards after
+    every preparation while the game itself found the marker. A marker without the cache versions, or with others,
+    was written for shaders the game can no longer use; one of a cleared or damaged pack (a new id) does not count
+    either: the game prepares again once on the page. Other builds' 'prepared_<list>' files in the same folder are
+    not this build's and say nothing about its cache."""
     lists = shader_list(key)
     if not lists:
         return None
     stamp = str(lists[0].stat().st_size)
     for folder in shader_cache_dirs(s, key):
         try:
-            words = (folder / f'prepared_{lists[0].stem}').read_text().split('\n')[0].split()
-            if words and words[0] == stamp:
-                return True
+            lines = [line.strip() for line in (folder / f'{SHADER_MARKER}{lists[0].stem}').read_text().split('\n')]
         except OSError:
-            pass
+            continue
+        words = lines[0].split()
+        if not words or words[0] != stamp:
+            continue
+        if not ('cache' in words[:-1] and words[words.index('cache') + 1] == SHADER_CACHE_VERSIONS):
+            continue
+        pack_id = shader_pack_id(folder)
+        if pack_id and len(lines) > 2 and lines[1] == f'pack {pack_id}' and lines[2] == SHADER_MARKER_IDENTITY:
+            return True
     return False
 
 
@@ -996,6 +1079,11 @@ def game_frame_cap(s):
     return cap if cap < game_environment_frame_rate(s) else 0
 
 
+# The characters' own motion vectors (bbport.ini character_motion; the in-game menu has the same checkbox).
+CHARACTER_MOTION_HINT = ('With DLSS or FSR: more accurate motion for characters, so moving characters smear less. '
+                         'A small CPU cost; applies at the next start.')
+
+
 def game_environment(s, start=None):
     env = dict(os.environ)
     try:
@@ -1031,6 +1119,9 @@ def game_environment(s, start=None):
     cap = game_frame_cap(s)
     if cap:
         env['BB_FPS_LIMIT'] = str(cap)
+    pacing = FRAME_PACING_ENV.get(str(s.get('frame_pacing') or 'off'))
+    for key, value in pacing or ():
+        env[key] = value
     env['BB_WINDOW_SIZE'] = str(s.get('window_size') or '1920x1080')
     sizes = render_sizes(s, start)
     if sizes:
@@ -1207,6 +1298,8 @@ class Launcher:
         self.update_box = None
         self.update_offer = self.update_text = None  # shown again after a language change
         self.updating = False
+        self.releases, self.releases_loading = None, False  # GitHub's release list (Advanced > Version), once loaded
+        self.backups_mb = None  # the size of versions/ in MB, measured when the Advanced page first shows
         self.reader = None
         self.closed = False
         root.title(f'{NAME} — The Nathan Drake Collection for Windows · by {AUTHOR}')
@@ -1605,6 +1698,9 @@ class Launcher:
         dock.pack(fill='both', expand=True)
         self.status = tk.Label(dock, text='', bg=PANEL, fg=MUTED, font=('Segoe UI', 10), anchor='w', justify='left')
         self.status.pack(side='left', padx=24, pady=14)
+        # Beside the status after the game stopped with an error (drain_once), hidden again at the next start.
+        self.crash_log_button = self.pill(dock, _('Open log folder'), self.open_log_folder, background=PANEL,
+                                          padding=(16, 6))
         self.play_button = self.pill(dock, _('Play'), self.play, kind='primary', background=PANEL,
                                      padding=(30, 9), icon='\ue768' if self.font_icon else None)
         self.play_button.pack(side='right', padx=(10, 22), pady=12)
@@ -1670,6 +1766,11 @@ class Launcher:
             self.trophy_info.clear()  # the game folder or the language may have changed
             self.trophy_state = None
             self.render_trophies()
+        elif name == 'advanced' and UPDATES:
+            if self.releases is None and not self.releases_loading:
+                self.releases_loading = True
+                threading.Thread(target=self.load_releases, daemon=True).start()
+            self.show_backups_size()
 
     def build_play(self):
         tk, ttk = self.tk, self.ttk
@@ -2070,6 +2171,10 @@ class Launcher:
                  _('Shows at most this many frames per second, generated frames included. It only '
                    'lowers the rate: a limit at or above what the frame rate (and frame generation) give '
                    'changes nothing. Lower it for a steadier picture on a slower PC or to save power.'))
+        self.row(f, _('Frame pacing'), self.choice(f, 'frame_pacing', FRAME_PACING, 34),
+                 _("Shows frames at even intervals for smoother motion. Off: as before. Balanced: a small extra "
+                   "GPU load. Smoothest: the smoothest, but keeps the GPU busy and uses more power; best on "
+                   "desktop PCs."))
         self.row(f, _('Idle game threads'), self.choice(f, 'job_threads', JOB_THREADS, 34),
                  _('Spinning keeps several CPU cores busy while the game waits for work. Sleeping saves them '
                    '(best for 4-8 thread CPUs) and is just as smooth.'))
@@ -2169,6 +2274,7 @@ class Launcher:
         self.row(f, _('Anti-aliasing sharpness'), self.choice(f, 'aa_sharpness', AA_SHARPNESS, 34),
                  _('Sharpens the picture after the anti-aliasing (DLSS, FSR, TAA), which can look '
                    'slightly soft, most at the upscaled render resolutions.'))
+        self.check(f, 'character_motion', _('Character motion vectors'), _(CHARACTER_MOTION_HINT))
         self.section(f, _('Frame generation'))
         hint = _('Frames made between two of the game\'s, for smoother motion: 60 FPS shows as 120. '
                  'Use Mailbox or Immediate presentation and a display of at least that refresh rate. '
@@ -2180,7 +2286,7 @@ class Launcher:
         self.row(f, _('Multiplier'), self.choice(f, 'frame_gen_multiplier', FRAME_GEN_MULTIPLIERS, 34),
                  _('FSR 3 makes one frame (2×). DLSS makes up to three on a GeForce RTX 50 (4×), '
                    'one on an RTX 40.'))
-        self.row(f, _('Low latency (NVIDIA Reflex / AMD Anti-Lag 2)'), self.choice(f, 'low_latency', LOW_LATENCY, 34),
+        self.row(f, _('Low latency'), self.choice(f, 'low_latency', LOW_LATENCY, 34),
                  _('NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). '
                    'The game waits to read the controller until the GPU is ready for the next frame, so '
                    'what you press shows sooner. It helps most when the GPU is the limit; the FPS '
@@ -2893,6 +2999,8 @@ class Launcher:
                           justify='left').pack(anchor='w')
             self.pill(holder, _('Official releases'), lambda: webbrowser.open(RELEASES_PAGE)
                       ).pack(anchor='w', pady=(8, 0))
+        if UPDATES:
+            self.build_versions(f)
         self.section(f, _('Reset'))
         self.note(f, _('Puts every display, controls, cheats, game and advanced option back to its default. The '
                        'game folders, the saves folder, the console and launcher languages, the player name and '
@@ -2907,6 +3015,239 @@ class Launcher:
         self.pill(self.reset_confirm, _('Reset'), self.reset_all).pack(side='left', padx=(12, 0))
         self.pill(self.reset_confirm, _('Cancel'), self.cancel_reset).pack(side='left', padx=(8, 0))
 
+    def build_versions(self, f):
+        """Advanced > Updates: the Version row (another release of the port, chosen from GitHub's list), the test
+        builds switch, a line for what the switch does or how far it is, and a button per release kept in versions/."""
+        card = self.target(f)
+        holder = self.tk.Frame(card, bg=CARD)
+        self.version_box = self.ttk.Combobox(holder, state='readonly', width=34, values=[])
+        self.version_box.set(f"{VERSION} {_('(installed)')}")
+        self.version_box.pack(side='left')
+        self.version_box.bind('<<ComboboxSelected>>', lambda _e: self.version_selected())
+        self.version_button = self.pill(holder, _('Change version'), self.change_to_selected, padding=(14, 6))
+        self.version_button.pack(side='left', padx=(8, 0))
+        self.row(f, _('Version'), holder,
+                 _('Installed: {}. Another release of the port: go back to an earlier one if this one has a problem, '
+                   'and forward again. Saves, settings and the shader cache stay as they are.').format(VERSION))
+        self.check(f, 'show_test_builds', _('Show test builds (pre-releases)'))
+        self.var('show_test_builds').trace_add('write', lambda *_a: self.show_versions())
+        card = self.target(f)
+        self.version_note = self.tk.Label(card, text='', bg=CARD, fg=GOLD, font=self.font_ui, justify='left',
+                                          wraplength=self.px(640))
+        self.version_note.grid(row=self.next_row(card), column=0, columnspan=2, sticky='w', pady=(8, 0))
+        # Back to <version> for the kept release (not one of the installed version, which an update can leave),
+        # and Remove backups for the whole versions/ folder; neither shows with versions/ empty (Remove backups also
+        # shows for what is left there that is no whole backup).
+        kept = version_backups()
+        self.version_backup_buttons, self.remove_backups_button = [], None
+        if kept or not folder_empty(VERSIONS_DIR):
+            self.backups_holder = self.tk.Frame(card, bg=CARD)
+            self.backups_holder.grid(row=self.next_row(card), column=0, columnspan=2, sticky='w', pady=(4, 0))
+            installed = installed_release()
+            for version, path in [(v, b) for v, b in kept
+                                  if v not in (installed, backup_folder_name(installed))][:KEEP_BACKUPS]:
+                button = self.pill(self.backups_holder, _('Back to {}').format(version),
+                                   lambda v=version, b=path: self.change_version(v, backup=b), padding=(14, 6))
+                button.pack(side='left', padx=(0, 8))
+                button.backup = path
+                self.version_backup_buttons.append(button)
+            self.remove_backups_button = self.pill(self.backups_holder, _('Remove backups'), self.remove_backups,
+                                                   kind='ghost', padding=(12, 6))
+            self.remove_backups_button.pack(side='left')
+            if self.backups_mb is not None:
+                self.remove_backups_button.configure(text=_('Remove backups ({} MB)').format(self.backups_mb))
+        self.version_list = []
+        if self.releases is not None:
+            self.show_versions()
+
+    def show_backups_size(self):
+        """Remove backups (<size>): versions/ measured once, the first time the Advanced page shows."""
+        if not self.remove_backups_button:
+            return
+        if self.backups_mb is None:
+            self.backups_mb = round(folder_size(VERSIONS_DIR) / (1 << 20))
+        self.remove_backups_button.configure(text=_('Remove backups ({} MB)').format(self.backups_mb))
+
+    def refuse_player_folders(self, roots):
+        """Whether a player's folder (the saves folder, a game folder; as set in the window now) is in one of roots,
+        said in a message: a version switch would move it into a backup, and a later prune or Remove backups would
+        delete it."""
+        settings = {**self.app, **{key: v.get() for key, v in self.vars.items()}}
+        inside = folders_inside(settings, roots)
+        if inside:
+            self.messagebox.showinfo(NAME, _("This folder is inside the port's program files or its versions folder, "
+                                             'which a version change moves and Remove backups deletes: {}. Move it '
+                                             'somewhere else and choose it again in the launcher first.'
+                                             ).format(inside[0]))
+        return bool(inside)
+
+    def remove_backups(self):
+        """Deletes versions/ (the kept releases) after a confirmation that says the space it frees."""
+        if self.updating or self.refuse_player_folders([VERSIONS_DIR]):
+            return
+        if self.backups_mb is None:
+            self.backups_mb = round(folder_size(VERSIONS_DIR) / (1 << 20))
+        if not self.messagebox.askyesno(NAME, _('Delete the kept versions? This frees {} MB. The installed version '
+                                                'stays as it is; going back to another one then needs a '
+                                                'download.').format(self.backups_mb)):
+            return
+        try:
+            remove_backups(VERSIONS_DIR)
+        except OSError as error:
+            self.version_note.configure(text=_('Could not remove the backups: {}').format(error), fg='#e07a4f')
+            self.refresh_backups()
+            return
+        self.backups_holder.grid_remove()
+        self.version_backup_buttons, self.remove_backups_button = [], None
+        self.version_note.configure(text=_('Backups removed: {} MB freed.').format(self.backups_mb), fg=MUTED)
+        self.backups_mb = 0
+
+    def refresh_backups(self):
+        """The Back to buttons and the size on Remove backups from versions/ as it is now: after a Remove backups that
+        failed partway, a backup it half deleted is no longer offered."""
+        whole = {path for _v, path in version_backups()}
+        for button in [b for b in self.version_backup_buttons if b.backup not in whole]:
+            button.destroy()
+            self.version_backup_buttons.remove(button)
+        self.backups_mb = None
+        self.show_backups_size()
+
+    def load_releases(self):
+        """Helper thread: GitHub's release list for Advanced > Version (once a session)."""
+        try:
+            releases = github_json(RELEASES_LIST_API)
+            if not isinstance(releases, list):
+                raise ValueError('unexpected answer from GitHub')
+        except (OSError, ValueError) as failure:
+            def failed(error=failure):
+                self.releases_loading = False  # opening the page again tries again
+                if self.version_note.winfo_exists():
+                    self.version_note.configure(text=_('Could not load the list of versions: {}').format(error),
+                                                fg=MUTED)
+            self.ui_calls.put(failed)
+            return
+        self.releases = releases
+        self.ui_calls.put(self.show_versions)
+
+    def show_versions(self):
+        """The Version drop-down filled from the release list (test builds with the switch on), the installed one
+        selected."""
+        if self.releases is None or not self.version_box.winfo_exists():
+            return
+        self.version_list = release_choices(self.releases, bool(self.var('show_test_builds').get()))
+        labels, current = [], installed_release()
+        for name, _url, _page, test in self.version_list:
+            label = f"{name} {_('(installed)')}" if name == current else name
+            labels.append(f"{label} {_('(test build)')}" if test else label)
+        self.version_box.configure(values=labels)
+        installed = [i for i, entry in enumerate(self.version_list) if entry[0] == current]
+        if installed:
+            self.version_box.current(installed[0])
+        else:
+            self.version_box.set(f"{current} {_('(installed)')}")
+        self.version_selected()
+
+    def version_selected(self):
+        """The line under the Version row: what a switch to the chosen release means."""
+        if self.updating:
+            return
+        index = self.version_box.current()
+        current = installed_release()
+        chosen = self.version_list[index][0] if 0 <= index < len(self.version_list) else current
+        # The shader cache version of another release is not known here: the line says it may prepare again.
+        self.version_note.configure(text='' if chosen == current else
+                                    _('This version may prepare its shaders once more.'), fg=GOLD)
+
+    def change_to_selected(self):
+        index = self.version_box.current()
+        if not 0 <= index < len(self.version_list) or self.version_list[index][0] == installed_release():
+            self.version_note.configure(text=_('Choose another version in the list first.'), fg=MUTED)
+            return
+        name, url, page, _test = self.version_list[index]
+        # A release kept in versions/ comes back from there, without a download: only one that says it is this
+        # release (RELEASE_FILE; the backup of a test build has the number of the release without its suffix).
+        backup = next((path for _v, path in version_backups() if release_name(path) == name), None)
+        self.change_version(name, url, page, backup)
+
+    def change_version(self, version, url=None, page=None, backup=None):
+        """Changes the installed release to version: downloaded from url (as an update is), or moved back from
+        backup (a release kept in versions/). A copy of this launcher in UPDATE_DIR does the switch once this window
+        has closed (switch_version): this release goes into versions/<VERSION>, the other one in, and it starts."""
+        if self.process:
+            self.messagebox.showinfo(NAME, _('Close the game before changing the version.'))
+            return
+        if self.updating:
+            return
+        if not FROZEN:  # a source tree changes versions with git
+            webbrowser.open(page or RELEASES_PAGE)
+            return
+        if self.refuse_player_folders([PORT_DIR / name for name in PROGRAM_FILES] + [PORT_DIR / 'versions']):
+            return
+        question = _('Change to version {}? The launcher closes, changes the version and opens again. Saves, '
+                     'settings and the shader cache are kept. Version {} is kept in the versions folder, so you can '
+                     'come back to it.').format(version, installed_release())
+        question += '\n\n' + _('This version may prepare its shaders once more.')
+        if version_tuple(version) < FIRST_SWITCH_VERSION:
+            question += '\n\n' + _('Version {} has no version choice: its Update button brings you back to the newest '
+                                    'version.').format(version)
+        if not self.messagebox.askyesno(NAME, question):
+            return
+        self.updating = True
+        # Update too: a second download would share UPDATE_DIR with this one.
+        buttons = [self.version_button, *self.version_backup_buttons]
+        if self.update_box and self.update_box.winfo_exists():
+            buttons.append(self.update_button)
+        for button in buttons:
+            button.configure(state='disabled')
+
+        def progress(percent):
+            text = _('Downloading version {}… {}%').format(version, percent)
+            if self.version_note.winfo_exists():
+                self.version_note.configure(text=text, fg=GOLD)
+            self.status.configure(text=text, fg=GOLD)
+
+        def failed(error):
+            self.updating = False
+            for button in buttons:
+                if button.winfo_exists():
+                    button.configure(state='normal')
+            if self.version_note.winfo_exists():
+                self.version_note.configure(text=_('Could not change the version: {}').format(error), fg='#e07a4f')
+            self.status.configure(text='', fg=MUTED)
+
+        def start(helper, source):
+            """On the window's thread: the game started during the download (Play stays usable) would hold the
+            installation's files, and this launcher would stay open for it, so the switcher would wait in vain."""
+            if self.process:
+                failed(_('Close the game before changing the version.'))
+                return
+            try:
+                subprocess.Popen([str(helper / 'Uncharted.exe'), '--switch-version', str(PORT_DIR), str(source),
+                                  installed_release(), str(os.getpid())], cwd=str(helper), stdin=subprocess.DEVNULL,
+                                 creationflags=NO_WINDOW)
+            except OSError as error:
+                failed(error)
+                return
+            self.close()
+
+        def work():
+            try:
+                source = backup or download_release(url, lambda percent: self.ui_calls.put(lambda p=percent: progress(p)))
+                # The switch runs from a copy of this launcher outside the installation: it moves this
+                # installation's files, which a launcher running from them could not.
+                helper = UPDATE_DIR / 'switcher'
+                shutil.rmtree(helper, ignore_errors=True)
+                helper.mkdir(parents=True)
+                shutil.copy2(PORT_DIR / 'Uncharted.exe', helper / 'Uncharted.exe')
+                if (PORT_DIR / '_internal').is_dir():
+                    shutil.copytree(PORT_DIR / '_internal', helper / '_internal')
+            except Exception as failure:  # every failure, not only an OSError: never a thread ending in silence
+                shutil.rmtree(UPDATE_DIR, ignore_errors=True)  # the download and the switcher copy
+                self.ui_calls.put(lambda error=failure: failed(error))
+                return
+            self.ui_calls.put(lambda: start(helper, source))
+        threading.Thread(target=work, daemon=True).start()
+
     def build_log(self):
         tk = self.tk
         page = tk.Frame(self.content, bg=SURFACE)
@@ -2917,6 +3258,8 @@ class Launcher:
         head.pack(fill='x', padx=self.px(26), pady=(self.px(18), self.px(14)))
         tk.Label(head, text=_('Log'), bg=SURFACE, fg=TEXT, font=self.font_title).pack(side='left')
         self.pill(head, _('Copy'), self.copy_log, background=SURFACE, padding=(16, 6)).pack(side='right')
+        self.pill(head, _('Open log folder'), self.open_log_folder, background=SURFACE, padding=(16, 6)).pack(
+            side='right', padx=(0, self.px(8)))
         body = tk.Frame(shell, bg=SURFACE)
         body.pack(fill='both', expand=True, padx=self.px(26), pady=(0, self.px(8)))
         self.log = tk.Text(body, bg=CARD, fg='#e3d6bd', insertbackground=TEXT, font=('Cascadia Mono', 9), wrap='none',
@@ -3045,6 +3388,8 @@ class Launcher:
         write_atomic(CONFIG_FILE, json.dumps(self.app, indent=2) + '\n')
         try:
             set_ini('show_fps', '1' if self.app['show_fps'] else '0')
+            # Read by the game at start (bbport.ini); the in-game menu's checkbox is the same setting.
+            set_ini('character_motion', '1' if self.app.get('character_motion') else '0')
         except OSError:
             pass
 
@@ -3174,7 +3519,7 @@ class Launcher:
         if not lists:
             return
         for folder in shader_cache_dirs(s, s['start']):
-            (folder / f'prepared_{lists[0].stem}').unlink(missing_ok=True)
+            (folder / f'{SHADER_MARKER}{lists[0].stem}').unlink(missing_ok=True)
         self.play(prepare=True)
 
     def play(self, prepare=False, collection=False):
@@ -3200,6 +3545,7 @@ class Launcher:
             self.messagebox.showerror(NAME, _('This game is not in the chosen folder.'))
             return
         self.set_log('')
+        self.crash_log_button.pack_forget()
         if not prepare:
             try:
                 made = backup_before_launch(self.app)
@@ -3223,7 +3569,7 @@ class Launcher:
         output, log = subprocess.PIPE, None
         if closing:
             try:
-                log = open_run_log(Path(self.app.get('user_dir') or DATA_DIR / 'user'))
+                log = open_run_log(log_location(self.app)[0])
                 log.write(log_header(self.app))
                 log.flush()
                 output = log
@@ -3268,8 +3614,7 @@ class Launcher:
         header = log_header(self.app)
         self.output.put(header)  # also on the Log page: copied logs name the build too
         try:
-            log_dir = Path(self.app.get('user_dir') or DATA_DIR / 'user')
-            log = open_run_log(log_dir)
+            log = open_run_log(log_location(self.app)[0])
             log.write(header)
         except OSError:
             pass
@@ -3326,6 +3671,7 @@ class Launcher:
                         reason = self.last_problem or _('see the Log page')
                         self.status.configure(text=_('The game stopped: {}').format(reason[:110]),
                                               fg='#e07a4f')
+                        self.crash_log_button.pack(side='left', pady=12)
                         self.show('log')
                     # It crashed (not Stop, not closing the window): say why, also with files left unsaved.
                     if not self.stopping and code != 0:
@@ -3414,15 +3760,17 @@ class Launcher:
                      2: _('Step 2 of 3: compiling them for your graphics card'), 3: _('Finishing…'),
                      4: _('Step 3 of 3: saving the prepared shaders'),
                      5: _('Step 1 of 3: finding the shaders in your game files (only this once)')}
+            steps[6] = _('Moving the shader cache into one file (only this once)')
         else:
             steps = {0: _('Starting…'), 1: _('Step 1 of 2: reading the shaders'),
                      2: _('Step 2 of 2: compiling them for your graphics card'), 3: _('Finishing…'),
                      4: _('Saving the prepared shaders'),
                      5: _('Step 1 of 2: finding the shaders in your game files (only this once)')}
+            steps[6] = _('Moving the shader cache into one file (only this once)')
         text = f'{steps.get(step, "")}   {percent} %'
         if step == 5 and total:
             text += f'   ({done / 1024:.1f} / {total / 1024:.1f} GB)'  # the scan counts MiB
-        elif step in (1, 2, 4) and total:
+        elif step in (1, 2, 4, 6) and total:  # 6: an earlier build's cache files moved into one file
             text += f'   ({done} / {total})'
         if left.strip():
             text += f' · {left.strip()}'
@@ -3449,6 +3797,18 @@ class Launcher:
         self.log.delete('1.0', 'end')
         self.log.insert('end', text)
         self.log.configure(state='disabled')
+
+    def open_log_folder(self):
+        """The folder of last_run.log in Explorer, the log selected when there is one."""
+        folder, log = log_location(self.app)
+        try:
+            if log:
+                subprocess.Popen(f'explorer /select,"{log.resolve()}"')
+            else:
+                folder.mkdir(parents=True, exist_ok=True)
+                os.startfile(str(folder))
+        except OSError as error:  # a saves folder on a drive that is not there (an unplugged USB drive)
+            self.messagebox.showerror(NAME, str(error))
 
     def copy_log(self):
         self.root.clipboard_clear()
@@ -3610,6 +3970,8 @@ class Launcher:
             self.status.configure(text=_('Version {} is available.').format(version), fg=GOLD)
 
     def install_update(self, version, url, page):
+        if self.updating:  # a version change (or this update) is downloading into UPDATE_DIR
+            return
         if self.process:
             self.messagebox.showinfo(NAME, _('Close the game before updating.'))
             return
@@ -3627,38 +3989,34 @@ class Launcher:
             self.update_text = _('Downloading version {}… {}%').format(version, percent)
             self.update_label.configure(text=self.update_text)
 
-        def work():
+        def failed(error):
+            self.updating, self.update_text = False, None
+            self.update_button.configure(state='normal')
+            self.update_label.configure(text=_('Version {} is available.').format(version))
+            self.messagebox.showerror(NAME, _('Update failed: {}').format(error))
+
+        def start(new):
+            """On the window's thread: not over a game started during the download (as in change_version)."""
+            if self.process:
+                failed(_('Close the game before updating.'))
+                return
+            # The new launcher copies itself over this installation once this one has closed.
             try:
-                shutil.rmtree(UPDATE_DIR, ignore_errors=True)
-                UPDATE_DIR.mkdir(parents=True, exist_ok=True)
-                archive = UPDATE_DIR / 'update.zip'
-                request = urllib.request.Request(url, headers={'User-Agent': 'uncharted-launcher'})
-                with urllib.request.urlopen(request, timeout=60) as response, open(archive, 'wb') as out:
-                    total, done, shown = int(response.headers.get('Content-Length') or 0), 0, -1
-                    while chunk := response.read(1 << 20):
-                        out.write(chunk)
-                        done += len(chunk)
-                        percent = done * 100 // total if total else 0
-                        if percent != shown:
-                            shown = percent
-                            self.ui_calls.put(lambda p=percent: progress(p))
-                with zipfile.ZipFile(archive) as package:
-                    package.extractall(UPDATE_DIR / 'new')
-                archive.unlink()
-                new = next((p.parent for p in (UPDATE_DIR / 'new').rglob('Uncharted.exe')), None)
-                if not new:
-                    raise OSError('Uncharted.exe is missing from the download')
-                # The new launcher copies itself over this installation once this one has closed.
                 subprocess.Popen([str(new / 'Uncharted.exe'), '--install-update', str(PORT_DIR), str(os.getpid())],
                                  cwd=str(new), stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
-                self.ui_calls.put(self.close)
-            except (OSError, zipfile.BadZipFile) as failure:
-                def failed(error=failure):
-                    self.updating, self.update_text = False, None
-                    self.update_button.configure(state='normal')
-                    self.update_label.configure(text=_('Version {} is available.').format(version))
-                    self.messagebox.showerror(NAME, _('Update failed: {}').format(error))
-                self.ui_calls.put(failed)
+            except OSError as error:
+                failed(error)
+                return
+            self.close()
+
+        def work():
+            try:
+                new = download_release(url, lambda percent: self.ui_calls.put(lambda p=percent: progress(p)))
+            except Exception as failure:  # every failure, not only an OSError (as in change_version)
+                shutil.rmtree(UPDATE_DIR, ignore_errors=True)
+                self.ui_calls.put(lambda error=failure: failed(error))
+                return
+            self.ui_calls.put(lambda: start(new))
         threading.Thread(target=work, daemon=True).start()
 
     def clear_cache(self):
@@ -3816,16 +4174,395 @@ def release_notes(limit=5):
     return notes
 
 
+def github_json(url):
+    """The JSON answer of a GitHub API request. A connection that ends partway is an OSError too (http.client's
+    IncompleteRead is not one, and ended the helper thread that asked)."""
+    request = urllib.request.Request(url, headers={'Accept': 'application/vnd.github+json',
+                                                   'User-Agent': 'uncharted-launcher'})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return json.load(response)
+    except http.client.HTTPException as error:
+        raise OSError(f'the answer from GitHub stopped partway ({error!r})') from error
+
+
+def release_zip(release):
+    """The download URL of a GitHub release's zip (None without one)."""
+    return next((asset.get('browser_download_url') for asset in release.get('assets') or []
+                 if isinstance(asset, dict) and str(asset.get('name') or '').lower().endswith('.zip')), None)
+
+
 def latest_release():
     """(version, zip URL, page URL, release notes) of the newest GitHub release."""
-    request = urllib.request.Request(RELEASES_API, headers={'Accept': 'application/vnd.github+json',
-                                                            'User-Agent': 'uncharted-launcher'})
-    with urllib.request.urlopen(request, timeout=15) as response:
-        release = json.load(response)
+    release = github_json(RELEASES_API)
     version = '.'.join(re.findall(r'\d+', release['tag_name']))
-    url = next((asset['browser_download_url'] for asset in release.get('assets', [])
-                if asset.get('name', '').lower().endswith('.zip')), None)
-    return version, url, release.get('html_url') or RELEASES_PAGE, release.get('body') or ''
+    return version, release_zip(release), release.get('html_url') or RELEASES_PAGE, release.get('body') or ''
+
+
+def release_choices(releases, test_builds=False, oldest=OLDEST_SWITCH_VERSION):
+    """The releases Advanced > Version offers, from GitHub's release list: [(name, zip URL, page URL, test build)],
+    newest first. name is the tag without its 'v' (a test build keeps its suffix: 0.3.6.58.1-test-reflex). Left out:
+    drafts, releases without a zip, ones older than oldest, and test builds (GitHub pre-releases) unless test_builds.
+    A release comes before the test builds with the same number."""
+    found = []
+    for release in releases:
+        if not isinstance(release, dict):
+            continue
+        tag, url = str(release.get('tag_name') or ''), release_zip(release)
+        test = bool(release.get('prerelease'))
+        if release.get('draft') or not url or version_tuple(tag) < oldest or (test and not test_builds):
+            continue
+        found.append((tag[1:] if tag[:1] in 'vV' else tag, url, release.get('html_url') or RELEASES_PAGE, test))
+    return sorted(found, key=lambda r: (version_tuple(r[0]), not r[3]), reverse=True)
+
+
+def download_release(url, progress):
+    """Downloads a release's zip into UPDATE_DIR and unpacks it there; returns the folder that holds its
+    Uncharted.exe. progress(percent) is called on this thread as the download goes on. Every failure is an OSError
+    (a cut connection, a damaged zip: zlib.error, EOFError and http.client errors are not) and leaves nothing in
+    UPDATE_DIR."""
+    shutil.rmtree(UPDATE_DIR, ignore_errors=True)
+    try:
+        UPDATE_DIR.mkdir(parents=True, exist_ok=True)
+        archive = UPDATE_DIR / 'update.zip'
+        request = urllib.request.Request(url, headers={'User-Agent': 'uncharted-launcher'})
+        with urllib.request.urlopen(request, timeout=60) as response, open(archive, 'wb') as out:
+            length = str(response.headers.get('Content-Length') or '')
+            total, done, shown = int(length) if length.isdigit() else 0, 0, -1  # a malformed size: no percentage
+            while chunk := response.read(1 << 20):
+                out.write(chunk)
+                done += len(chunk)
+                percent = done * 100 // total if total else 0
+                if percent != shown:
+                    shown = percent
+                    progress(percent)
+        if total and done != total:  # the connection ended early (read returns no error for that)
+            raise OSError(f'the download stopped after {done >> 20} of {total >> 20} MB')
+        try:
+            with zipfile.ZipFile(archive) as package:
+                package.extractall(UPDATE_DIR / 'new')
+        except (zipfile.BadZipFile, zlib.error, EOFError, ValueError, NotImplementedError, RuntimeError) as error:
+            # NotImplementedError: a compression method zipfile has not; RuntimeError: an encrypted member
+            raise OSError(f'the download is damaged ({error})') from error
+        archive.unlink()
+        new = next((p.parent for p in (UPDATE_DIR / 'new').rglob('Uncharted.exe')), None)
+        if not new:
+            raise OSError('Uncharted.exe is missing from the download')
+        return new
+    except http.client.HTTPException as error:
+        shutil.rmtree(UPDATE_DIR, ignore_errors=True)
+        raise OSError(f'the download stopped ({error!r})') from error
+    except BaseException:
+        shutil.rmtree(UPDATE_DIR, ignore_errors=True)
+        raise
+
+
+def wait_for_process(pid):
+    """Waits (up to a minute) for the process pid to end."""
+    kernel = ctypes.windll.kernel32
+    handle = kernel.OpenProcess(0x00100000, False, int(pid))  # SYNCHRONIZE
+    if handle:
+        kernel.WaitForSingleObject(handle, 60000)
+        kernel.CloseHandle(handle)
+
+
+def release_name(folder):
+    """The exact release the package in folder is, from its RELEASE_FILE (the tag without its 'v', as
+    0.3.6.65.1-test); None without one."""
+    try:
+        tag = (Path(folder) / RELEASE_FILE).read_text(encoding='utf-8').strip()
+    except (OSError, ValueError):
+        return None
+    return (tag[1:] if tag[:1] in 'vV' else tag) or None
+
+
+def installed_release():
+    """The exact release installed: release_name(PORT_DIR) when it is one of VERSION (a release or a test build of
+    that number), else VERSION (a build made without a tag)."""
+    name = release_name(PORT_DIR)
+    return name if name and (name == VERSION or name.startswith(VERSION + '-')) else VERSION
+
+
+def backup_folder_name(version):
+    """The folder in versions/ that keeps a release: its name, with anything a folder name cannot hold replaced."""
+    return re.sub(r'[^0-9A-Za-z._-]', '_', version) or 'unknown'
+
+
+def version_backups(folder=None):
+    """[(version, path)] of the releases kept in versions/, the most recently left first (version: the exact release
+    from its RELEASE_FILE, else the folder's name). Only a whole one counts
+    (whole_release: not one a stopped switch or a deletion left half made)."""
+    folder = Path(folder or VERSIONS_DIR)
+    try:
+        found = [p for p in folder.iterdir() if p.is_dir() and p.name != INCOMING_DIR and whole_release(p)]
+    except OSError:
+        return []
+
+    def left(path):  # one deleted since the listing sorts last (version_backups runs while the page is built)
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0
+    return [(release_name(p) or p.name, p) for p in sorted(found, key=left, reverse=True)]
+
+
+def whole_release(folder):
+    """Whether folder holds what a release needs to start (WHOLE_RELEASE). switch_files moves Uncharted.exe last,
+    so a backup it stopped making partway has none."""
+    folder = Path(folder)
+    return (folder / 'Uncharted.exe').is_file() and all((folder / name).is_dir() for name in WHOLE_RELEASE[1:])
+
+
+def prune_backups(folder=None, keep=KEEP_BACKUPS):
+    """Deletes all but the keep most recent backups in versions/, and anything else in it that is no backup."""
+    folder = Path(folder or VERSIONS_DIR)
+    kept = {path for _v, path in version_backups(folder)[:keep]}
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return
+    for path in entries:
+        if path in kept:
+            continue
+        if path.is_dir():
+            remove_tree(path, ignore_errors=True)
+        else:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:  # a locked or read-only file: left, as remove_tree(ignore_errors) leaves one
+                pass
+
+
+def folders_inside(settings, roots):
+    """The player's folders in settings (PLAYER_FOLDERS) that are one of roots or lie inside one (compared as Windows
+    does: case and / or \\ aside, links followed)."""
+    def norm(path):
+        return Path(os.path.normcase(os.path.realpath(path)))
+    roots = [norm(root) for root in roots]
+    found = []
+    for key in PLAYER_FOLDERS:
+        value = str(settings.get(key) or '').strip()
+        if value and any(norm(value).is_relative_to(root) for root in roots):
+            found.append(value)
+    return found
+
+
+def folder_empty(folder):
+    """Whether folder has nothing in it (or is not there)."""
+    try:
+        return not any(Path(folder).iterdir())
+    except OSError:
+        return True
+
+
+def remove_tree(folder, ignore_errors=False):
+    """shutil.rmtree that also deletes read-only files (shutil.rmtree stops at one with access denied)."""
+    def writable(function, path, _error):
+        os.chmod(path, stat.S_IWRITE)
+        function(path)
+    try:
+        shutil.rmtree(folder, onexc=writable)
+    except OSError:
+        if not ignore_errors:
+            raise
+
+
+def folder_size(folder):
+    """The bytes of every file under folder (0 without it)."""
+    total = 0
+    for root, _dirs, files in os.walk(folder):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def remove_backups(folder=None):
+    """Deletes versions/ with every release kept in it; raises when something in it could not be deleted."""
+    folder = Path(folder or VERSIONS_DIR)
+    if folder.exists():
+        remove_tree(folder)
+
+
+def same_drive(a, b):
+    """Whether a and b are on one volume, so that a rename between them moves nothing."""
+    try:
+        return os.stat(a).st_dev == os.stat(b).st_dev
+    except OSError:
+        return False
+
+
+def stage_release(source, versions):
+    """The release in source on the installation's drive, for switch_files (which only renames): source itself when
+    it is there already (a kept backup, a download with %TEMP% on the same drive), else a copy of its program files in
+    versions/INCOMING_DIR (%TEMP% on C:, the port on D:). A failed copy is removed and raised; the installation is not
+    touched either way."""
+    source, versions = Path(source), Path(versions)
+    versions.mkdir(parents=True, exist_ok=True)
+    if same_drive(source, versions):
+        return source
+    staged = versions / INCOMING_DIR
+    remove_tree(staged, ignore_errors=True)  # what a switch stopped partway left
+    try:
+        staged.mkdir()
+        for entry in source.iterdir():
+            if entry.name in SWITCH_KEEP:
+                continue
+            if entry.is_dir():
+                shutil.copytree(entry, staged / entry.name)
+            else:
+                shutil.copy2(entry, staged / entry.name)
+    except OSError:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    return staged
+
+
+class SwitchIncomplete(OSError):
+    """A switch that failed and could not move every file back: the files of the release that was installed
+    (old) and of the one coming in (new) are split over folders, {folder: [names]} each. Never tried again, and
+    nothing of it is deleted (a second attempt would delete the backup, the only copy of what stayed in it)."""
+    def __init__(self, cause, old, new):
+        super().__init__(f'{cause}; not every file could be moved back')
+        self.cause, self.old, self.new = cause, old, new
+
+
+def rename_retried(source, destination, tries=5):
+    """os.rename, tried again for a moment (tries x 0.2 s) while a file in it is held, as by an antivirus scan of a
+    folder just renamed. Returns whether it moved."""
+    for attempt in range(tries):
+        try:
+            os.rename(source, destination)
+            return True
+        except OSError:
+            if attempt + 1 < tries:
+                time.sleep(0.2)
+    return False
+
+
+def switch_files(target, source, backup):
+    """Moves the release installed in target (its program files, never SWITCH_KEEP) into backup, then moves the
+    release in source (a kept backup or stage_release's folder, on target's drive) into target. Every move is a rename
+    (os.rename: all or nothing, never a copy; shutil.move copied a folder it could not rename, as one with a file in
+    use, and then deleted it from target partway). On a failure every moved entry goes back where it was and the error
+    is raised, so target holds one whole release either way; when a move back fails too, SwitchIncomplete says where
+    each release's files are, and nothing is deleted. source is removed once empty."""
+    target, source, backup = Path(target), Path(source), Path(backup)
+    if not whole_release(source):
+        missing = [name for name in WHOLE_RELEASE if not (source / name).exists()]
+        raise OSError(f"{', '.join(missing) or 'Uncharted.exe'} is missing from {source}")
+    # Uncharted.exe moves last: a backup a stopped switch left half made has none (whole_release).
+    last = lambda name: (name == 'Uncharted.exe', name)  # noqa: E731
+    incoming = sorted((p.name for p in source.iterdir() if p.name not in SWITCH_KEEP), key=last)
+    leaving = sorted((name for name in set(PROGRAM_FILES) | set(incoming)
+                      if name not in SWITCH_KEEP and (target / name).exists()), key=last)
+    if backup.exists():
+        remove_tree(backup)  # an earlier backup of the same release
+    backup.mkdir(parents=True)
+    moved, arrived = [], []
+    try:
+        for name in leaving:
+            os.rename(target / name, backup / name)
+            moved.append(name)
+        for name in incoming:
+            os.rename(source / name, target / name)
+            arrived.append(name)
+    except OSError as failure:
+        new_stuck = [name for name in reversed(arrived) if not rename_retried(target / name, source / name)]
+        old_stuck = [name for name in reversed(moved) if not rename_retried(backup / name, target / name)]
+        if new_stuck or old_stuck:
+            old = {target: [name for name in leaving if name not in old_stuck], backup: old_stuck}
+            new = {target: new_stuck, source: [name for name in incoming if name not in new_stuck]}
+            raise SwitchIncomplete(failure, *({folder: sorted(names) for folder, names in where.items() if names}
+                                              for where in (old, new))) from failure
+        try:
+            backup.rmdir()  # empty again (never rmtree: it held the release a moment ago)
+        except OSError:
+            pass
+        raise
+    try:
+        os.utime(backup)  # the time version_backups orders the backups by: now, the moment this release was left
+    except OSError as error:  # the switch itself is done
+        switch_log(f'could not set the time of {backup}: {error}')
+    try:
+        source.rmdir()
+    except OSError:
+        pass
+
+
+def switch_version(target, source, version, wait_pid):
+    """--switch-version TARGET SOURCE VERSION PID, run by a copy of the launcher in UPDATE_DIR (none of its own files
+    are in TARGET): waits for the launcher to close, moves the installed release VERSION into
+    TARGET/versions/VERSION and the one in SOURCE into TARGET (switch_files), keeps the most recent backup and starts
+    the launcher in TARGET. The saves, settings and shader cache are not touched. A download on another drive is
+    copied next to the installation first (stage_release), so that the switch itself only renames."""
+    target = Path(target)
+    wait_for_process(wait_pid)
+    backup = target / 'versions' / backup_folder_name(version)
+    error = None
+    try:
+        staged = stage_release(source, target / 'versions')
+    except OSError as failure:  # the copy to the installation's drive (a full disk): nothing was changed
+        staged, error = None, failure
+    for _attempt in range(30 if staged else 0):
+        try:
+            switch_files(target, staged, backup)
+            error = None
+            if Path(staged) != Path(source):
+                shutil.rmtree(source, ignore_errors=True)  # the download, copied in
+            break
+        except SwitchIncomplete as failure:  # the files are split: not tried again, nothing deleted, nothing started
+            ctypes.windll.user32.MessageBoxW(None, incomplete_message(failure, version, target), NAME, 0x10)
+            return 1
+        except PermissionError as failure:  # a file still in use (the launcher is closing): tried again
+            error = failure
+            time.sleep(1)
+        except OSError as failure:  # anything else (a full disk): not tried again
+            error = failure
+            break
+    if error:
+        if staged and Path(staged) != Path(source):
+            shutil.rmtree(staged, ignore_errors=True)
+        ctypes.windll.user32.MessageBoxW(None, _('Could not change the version: {}').format(error), NAME, 0x10)
+        start_launcher(target)
+        return 1
+    # The switch is done: what fails from here on is logged and changes neither the restart nor the result.
+    try:
+        prune_backups(target / 'versions')
+    except OSError as error:
+        switch_log(f'could not remove the older backups: {error}')
+    start_launcher(target)
+    return 0
+
+
+def switch_log(text):
+    """A line in SWITCH_LOG."""
+    try:
+        with open(SWITCH_LOG, 'a', encoding='utf-8') as log:
+            log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
+    except OSError:
+        pass
+
+
+def start_launcher(target):
+    """The switcher's last step: the launcher in target started (a failure only logged)."""
+    try:
+        subprocess.Popen([str(target / 'Uncharted.exe')], cwd=str(target))
+    except OSError as error:
+        switch_log(f"could not start {target / 'Uncharted.exe'}: {error}")
+
+
+def incomplete_message(failure, version, target):
+    """The switcher's message for SwitchIncomplete: which folder holds which release's files."""
+    lines = [_('Could not change the version, and not every file could be moved back: {}').format(failure.cause), '']
+    lines += [_('Files of version {} (the one installed before), in {}: {}').format(version, folder, ', '.join(names))
+              for folder, names in failure.old.items()]
+    lines += [_('Files of the version you were changing to, in {}: {}').format(folder, ', '.join(names))
+              for folder, names in failure.new.items()]
+    return '\n'.join(lines + ['', _('Nothing was deleted. To use version {} again, move its files back into {}.'
+                                    ).format(version, target)])
 
 
 def install_update(target, wait_pid):
@@ -3833,12 +4570,13 @@ def install_update(target, wait_pid):
     waits for the old launcher to close, copies this version over TARGET (never the saves,
     settings or art) and starts it."""
     target = Path(target)
-    kernel = ctypes.windll.kernel32
-    handle = kernel.OpenProcess(0x00100000, False, int(wait_pid))  # SYNCHRONIZE
-    if handle:
-        kernel.WaitForSingleObject(handle, 60000)
-        kernel.CloseHandle(handle)
+    wait_for_process(wait_pid)
     ignore = shutil.ignore_patterns(*USER_FILES)
+    if not (PORT_DIR / RELEASE_FILE).exists():  # the copy-over would leave the old release's one
+        try:
+            (target / RELEASE_FILE).unlink(missing_ok=True)
+        except OSError:
+            pass  # installed_release() still checks it against VERSION
     for attempt in range(30):
         try:
             shutil.copytree(PORT_DIR, target, dirs_exist_ok=True, ignore=ignore)
@@ -3875,8 +4613,22 @@ def log_header(settings, start=None):
                  else '; no shipped shader index: the game files are scanned once (Advanced override)'
                  if needs_index_scan(settings, start)
                  else '; shader preparation off: no index for it')
+    # The shader cache the game uses: BB_GPU_CACHE_DIR when the environment or the extra variables set it (run.py
+    # takes it as it is), else the port's own folder.
+    cache = os.environ.get('BB_GPU_CACHE_DIR') or DATA_DIR / 'user' / 'cache'
+    for item in str(settings.get('extra_env') or '').split():
+        if item.startswith('BB_GPU_CACHE_DIR='):
+            cache = item.split('=', 1)[1]
     return (f'Port: {NAME} {build} in {PORT_DIR}, starting {start}\n'
-            f'Folders: saves {saves}, shader cache {DATA_DIR / "user" / "cache"}\n{game}\n')
+            f'Folders: saves {saves}, shader cache {cache}\n{game}\n')
+
+
+def log_location(settings):
+    """(folder, file) of last_run.log: the folder is the saves folder (Game page), else user/ next to the
+    launcher; file is its last_run.log, None while there is none yet."""
+    folder = Path(settings.get('user_dir') or DATA_DIR / 'user')
+    log = folder / 'last_run.log'
+    return folder, log if log.is_file() else None
 
 
 def open_run_log(log_dir, keep=5):
@@ -3897,8 +4649,7 @@ def play_without_window(settings):
     """--play [u1|u2|u3]: the game with the saved settings (shortcuts, Steam); output to the console
     when there is one and to <saves folder>/last_run.log."""
     attach_stdio()
-    log_dir = Path(settings.get('user_dir') or DATA_DIR / 'user')
-    with open_run_log(log_dir) as log:
+    with open_run_log(log_location(settings)[0]) as log:
         log.write(log_header(settings))
         try:
             made = backup_before_launch(settings)
@@ -3926,6 +4677,8 @@ def main():
         sys.exit(run_role(args))
     if args[:1] == ['--install-update'] and len(args) == 3:
         sys.exit(install_update(args[1], args[2]))
+    if args[:1] == ['--switch-version'] and len(args) == 5:
+        sys.exit(switch_version(*args[1:]))
     if FROZEN and UPDATE_DIR not in PORT_DIR.parents:
         shutil.rmtree(UPDATE_DIR, ignore_errors=True)  # what a finished update left behind
     settings = load_settings()

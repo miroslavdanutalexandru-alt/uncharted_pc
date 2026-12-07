@@ -356,8 +356,20 @@ class PillButton:
     def grid(self, **kw):
         self.canvas.grid(**kw)
 
+    def pack_forget(self):
+        self.canvas.pack_forget()
+
+    def grid_remove(self):
+        self.canvas.grid_remove()
+
     def lift(self):
         self.canvas.lift()
+
+    def winfo_exists(self):
+        return self.canvas.winfo_exists()
+
+    def destroy(self):
+        self.canvas.destroy()
 
 
 class NavTab:

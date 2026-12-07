@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "video_core/chained_writes.h"
-#include "bbport_trace.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -45,7 +43,6 @@
 #include "video_core/texture_cache/button_prompts.h"
 #include "bbport_keyicons.h"
 #include "video_core/texture_cache/host_compatibility.h"
-#include "core/libraries/videoout/game_frame.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/texture_cache/tile_manager.h"
 
@@ -62,6 +59,85 @@ bool TextureCache::KeepHtileClears() {
     return enabled;
 }
 
+
+namespace StencilClearLog {
+namespace {
+struct Plane {
+    std::atomic<VAddr> address{0};
+    std::atomic<u32> size{0};
+    std::atomic<u32> logged{0}; ///< bit per Path
+};
+constexpr u32 MaxPlanes = 16;
+std::array<Plane, MaxPlanes> planes;
+std::atomic<u32> num_planes{0};
+std::mutex plane_mutex;
+} // namespace
+
+void NotePlane(VAddr address, u32 size) {
+    if (!address || !size || num_planes.load(std::memory_order_acquire) >= MaxPlanes) {
+        return;
+    }
+    std::scoped_lock lk{plane_mutex};
+    const u32 n = num_planes.load(std::memory_order_relaxed);
+    for (u32 i = 0; i < n; ++i) {
+        if (planes[i].address.load(std::memory_order_relaxed) == address) {
+            planes[i].size.store(std::max(size, planes[i].size.load(std::memory_order_relaxed)),
+                                 std::memory_order_relaxed);
+            return;
+        }
+    }
+    if (n >= MaxPlanes) {
+        return;
+    }
+    planes[n].address.store(address, std::memory_order_relaxed);
+    planes[n].size.store(size, std::memory_order_relaxed);
+    num_planes.store(n + 1, std::memory_order_release);
+}
+
+void NoteWrite(Path path, VAddr address, u64 size, u64 detail) {
+    const u32 n = num_planes.load(std::memory_order_acquire);
+    for (u32 i = 0; i < n; ++i) {
+        Plane& plane = planes[i];
+        const VAddr base = plane.address.load(std::memory_order_relaxed);
+        const u64 plane_size = plane.size.load(std::memory_order_relaxed);
+        if (address >= base + plane_size || address + std::max<u64>(size, 1) <= base) {
+            continue;
+        }
+        const u32 bit = 1u << static_cast<u32>(path);
+        if (plane.logged.fetch_or(bit, std::memory_order_relaxed) & bit) {
+            continue;
+        }
+        switch (path) {
+        case Path::DbClear:
+            std::printf("Stencil clear log: plane %#llx (%llu bytes) cleared by the depth block "
+                        "(stencil clear enable, value %#llx)\n",
+                        static_cast<unsigned long long>(base),
+                        static_cast<unsigned long long>(plane_size),
+                        static_cast<unsigned long long>(detail));
+            break;
+        case Path::ShaderWrite:
+            std::printf("Stencil clear log: plane %#llx (%llu bytes) written by shader %016llx "
+                        "(%#llx+%#llx; the host stencil is not changed by it)\n",
+                        static_cast<unsigned long long>(base),
+                        static_cast<unsigned long long>(plane_size),
+                        static_cast<unsigned long long>(detail),
+                        static_cast<unsigned long long>(address),
+                        static_cast<unsigned long long>(size));
+            break;
+        case Path::DmaWrite:
+            std::printf("Stencil clear log: plane %#llx (%llu bytes) written by a CP DMA "
+                        "(%#llx+%#llx, %s %#llx; the host stencil is not changed by it)\n",
+                        static_cast<unsigned long long>(base),
+                        static_cast<unsigned long long>(plane_size),
+                        static_cast<unsigned long long>(address),
+                        static_cast<unsigned long long>(size),
+                        detail == ~u64{0} ? "copy" : "fill", static_cast<unsigned long long>(detail));
+            break;
+        }
+        std::fflush(stdout);
+    }
+}
+} // namespace StencilClearLog
 
 static constexpr u64 PageShift = 12;
 static constexpr u64 NumFramesBeforeRemoval = 32;
@@ -393,13 +469,7 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size, bool before_write) 
                 stat.write_min = std::min(stat.write_min, offset);
                 stat.write_max = std::max(stat.write_max, offset + size);
             }
-            if (before_write) {
-                BbStats::write_fault_image_pages.fetch_add(1, std::memory_order_relaxed);
-            }
             if (!PunchWatchHole(image, addr)) {
-                if (before_write) {
-                    BbStats::write_fault_images_untracked.fetch_add(1, std::memory_order_relaxed);
-                }
                 UntrackImage(image_id);
             }
         } else if (pages_end < image_end) {
@@ -1502,6 +1572,7 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
         }
         Image& stencil_image = slot_images[stencil_id];
         TouchImage(stencil_image);
+        StencilClearLog::NotePlane(desc.info.stencil_addr, desc.info.stencil_size);
         // bbport (upstream PR #742): the insert above can move every image, so image is looked
         // up again.
         stencil_image.AssociateDepth(image_id, slot_images[image_id].image_uid);
@@ -1604,13 +1675,13 @@ void TextureCache::KeyIconWorker(std::stop_token stop) {
         key_icon_jobs.pop_front();
         key_icon_busy = true;
         lock.unlock();
-        bool keep = BbKeyIcons::PaintState(job.pulse_mask) == job.state; // (not when the device changed since)
+        bool keep = BbKeyIcons::PaintState(job.pulse_mask, job.atlas != 0) == job.state; // (not when it changed since)
         bool changed = false;
         if (keep) {
             changed = job.atlas == 2   ? BbKeyIcons::PatchU3Atlas(job.canonical, job.data.data(), job.width, job.height)
                       : job.atlas == 1 ? BbKeyIcons::PatchU1Atlas(job.data.data(), job.width, job.height)
                                        : BbKeyIcons::PatchU1Texture(job.canonical, job.data.data(), job.data.size(), job.levels);
-            keep = BbKeyIcons::PaintState(job.pulse_mask) == job.state;
+            keep = BbKeyIcons::PaintState(job.pulse_mask, job.atlas != 0) == job.state;
         }
         lock.lock();
         key_icon_busy = false;
@@ -1619,8 +1690,11 @@ void TextureCache::KeyIconWorker(std::stop_token stop) {
                 key_icon_painted.clear(); // (a few dozen textures and states at most; a bound for the long session)
             }
             key_icon_painted[{job.hash, job.state}] = KeyIconPainted{changed, changed ? std::move(job.data) : std::vector<u8>{}};
-            key_icon_landed.emplace_back(job.address, job.guest_size);
         }
+        // Painted: uploaded again with it. Dropped (the state changed during its wait or paint): uploaded again all the
+        // same, so the upload queues it under the state of then (else a HUD texture or the Controls diagram kept the
+        // game's picture until the next device switch).
+        key_icon_landed.emplace_back(job.address, job.guest_size);
     }
 }
 
@@ -1681,12 +1755,6 @@ void TextureCache::RefreshImage(Image& image) {
         return;
     }
     BbStats::Timer timer{BbStats::t_refresh};
-    // A chained WriteData into this memory lands first (chained_writes.h).
-    if (ChainedWrites::MustWait(image.info.guest_address, image.info.guest_size)) {
-        scheduler.WaitDeferredSignals();
-    }
-    BbTrace::Record(BbTrace::ImageUploadBegin, image.info.guest_size);
-    BbTrace::Scope trace_end{BbTrace::ImageUploadEnd};
 
     RENDERER_TRACE;
     TRACE_HINT(fmt::format("{:x}:{:x}", image.info.guest_address, image.info.guest_size));
@@ -1809,12 +1877,6 @@ void TextureCache::RefreshImage(Image& image) {
     }
 
     scheduler.EndRendering();
-    // BB_GPU_BUSY diagnosis: texture uploads (detile + copy) as their own label (q14).
-    const bool segments = scheduler.SegmentsEnabled();
-    const u32 segment_before = segments ? scheduler.SegmentLabel() : 0;
-    if (segments) {
-        scheduler.MarkSegment(14);
-    }
 
     const auto [in_buffer, in_offset] =
         buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size);
@@ -1824,9 +1886,6 @@ void TextureCache::RefreshImage(Image& image) {
     }
 
     runtime.UploadImage(&image, buffer, image_copies);
-    if (segments) {
-        scheduler.MarkSegment(segment_before);
-    }
 
     // antikmewzik's key and Xbox pictures where he has them; ours (button_prompts.cpp) for the pictures his tables
     // don't know and the Nintendo buttons (Mevlock 0.3.6.51).
@@ -1935,7 +1994,7 @@ bool TextureCache::PatchKeyIcons(Image& image) {
     // (BbKeyIcons::PaintState): the halo blinks, menu fades, device switches and the texture streaming in again cost one
     // upload, never a wait for the GPU or a paint on the frame (Mevlock 0.3.6.57 keyicons hitch fix).
     const bool pulse_mask = !is_atlas && BbKeyIcons::IsPulseMask(hash);
-    const u64 state = BbKeyIcons::PaintState(pulse_mask);
+    const u64 state = BbKeyIcons::PaintState(pulse_mask, is_atlas);
     std::vector<u8> data;
     {
         std::scoped_lock lock{key_icon_mutex};
@@ -2231,18 +2290,6 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
 void TextureCache::RegisterImage(ImageId image_id) {
     BbStats::images_registered.fetch_add(1, std::memory_order_relaxed);
     Image& image = slot_images[image_id];
-    // bbport diagnosis (BB_READ_LOG=1): images of 64 KiB or more as they are registered (first use)
-    static const bool log_images = [] {
-        const char* env = std::getenv("BB_READ_LOG");
-        return env && env[0] == '1';
-    }();
-    if (log_images && image.info.guest_size >= 65536) {
-        char game_frame[96];
-        std::printf("Image registered: %#llx +%#llx (%s)\n",
-                    static_cast<unsigned long long>(image.info.guest_address),
-                    static_cast<unsigned long long>(image.info.guest_size),
-                    Libraries::VideoOut::GameFrameText(game_frame, sizeof(game_frame)));
-    }
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                "Trying to register an already registered image");
     image.flags |= ImageFlagBits::Registered;

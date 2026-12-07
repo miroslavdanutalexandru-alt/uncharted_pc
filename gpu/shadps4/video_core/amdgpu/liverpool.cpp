@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <boost/container/small_vector.hpp>
-#include "video_core/chained_writes.h"
 #include <chrono>
 #include <deque>
 #include <mutex>
@@ -321,7 +319,6 @@ static std::atomic<u32> g_asc_dumped{0};
 
 void Liverpool::Process(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadPS4:GpuCommandProcessor");
-    VideoCore::ChainedWrites::AllowWait();
     BbThreads::MakeRenderThread();
     on_processor_thread = true;
 #ifndef _WIN32
@@ -985,9 +982,18 @@ void RunReleaseMem(Vulkan::Rasterizer& rasterizer, const u8* data) {
     }
 }
 
+void NoteDmaStencilWrite(const PM4DmaData* dma_data) {
+    if (dma_data->dst_sel == DmaDataDst::Memory || dma_data->dst_sel == DmaDataDst::MemoryUsingL2) {
+        VideoCore::StencilClearLog::NoteWrite(
+            VideoCore::StencilClearLog::Path::DmaWrite, dma_data->DstAddress<VAddr>(),
+            dma_data->NumBytes(), dma_data->src_sel == DmaDataSrc::Data ? dma_data->data : ~u64{0});
+    }
+}
+
 void RunDmaData(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const auto* dma_data = reinterpret_cast<const PM4DmaData*>(data);
     ASSERT(dma_data->command.das == 0);
+    NoteDmaStencilWrite(dma_data);
     if (dma_data->src_sel == DmaDataSrc::Data && dma_data->dst_sel == DmaDataDst::Gds) {
         rasterizer.FillBuffer(dma_data->dst_addr_lo, dma_data->NumBytes(),
                                dma_data->data, true);
@@ -1044,78 +1050,15 @@ void SignalFlip(Vulkan::Rasterizer& rasterizer, const u8*) {
     Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
 }
 
-// bbport (ngin's Linux fork, spacepepperoni's port: chained WriteData, its watched-page rule): on
-// the draw recording thread a WriteData goes behind the copies, fences and raycaster landings
-// deferred before it (SignalAfterHostCopies) instead of that thread waiting for them: the guest
-// sees the writes in the same order, and the thread goes on with the frame. In U3 one WriteData
-// a frame waited ~1.2 ms behind a landing that waits for the GPU, 5-6 ms in the frame that brings
-// a new area's textures (the desert ride's canyon entry). GPU work recorded before the write
-// lands that reads its memory waits for it first (chained_writes.h). Only a write within one
-// page the caches do not watch (CPU-modified, no GPU data): the write lands on another thread,
-// where a write fault would wait for the GPU command thread (a hang in their U2 convoy), and it
-// goes through the backing like the fences. BB_CHAIN_WRITEDATA=1: on. Off by default: the desert
-// ride's hitches were not shorter with it in clean rides (2026-11-18), and it changes when labels
-// become visible to the guest.
-static bool ChainWriteData() {
-    static const bool enabled = [] {
-        const char* env = std::getenv("BB_CHAIN_WRITEDATA");
-        return env && env[0] == '1';
-    }();
-    return enabled;
-}
-
 void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const auto* header = reinterpret_cast<const PM4Header*>(data);
     const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(data);
     rasterizer.GetBufferCache().ForgetStreamCopies();
-    {
-        const u64 address = write_data->Address<u64>();
-        const u64 size = (header->type3.count.Value() - 2) * sizeof(u32);
-        auto& buffer_cache = rasterizer.GetBufferCache();
-        if (ChainWriteData() && Vulkan::DrawPipe::OnStageB() &&
-            !BbToggle::Disabled(BbToggle::RecorderFences) && size != 0 &&
-            (address & ~u64(4095)) == ((address + size - 1) & ~u64(4095)) &&
-            buffer_cache.IsRegionCpuModified(address, size) &&
-            !buffer_cache.IsRegionGpuModified(address, size)) {
-            boost::container::small_vector<u32, 8> words(write_data->data,
-                                                         write_data->data + size / 4);
-            buffer_cache.CheckStableBindings();
-            rasterizer.CheckConstants();
-            auto landed = VideoCore::ChainedWrites::Add(address, size);
-            BbTrace::Record(BbTrace::PhaseBegin, 4);
-            rasterizer.SignalAfterHostCopies(
-                [address, size, words = std::move(words), landed = std::move(landed)] {
-                    BbWriteLog::Note(address, words.data(), size, BbWriteLog::WriteData);
-                    auto* memory = Core::Memory::Instance();
-                    if (!memory->TryWriteBacking(reinterpret_cast<void*>(address), words.data(),
-                                                 size)) {
-                        std::memcpy(reinterpret_cast<void*>(address), words.data(), size);
-                    }
-                    VideoCore::ChainedWrites::Landed(landed);
-                },
-                VideoCore::LandingGate::Pending());
-            return;
-        }
-    }
     // Copies deferred to the recording thread, and fences deferred to it (RecorderFences),
     // precede writes the guest sees.
-    // BB_FRAME_TRACE diagnosis: each wait's phase (1 host copies, 2 deferred fences, 3 landings);
-    // arg of phase 1 also: address | bytes << 40 | CPU-modified << 56 | GPU-modified << 57.
-    {
-        const u64 address = write_data->Address<u64>();
-        const u64 bytes = (header->type3.count.Value() - 2) * sizeof(u32);
-        auto& cache = rasterizer.GetBufferCache();
-        BbTrace::Record(BbTrace::PhaseBegin,
-                        1 | ((address & 0xffffffffffull) << 4) | (std::min<u64>(bytes, 0xfff) << 44) |
-                            (u64(cache.IsRegionCpuModified(address, bytes)) << 56) |
-                            (u64(cache.IsRegionGpuModified(address, bytes)) << 57));
-    }
     rasterizer.WaitHostCopies();
-    BbTrace::Record(BbTrace::PhaseBegin, 2);
     rasterizer.WaitDeferredSignals();
-    BbTrace::Record(BbTrace::PhaseBegin, 3);
     VideoCore::LandingGate::Wait(VideoCore::LandingGate::Pending());
-    BbTrace::Record(BbTrace::PhaseEnd);
     rasterizer.GetBufferCache().CheckStableBindings();
     rasterizer.CheckConstants();
     BbWriteLog::Note(write_data->Address<u64>(), write_data->data,
@@ -1637,6 +1580,51 @@ void NoteGuestSyncPacket(Vulkan::Rasterizer* rasterizer, PM4ItOpcode opcode, con
         rasterizer->RunInOrder(&RunGuestSyncPoint, &kind, sizeof(kind));
     }
 }
+
+/// Diagnostic: when the command processor starts on a top-level graphics buffer, its words should
+/// still be the ones submitted (the draw preparation's copy, taken at submit). A change before a
+/// Rewind packet means the game rewrote the buffer before the GPU had read any of it (words after
+/// a Rewind are the game's to fill until it marks the rewind valid). One submission in 64 is
+/// compared; the first change is logged, nothing else is done about it.
+void CheckRewrittenCommands(std::span<const u32> submitted, const u32* guest) {
+    static std::atomic<u32> sample{0};
+    static std::atomic<bool> reported{false};
+    if (submitted.empty() || reported.load(std::memory_order_relaxed) ||
+        (sample.fetch_add(1, std::memory_order_relaxed) & 63) != 0) {
+        return;
+    }
+    const u64 bytes = submitted.size_bytes();
+    if (submitted.data() == guest ||
+        Core::Memory::Instance()->ClampRangeSize(reinterpret_cast<VAddr>(guest), bytes) != bytes ||
+        std::memcmp(submitted.data(), guest, bytes) == 0) {
+        return;
+    }
+    size_t first = 0;
+    while (first < submitted.size() && submitted[first] == guest[first]) {
+        ++first;
+    }
+    for (size_t at = 0; at < first;) {
+        const auto* header = reinterpret_cast<const PM4Header*>(submitted.data() + at);
+        if (header->type == 2) {
+            ++at;
+            continue;
+        }
+        if (header->type != 3) {
+            break;
+        }
+        if (header->type3.opcode == PM4ItOpcode::Rewind) {
+            return;
+        }
+        at += header->type3.NumWords() + 1;
+    }
+    if (reported.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+    std::printf("GPU: a submitted command buffer changed before the GPU started on it (%zu dwords at %p, first "
+                "change at dword %zu: %08x -> %08x; 1 in 64 submissions checked, only the first is logged)\n",
+                submitted.size(), static_cast<const void*>(guest), first, submitted[first], guest[first]);
+    std::fflush(stdout);
+}
 } // namespace
 
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb,
@@ -1654,6 +1642,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         seq != NoSeq && rasterizer ? &rasterizer->GetDrawPreparation() : nullptr;
     if (draw_prep) {
         draw_prep->BeginSubmission(seq, regs, gfx_reg_checksum, mapped_queues[GfxQueueId].cs_state);
+        CheckRewrittenCommands(draw_prep->CurrentCommands(), dcb.data());
     }
     static const bool dcb_stats = EmulatorSettingsImpl::Flag("BB_DCB_STATS", false);
     const int dcb_depth = g_dcb_depth;
@@ -2421,21 +2410,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (no_drain) {
                     break;
                 }
-                bool traced_wait = false;
                 while (!wait_reg_mem->Test(regs.reg_array)) {
                     if (rasterizer && !rasterizer->DrawPipeIdle()) {
                         rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                         continue;
                     }
-                    if (!traced_wait) {
-                        traced_wait = true;
-                        BbTrace::Record(BbTrace::LabelWaitBegin,
-                                        wait_reg_mem->Address<u64>() & 0xffffffffffull);
-                    }
                     YIELD_GFX();
-                }
-                if (traced_wait) {
-                    BbTrace::Record(BbTrace::LabelWaitEnd, 0);
                 }
                 break;
             }
@@ -2507,7 +2487,6 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                     (unsigned long long)n);
                     }
                     rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
-                    rasterizer->LandPendingWrite(reinterpret_cast<VAddr>(cond_exec->Address()), 4);
                 }
                 const u32 condition = *cond_exec->Address();
                 const auto skip = condition == 0;
@@ -2763,6 +2742,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 break;
             }
             ASSERT(dma_data->command.das == 0);
+            NoteDmaStencilWrite(dma_data);
             if (dma_data->src_sel == DmaDataSrc::Data && dma_data->dst_sel == DmaDataDst::Gds) {
                 rasterizer->FillBuffer(dma_data->dst_addr_lo, dma_data->NumBytes(), dma_data->data,
                                        true);
@@ -2941,18 +2921,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 FenceStats::NoteWait(wait_reg_mem->Address<u64>(), FenceStats::Now() - wait_start);
                 break;
             }
-            bool traced_wait = false;
             while (!wait_reg_mem->Test(regs.reg_array)) {
-                if (!traced_wait) {
-                    traced_wait = true;
-                    BbTrace::Record(BbTrace::LabelWaitBegin,
-                                    (wait_reg_mem->Address<u64>() & 0xffffffffffull) |
-                                        (u64(vqid + 1) << 48));
-                }
                 YIELD_ASC(vqid);
-            }
-            if (traced_wait) {
-                BbTrace::Record(BbTrace::LabelWaitEnd, u64(vqid + 1) << 48);
             }
             break;
         }

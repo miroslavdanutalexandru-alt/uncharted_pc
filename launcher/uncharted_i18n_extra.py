@@ -266,12 +266,16 @@ EXTRA_TRANSLATIONS = {
         'Step 2 of 2: compiling them for your graphics card':
         'Schritt 2 von 2: Kompilieren für deine Grafikkarte',
         'Saving the prepared shaders': 'Vorbereitete Shader werden gespeichert',
+        'Character motion vectors': 'Bewegungsvektoren für Figuren',
+        'With DLSS or FSR: more accurate motion for characters, so moving characters smear less. A small CPU cost; applies at the next start.':
+        'Mit DLSS oder FSR: genauere Bewegung für Figuren, sodass bewegte Figuren weniger verschmieren. Kostet etwas CPU-Zeit; gilt ab dem nächsten Start.',
         'Pause in the background': 'Im Hintergrund pausieren',
         'The game stands still while its window is minimized or another window has the focus, and its pause menu opens when you come back to gameplay.':
         'Das Spiel hält an, solange sein Fenster minimiert ist oder ein anderes Fenster den Fokus hat, und sein Pausemenü öffnet sich, wenn du ins Spiel zurückkehrst.',
         'Step 1 of 3: reading the shaders': 'Schritt 1 von 3: Shader werden gelesen',
         'Step 2 of 3: compiling them for your graphics card': 'Schritt 2 von 3: Kompilieren für deine Grafikkarte',
         'Step 1 of 3: finding the shaders in your game files (only this once)': 'Schritt 1 von 3: Shader in deinen Spieldateien suchen (nur dieses eine Mal)',
+        'Moving the shader cache into one file (only this once)': 'Shader-Cache wird in eine einzige Datei verschoben (nur dieses eine Mal)',
         'Step 3 of 3: saving the prepared shaders': 'Schritt 3 von 3: Vorbereitete Shader werden gespeichert',
         'Step 1 of 2: finding the shaders in your game files (only this once)':
         'Schritt 1 von 2: Shader in deinen Spieldateien suchen (nur dieses eine Mal)',
@@ -328,6 +332,11 @@ EXTRA_TRANSLATIONS = {
         'Automatic (spin on CPUs with more than 8 threads)': 'Automatisch (aktives Warten auf CPUs mit mehr als 8 Threads)',
         'Spin (smoothest camera)': 'Aktiv warten (flüssigste Kamera)',
         'Sleep (saves CPU)': 'Schlafen (spart CPU)',
+        'Frame pacing': 'Bildtaktung',
+        'Balanced': 'Ausgewogen',
+        'Smoothest (uses more GPU)': 'Am gleichmäßigsten (mehr GPU-Last)',
+        "Shows frames at even intervals for smoother motion. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the GPU busy and uses more power; best on desktop PCs.":
+            'Zeigt die Bilder in gleichmäßigen Abständen für flüssigere Bewegungen. Aus: wie bisher. Ausgewogen: etwas mehr GPU-Last. Am gleichmäßigsten: am flüssigsten, hält die GPU aber beschäftigt und braucht mehr Strom; am besten auf Desktop-PCs.',
         "1920 × 1080 (the games' own)": '1920 × 1080 (Original der Spiele)',
         "1920 × 1080 (the game's own)": '1920 × 1080 (Original des Spiels)',
         'Automatic (native; 1920 × 1080 on cards with 6 GB or less)': 'Automatisch (nativ; 1920 × 1080 bei Karten mit 6 GB oder weniger)',
@@ -357,6 +366,7 @@ EXTRA_TRANSLATIONS = {
         'High': 'Hoch',
         'Maximum': 'Maximum',
         'Very high': 'Sehr hoch',
+        'Default (per anti-aliasing)': 'Standard (je nach Kantenglättung)',
         'AMD FSR 3.1 (Native AA)': 'AMD FSR 3.1 (natives AA)',
         'AMD FSR 4 (Native AA)': 'AMD FSR 4 (natives AA)',
         'AMD FSR 4.1.1 (Native AA)': 'AMD FSR 4.1.1 (natives AA)',
@@ -370,7 +380,7 @@ EXTRA_TRANSLATIONS = {
         'Keyboard and mouse keys': 'Tastatur- und Maustasten',
         'Xbox buttons': 'Xbox-Tasten',
         'Nintendo buttons (B A Y X)': 'Nintendo-Tasten (B A Y X)',
-        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': 'Niedrige Latenz (NVIDIA Reflex / AMD Anti-Lag 2)',
+        'Low latency': 'Niedrige Latenz',
         'Audio': 'Audio',
         'Speakers': 'Lautsprecher',
         'Automatic (the Windows speaker setup)': 'Automatisch (Windows-Lautsprechereinrichtung)',
@@ -378,7 +388,7 @@ EXTRA_TRANSLATIONS = {
         '5.1 surround': '5.1-Surround',
         '7.1 surround': '7.1-Surround',
         'What the games are told the speakers are, which sets the choices in their Audio Output menu (stereo, 5.1, 7.1). Automatic follows the Windows speaker configuration of the default playback device; set it to 5.1 or 7.1 when the games only offer stereo.': 'Was den Spielen als Lautsprecher gemeldet wird; davon hängt die Auswahl in ihrem Menü Audioausgabe ab (Stereo, 5.1, 7.1). Automatisch folgt der Windows-Lautsprecherkonfiguration des Standard-Wiedergabegeräts; stelle 5.1 oder 7.1 ein, wenn die Spiele nur Stereo anbieten.',
-        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'An + Boost (NVIDIA Reflex Boost: GPU-Takt bleibt hoch)',
+        'On + boost (NVIDIA: GPU clocks stay up)': 'An + Boost (NVIDIA: GPU-Takt bleibt hoch)',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.':
         'NVIDIA Reflex auf GeForce-Karten, AMD Anti-Lag 2 auf Radeon-Karten (mit aktuellem Treiber). Das Spiel liest den Controller erst, wenn die GPU für das nächste Bild bereit ist, so erscheinen Eingaben früher. Am meisten hilft es, wenn die GPU die Grenze ist; der FPS-Zähler zeigt es an, wenn es an ist.',
         "PlayStation buttons (the game's own)": 'PlayStation-Tasten (Original des Spiels)',
@@ -448,6 +458,56 @@ EXTRA_TRANSLATIONS = {
         '{} shader files were not saved; they are built again when needed.': '{} Shader-Dateien wurden nicht gespeichert; sie werden bei Bedarf neu erstellt.',
         '{}: prepared; the shaders are still being saved while you play.': '{}: vorbereitet; die Shader werden noch während des Spielens gespeichert.',
         'Saving the prepared shaders before the game ends: {} left': 'Die vorbereiteten Shader werden vor dem Spielende gespeichert: noch {}',
+        'Version':
+            'Version',
+        '(installed)':
+            '(installiert)',
+        '(test build)':
+            '(Testversion)',
+        'Change version':
+            'Version wechseln',
+        'Installed: {}. Another release of the port: go back to an earlier one if this one has a problem, and forward again. Saves, settings and the shader cache stay as they are.':
+            'Installiert: {}. Eine andere Version des Ports: geh zu einer früheren zurück, wenn diese ein Problem hat, und später wieder vor. Spielstände, Einstellungen und der Shader-Cache bleiben, wie sie sind.',
+        'Show test builds (pre-releases)':
+            'Testversionen anzeigen (Vorabversionen)',
+        'Back to {}':
+            'Zurück zu {}',
+        'Could not load the list of versions: {}':
+            'Die Liste der Versionen konnte nicht geladen werden: {}',
+        'This version may prepare its shaders once more.':
+            'Diese Version bereitet ihre Shader eventuell noch einmal vor.',
+        'Choose another version in the list first.':
+            'Wähle zuerst eine andere Version in der Liste.',
+        'Close the game before changing the version.':
+            'Schließe das Spiel, bevor du die Version wechselst.',
+        'Change to version {}? The launcher closes, changes the version and opens again. Saves, settings and the shader cache are kept. Version {} is kept in the versions folder, so you can come back to it.':
+            'Zu Version {} wechseln? Der Launcher schließt sich, wechselt die Version und öffnet sich wieder. Spielstände, Einstellungen und der Shader-Cache bleiben erhalten. Version {} wird im Ordner versions aufbewahrt, sodass du zu ihr zurückkehren kannst.',
+        'Version {} has no version choice: its Update button brings you back to the newest version.':
+            'Version {} hat keine Versionsauswahl: Ihre Schaltfläche „Aktualisieren“ bringt dich zur neuesten Version zurück.',
+        'Could not change the version: {}':
+            'Die Version konnte nicht gewechselt werden: {}',
+        'Open log folder':
+            'Protokollordner öffnen',
+        'Remove backups':
+            'Sicherungen entfernen',
+        'Remove backups ({} MB)':
+            'Sicherungen entfernen ({} MB)',
+        'Delete the kept versions? This frees {} MB. The installed version stays as it is; going back to another one then needs a download.':
+            'Die aufbewahrten Versionen löschen? Das gibt {} MB frei. Die installierte Version bleibt, wie sie ist; zurück zu einer anderen geht es dann nur mit einem Download.',
+        'Could not remove the backups: {}':
+            'Die Sicherungen konnten nicht entfernt werden: {}',
+        'Backups removed: {} MB freed.':
+            'Sicherungen entfernt: {} MB freigegeben.',
+        'Could not change the version, and not every file could be moved back: {}':
+            'Die Version konnte nicht gewechselt werden, und nicht alle Dateien ließen sich zurückverschieben: {}',
+        'Files of version {} (the one installed before), in {}: {}':
+            'Dateien von Version {} (der zuvor installierten), in {}: {}',
+        'Files of the version you were changing to, in {}: {}':
+            'Dateien der Version, zu der du wechseln wolltest, in {}: {}',
+        'Nothing was deleted. To use version {} again, move its files back into {}.':
+            'Es wurde nichts gelöscht. Um Version {} wieder zu verwenden, verschiebe ihre Dateien zurück nach {}.',
+        "This folder is inside the port's program files or its versions folder, which a version change moves and Remove backups deletes: {}. Move it somewhere else and choose it again in the launcher first.":
+            'Dieser Ordner liegt in den Programmdateien des Ports oder in seinem Ordner versions, die ein Versionswechsel verschiebt und „Sicherungen entfernen“ löscht: {}. Verschiebe ihn zuerst an einen anderen Ort und wähle ihn im Launcher neu aus.',
     },
     'it': {
         'Auto (as Windows reports)':
@@ -715,12 +775,16 @@ EXTRA_TRANSLATIONS = {
         'Step 2 of 2: compiling them for your graphics card':
         'Passo 2 di 2: compilazione per la tua scheda video',
         'Saving the prepared shaders': 'Salvataggio degli shader preparati',
+        'Character motion vectors': 'Vettori di movimento dei personaggi',
+        'With DLSS or FSR: more accurate motion for characters, so moving characters smear less. A small CPU cost; applies at the next start.':
+        'Con DLSS o FSR: movimento più preciso per i personaggi, che in movimento lasciano meno scie. Costa un po\' di CPU; vale dal prossimo avvio.',
         'Pause in the background': 'Pausa in background',
         'The game stands still while its window is minimized or another window has the focus, and its pause menu opens when you come back to gameplay.':
         "Il gioco si ferma mentre la sua finestra è ridotta a icona o un'altra finestra ha il focus, e il suo menu di pausa si apre quando torni al gioco.",
         'Step 1 of 3: reading the shaders': 'Passo 1 di 3: lettura degli shader',
         'Step 2 of 3: compiling them for your graphics card': 'Passo 2 di 3: compilazione per la tua scheda video',
         'Step 1 of 3: finding the shaders in your game files (only this once)': 'Passo 1 di 3: ricerca degli shader nei file del gioco (solo questa volta)',
+        'Moving the shader cache into one file (only this once)': 'Spostamento della cache degli shader in un unico file (solo questa volta)',
         'Step 3 of 3: saving the prepared shaders': 'Passo 3 di 3: salvataggio degli shader preparati',
         'Step 1 of 2: finding the shaders in your game files (only this once)':
         'Passo 1 di 2: ricerca degli shader nei file del gioco (solo questa volta)',
@@ -775,6 +839,11 @@ EXTRA_TRANSLATIONS = {
         'Automatic (spin on CPUs with more than 8 threads)': 'Automatico (attesa attiva su CPU con più di 8 thread)',
         'Spin (smoothest camera)': 'Attesa attiva (telecamera più fluida)',
         'Sleep (saves CPU)': 'Sospensione (risparmia CPU)',
+        'Frame pacing': 'Cadenza dei fotogrammi',
+        'Balanced': 'Bilanciata',
+        'Smoothest (uses more GPU)': 'La più fluida (usa più GPU)',
+        "Shows frames at even intervals for smoother motion. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the GPU busy and uses more power; best on desktop PCs.":
+            'Mostra i fotogrammi a intervalli regolari per un movimento più fluido. Disattivata: come prima. Bilanciata: un piccolo carico in più sulla GPU. La più fluida: la più fluida, ma tiene occupata la GPU e consuma più energia; ideale sui PC desktop.',
         "1920 × 1080 (the games' own)": '1920 × 1080 (originale dei giochi)',
         "1920 × 1080 (the game's own)": '1920 × 1080 (originale del gioco)',
         'Automatic (native; 1920 × 1080 on cards with 6 GB or less)': 'Automatica (nativa; 1920 × 1080 su schede con 6 GB o meno)',
@@ -804,6 +873,7 @@ EXTRA_TRANSLATIONS = {
         'High': 'Alta',
         'Maximum': 'Massima',
         'Very high': 'Molto alta',
+        'Default (per anti-aliasing)': "Predefinita (secondo l'antialiasing)",
         'AMD FSR 3.1 (Native AA)': 'AMD FSR 3.1 (AA nativo)',
         'AMD FSR 4 (Native AA)': 'AMD FSR 4 (AA nativo)',
         'AMD FSR 4.1.1 (Native AA)': 'AMD FSR 4.1.1 (AA nativo)',
@@ -817,7 +887,7 @@ EXTRA_TRANSLATIONS = {
         'Keyboard and mouse keys': 'Tasti di tastiera e mouse',
         'Xbox buttons': 'Pulsanti Xbox',
         'Nintendo buttons (B A Y X)': 'Pulsanti Nintendo (B A Y X)',
-        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': 'Bassa latenza (NVIDIA Reflex / AMD Anti-Lag 2)',
+        'Low latency': 'Bassa latenza',
         'Audio': 'Audio',
         'Speakers': 'Altoparlanti',
         'Automatic (the Windows speaker setup)': 'Automatico (configurazione altoparlanti di Windows)',
@@ -825,7 +895,7 @@ EXTRA_TRANSLATIONS = {
         '5.1 surround': 'Surround 5.1',
         '7.1 surround': 'Surround 7.1',
         'What the games are told the speakers are, which sets the choices in their Audio Output menu (stereo, 5.1, 7.1). Automatic follows the Windows speaker configuration of the default playback device; set it to 5.1 or 7.1 when the games only offer stereo.': 'Ciò che viene comunicato ai giochi sugli altoparlanti, da cui dipendono le scelte nel loro menu Uscita audio (stereo, 5.1, 7.1). Automatico segue la configurazione degli altoparlanti di Windows del dispositivo di riproduzione predefinito; imposta 5.1 o 7.1 se i giochi offrono solo lo stereo.',
-        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'Attivo + boost (NVIDIA Reflex Boost: le frequenze della GPU restano alte)',
+        'On + boost (NVIDIA: GPU clocks stay up)': 'Attivo + boost (NVIDIA: le frequenze della GPU restano alte)',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.':
         'NVIDIA Reflex sulle schede GeForce, AMD Anti-Lag 2 sulle schede Radeon (con un driver recente). Il gioco aspetta a leggere il controller finché la GPU non è pronta per il fotogramma successivo, così ciò che premi si vede prima. Aiuta di più quando il limite è la GPU; il contatore FPS lo mostra quando è attivo.',
         "PlayStation buttons (the game's own)": 'Pulsanti PlayStation (originali del gioco)',
@@ -895,6 +965,56 @@ EXTRA_TRANSLATIONS = {
         '{} shader files were not saved; they are built again when needed.': '{} file di shader non sono stati salvati; vengono ricreati quando servono.',
         '{}: prepared; the shaders are still being saved while you play.': '{}: preparato; gli shader vengono ancora salvati mentre giochi.',
         'Saving the prepared shaders before the game ends: {} left': 'Salvataggio degli shader preparati prima della chiusura del gioco: ne mancano {}',
+        'Version':
+            'Versione',
+        '(installed)':
+            '(installata)',
+        '(test build)':
+            '(versione di prova)',
+        'Change version':
+            'Cambia versione',
+        'Installed: {}. Another release of the port: go back to an earlier one if this one has a problem, and forward again. Saves, settings and the shader cache stay as they are.':
+            'Installata: {}. Un’altra release del port: torna a una precedente se questa ha un problema, e poi di nuovo avanti. Salvataggi, impostazioni e cache degli shader restano come sono.',
+        'Show test builds (pre-releases)':
+            'Mostra le versioni di prova (pre-release)',
+        'Back to {}':
+            'Torna a {}',
+        'Could not load the list of versions: {}':
+            'Impossibile caricare l’elenco delle versioni: {}',
+        'This version may prepare its shaders once more.':
+            'Questa versione potrebbe preparare di nuovo i suoi shader.',
+        'Choose another version in the list first.':
+            'Scegli prima un’altra versione nell’elenco.',
+        'Close the game before changing the version.':
+            'Chiudi il gioco prima di cambiare versione.',
+        'Change to version {}? The launcher closes, changes the version and opens again. Saves, settings and the shader cache are kept. Version {} is kept in the versions folder, so you can come back to it.':
+            'Passare alla versione {}? Il launcher si chiude, cambia versione e si riapre. Salvataggi, impostazioni e cache degli shader vengono mantenuti. La versione {} resta nella cartella versions, così puoi tornarci.',
+        'Version {} has no version choice: its Update button brings you back to the newest version.':
+            'La versione {} non ha la scelta della versione: il suo pulsante «Aggiorna» ti riporta alla versione più recente.',
+        'Could not change the version: {}':
+            'Impossibile cambiare versione: {}',
+        'Open log folder':
+            'Apri la cartella del registro',
+        'Remove backups':
+            'Rimuovi i backup',
+        'Remove backups ({} MB)':
+            'Rimuovi i backup ({} MB)',
+        'Delete the kept versions? This frees {} MB. The installed version stays as it is; going back to another one then needs a download.':
+            'Eliminare le versioni conservate? Si liberano {} MB. La versione installata resta com’è; per tornare a un’altra servirà poi un download.',
+        'Could not remove the backups: {}':
+            'Impossibile rimuovere i backup: {}',
+        'Backups removed: {} MB freed.':
+            'Backup rimossi: {} MB liberati.',
+        'Could not change the version, and not every file could be moved back: {}':
+            'Impossibile cambiare versione, e non tutti i file sono stati riportati al loro posto: {}',
+        'Files of version {} (the one installed before), in {}: {}':
+            'File della versione {} (quella installata prima), in {}: {}',
+        'Files of the version you were changing to, in {}: {}':
+            'File della versione a cui stavi passando, in {}: {}',
+        'Nothing was deleted. To use version {} again, move its files back into {}.':
+            'Non è stato eliminato nulla. Per usare di nuovo la versione {}, riporta i suoi file in {}.',
+        "This folder is inside the port's program files or its versions folder, which a version change moves and Remove backups deletes: {}. Move it somewhere else and choose it again in the launcher first.":
+            'Questa cartella si trova tra i file di programma del port o nella sua cartella versions, che un cambio di versione sposta e «Rimuovi i backup» elimina: {}. Prima spostala altrove e sceglila di nuovo nel launcher.',
     },
     'ja': {
         'Auto (as Windows reports)':
@@ -1157,12 +1277,16 @@ EXTRA_TRANSLATIONS = {
         'Finishing…': '完了処理中…',
         'Step 2 of 2: compiling them for your graphics card': '手順 2/2: グラフィックカード向けにコンパイル中',
         'Saving the prepared shaders': '準備したシェーダーを保存中',
+        'Character motion vectors': 'キャラクターのモーションベクター',
+        'With DLSS or FSR: more accurate motion for characters, so moving characters smear less. A small CPU cost; applies at the next start.':
+        'DLSS または FSR 使用時：キャラクターの動きをより正確に伝え、動くキャラクターのにじみを抑えます。CPU の負荷がわずかに増えます。次回の起動から有効になります。',
         'Pause in the background': 'バックグラウンドで一時停止',
         'The game stands still while its window is minimized or another window has the focus, and its pause menu opens when you come back to gameplay.':
         'ウィンドウが最小化されているか別のウィンドウがフォーカスを持っている間はゲームが止まり、ゲームプレイに戻るとポーズメニューが開きます。',
         'Step 1 of 3: reading the shaders': '手順 1/3: シェーダーを読み込み中',
         'Step 2 of 3: compiling them for your graphics card': '手順 2/3: グラフィックカード向けにコンパイル中',
         'Step 1 of 3: finding the shaders in your game files (only this once)': '手順 1/3: ゲームファイルからシェーダーを検索中(初回のみ)',
+        'Moving the shader cache into one file (only this once)': 'シェーダーキャッシュを1つのファイルに移動中(初回のみ)',
         'Step 3 of 3: saving the prepared shaders': '手順 3/3: 準備したシェーダーを保存中',
         'Step 1 of 2: finding the shaders in your game files (only this once)':
         '手順 1/2: ゲームファイルからシェーダーを検索中(初回のみ)',
@@ -1216,6 +1340,11 @@ EXTRA_TRANSLATIONS = {
         'Automatic (spin on CPUs with more than 8 threads)': '自動（8 スレッドを超える CPU ではスピン）',
         'Spin (smoothest camera)': 'スピン（カメラが最も滑らか）',
         'Sleep (saves CPU)': 'スリープ（CPU を節約）',
+        'Frame pacing': 'フレームペーシング',
+        'Balanced': 'バランス',
+        'Smoothest (uses more GPU)': '最もなめらか（GPU 負荷が増える）',
+        "Shows frames at even intervals for smoother motion. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the GPU busy and uses more power; best on desktop PCs.":
+            'フレームを等間隔で表示し、動きをなめらかにします。オフ：従来どおり。バランス：GPU 負荷がわずかに増えます。最もなめらか：最もなめらかですが、GPU が常に稼働し消費電力が増えます。デスクトップ PC 向け。',
         "1920 × 1080 (the games' own)": '1920 × 1080（ゲーム本来）',
         "1920 × 1080 (the game's own)": '1920 × 1080（ゲーム本来）',
         'Automatic (native; 1920 × 1080 on cards with 6 GB or less)': '自動（ネイティブ、6 GB 以下のグラフィックカードでは 1920 × 1080）',
@@ -1245,6 +1374,7 @@ EXTRA_TRANSLATIONS = {
         'High': '高',
         'Maximum': '最大',
         'Very high': '非常に高い',
+        'Default (per anti-aliasing)': 'デフォルト（アンチエイリアスごと）',
         'AMD FSR 3.1 (Native AA)': 'AMD FSR 3.1（ネイティブ AA）',
         'AMD FSR 4 (Native AA)': 'AMD FSR 4（ネイティブ AA）',
         'AMD FSR 4.1.1 (Native AA)': 'AMD FSR 4.1.1（ネイティブ AA）',
@@ -1258,7 +1388,7 @@ EXTRA_TRANSLATIONS = {
         'Keyboard and mouse keys': 'キーボードとマウスのキー',
         'Xbox buttons': 'Xbox のボタン',
         'Nintendo buttons (B A Y X)': 'Nintendo のボタン（B A Y X）',
-        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': '低遅延 (NVIDIA Reflex / AMD Anti-Lag 2)',
+        'Low latency': '低遅延',
         'Audio': 'オーディオ',
         'Speakers': 'スピーカー',
         'Automatic (the Windows speaker setup)': '自動（Windowsのスピーカー設定）',
@@ -1266,7 +1396,7 @@ EXTRA_TRANSLATIONS = {
         '5.1 surround': '5.1サラウンド',
         '7.1 surround': '7.1サラウンド',
         'What the games are told the speakers are, which sets the choices in their Audio Output menu (stereo, 5.1, 7.1). Automatic follows the Windows speaker configuration of the default playback device; set it to 5.1 or 7.1 when the games only offer stereo.': 'ゲームに伝えるスピーカー構成です。ゲームのオーディオ出力メニューの選択肢（ステレオ、5.1、7.1）が決まります。自動は既定の再生デバイスのWindowsスピーカー設定に従います。ゲームがステレオしか選べない場合は5.1か7.1にしてください。',
-        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'オン + ブースト（NVIDIA Reflex Boost: GPU クロックを高く維持）',
+        'On + boost (NVIDIA: GPU clocks stay up)': 'オン + ブースト（NVIDIA: GPU クロックを高く維持）',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.':
         'GeForce では NVIDIA Reflex、Radeon では AMD Anti-Lag 2（新しいドライバーが必要）。GPU が次のフレームの準備を終えるまでゲームはコントローラーの読み取りを待つので、入力がより早く画面に反映されます。GPU がボトルネックのときに最も効果があります。オンのときは FPS カウンターに表示されます。',
         "PlayStation buttons (the game's own)": 'PlayStation のボタン（ゲーム本来）',
@@ -1336,6 +1466,56 @@ EXTRA_TRANSLATIONS = {
         '{} shader files were not saved; they are built again when needed.': 'シェーダーファイル {} 個が保存されませんでした。必要なときに再度作成されます。',
         '{}: prepared; the shaders are still being saved while you play.': '{}: 準備完了。シェーダーはプレイ中も保存されています。',
         'Saving the prepared shaders before the game ends: {} left': 'ゲーム終了前に準備したシェーダーを保存しています: 残り {}',
+        'Version':
+            'バージョン',
+        '(installed)':
+            '(インストール済み)',
+        '(test build)':
+            '(テスト版)',
+        'Change version':
+            'バージョンを変更',
+        'Installed: {}. Another release of the port: go back to an earlier one if this one has a problem, and forward again. Saves, settings and the shader cache stay as they are.':
+            'インストール済み: {}。移植版の別のリリースです。このリリースに問題があれば以前のものに戻し、あとで再び新しいものに進めます。セーブ、設定、シェーダーキャッシュはそのまま残ります。',
+        'Show test builds (pre-releases)':
+            'テスト版を表示 (プレリリース)',
+        'Back to {}':
+            '{} に戻す',
+        'Could not load the list of versions: {}':
+            'バージョンの一覧を読み込めませんでした: {}',
+        'This version may prepare its shaders once more.':
+            'このバージョンではシェーダーの準備がもう一度行われる場合があります。',
+        'Choose another version in the list first.':
+            '先に一覧から別のバージョンを選んでください。',
+        'Close the game before changing the version.':
+            'バージョンを変更する前にゲームを閉じてください。',
+        'Change to version {}? The launcher closes, changes the version and opens again. Saves, settings and the shader cache are kept. Version {} is kept in the versions folder, so you can come back to it.':
+            'バージョン {} に変更しますか? ランチャーが閉じ、バージョンを変更してから再び開きます。セーブ、設定、シェーダーキャッシュは保持されます。バージョン {} は versions フォルダーに残るので、あとで戻せます。',
+        'Version {} has no version choice: its Update button brings you back to the newest version.':
+            'バージョン {} にはバージョンの選択がありません。その「更新」ボタンで最新バージョンに戻れます。',
+        'Could not change the version: {}':
+            'バージョンを変更できませんでした: {}',
+        'Open log folder':
+            'ログのフォルダーを開く',
+        'Remove backups':
+            'バックアップを削除',
+        'Remove backups ({} MB)':
+            'バックアップを削除 ({} MB)',
+        'Delete the kept versions? This frees {} MB. The installed version stays as it is; going back to another one then needs a download.':
+            '保管しているバージョンを削除しますか? {} MB が空きます。インストール済みのバージョンはそのままです。ほかのバージョンに戻すには、その後はダウンロードが必要になります。',
+        'Could not remove the backups: {}':
+            'バックアップを削除できませんでした: {}',
+        'Backups removed: {} MB freed.':
+            'バックアップを削除しました: {} MB が空きました。',
+        'Could not change the version, and not every file could be moved back: {}':
+            'バージョンを変更できず、一部のファイルを元に戻せませんでした: {}',
+        'Files of version {} (the one installed before), in {}: {}':
+            'バージョン {}（以前インストールされていたもの）のファイル、{}: {}',
+        'Files of the version you were changing to, in {}: {}':
+            '変更先のバージョンのファイル、{}: {}',
+        'Nothing was deleted. To use version {} again, move its files back into {}.':
+            '何も削除されていません。バージョン {} を再び使うには、そのファイルを {} に戻してください。',
+        "This folder is inside the port's program files or its versions folder, which a version change moves and Remove backups deletes: {}. Move it somewhere else and choose it again in the launcher first.":
+            'このフォルダーは、バージョン変更で移動され「バックアップを削除」で削除される、移植版のプログラムファイルまたは versions フォルダーの中にあります: {}。先に別の場所へ移動し、ランチャーで選び直してください。',
     },
     'es': {
         'Auto (as Windows reports)':
@@ -1498,12 +1678,16 @@ EXTRA_TRANSLATIONS = {
         'Step 2 of 2: compiling them for your graphics card':
         'Paso 2 de 2: compilándolos para tu tarjeta gráfica',
         'Saving the prepared shaders': 'Guardando los shaders preparados',
+        'Character motion vectors': 'Vectores de movimiento de personajes',
+        'With DLSS or FSR: more accurate motion for characters, so moving characters smear less. A small CPU cost; applies at the next start.':
+        'Con DLSS o FSR: movimiento más preciso de los personajes, que dejan menos estela al moverse. Cuesta un poco de CPU; se aplica en el próximo inicio.',
         'Pause in the background': 'Pausar en segundo plano',
         'The game stands still while its window is minimized or another window has the focus, and its pause menu opens when you come back to gameplay.':
         'El juego se detiene mientras su ventana está minimizada u otra ventana tiene el foco, y su menú de pausa se abre al volver a la partida.',
         'Step 1 of 3: reading the shaders': 'Paso 1 de 3: leyendo los shaders',
         'Step 2 of 3: compiling them for your graphics card': 'Paso 2 de 3: compilándolos para tu tarjeta gráfica',
         'Step 1 of 3: finding the shaders in your game files (only this once)': 'Paso 1 de 3: buscando los shaders en los archivos del juego (solo esta vez)',
+        'Moving the shader cache into one file (only this once)': 'Moviendo la caché de shaders a un solo archivo (solo esta vez)',
         'Step 3 of 3: saving the prepared shaders': 'Paso 3 de 3: guardando los shaders preparados',
         'Step 1 of 2: finding the shaders in your game files (only this once)':
         'Paso 1 de 2: buscando los shaders en los archivos del juego (solo esta vez)',
@@ -1558,6 +1742,11 @@ EXTRA_TRANSLATIONS = {
         'Automatic (spin on CPUs with more than 8 threads)': 'Automático (espera activa en CPU con más de 8 hilos)',
         'Spin (smoothest camera)': 'Espera activa (cámara más fluida)',
         'Sleep (saves CPU)': 'Reposo (ahorra CPU)',
+        'Frame pacing': 'Ritmo de fotogramas',
+        'Balanced': 'Equilibrado',
+        'Smoothest (uses more GPU)': 'Lo más fluido (usa más GPU)',
+        "Shows frames at even intervals for smoother motion. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the GPU busy and uses more power; best on desktop PCs.":
+            'Muestra los fotogramas a intervalos regulares para un movimiento más fluido. Desactivado: como antes. Equilibrado: un poco más de carga en la GPU. Lo más fluido: lo más fluido, pero mantiene ocupada la GPU y consume más energía; ideal en PC de escritorio.',
         "1920 × 1080 (the games' own)": '1920 × 1080 (original de los juegos)',
         "1920 × 1080 (the game's own)": '1920 × 1080 (original del juego)',
         'Automatic (native; 1920 × 1080 on cards with 6 GB or less)': 'Automática (nativa; 1920 × 1080 en tarjetas con 6 GB o menos)',
@@ -1587,6 +1776,7 @@ EXTRA_TRANSLATIONS = {
         'High': 'Alta',
         'Maximum': 'Máxima',
         'Very high': 'Muy alta',
+        'Default (per anti-aliasing)': 'Predeterminada (según el suavizado)',
         'AMD FSR 3.1 (Native AA)': 'AMD FSR 3.1 (AA nativo)',
         'AMD FSR 4 (Native AA)': 'AMD FSR 4 (AA nativo)',
         'AMD FSR 4.1.1 (Native AA)': 'AMD FSR 4.1.1 (AA nativo)',
@@ -1600,7 +1790,7 @@ EXTRA_TRANSLATIONS = {
         'Keyboard and mouse keys': 'Teclas de teclado y ratón',
         'Xbox buttons': 'Botones de Xbox',
         'Nintendo buttons (B A Y X)': 'Botones de Nintendo (B A Y X)',
-        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': 'Baja latencia (NVIDIA Reflex / AMD Anti-Lag 2)',
+        'Low latency': 'Baja latencia',
         'Audio': 'Audio',
         'Speakers': 'Altavoces',
         'Automatic (the Windows speaker setup)': 'Automático (configuración de altavoces de Windows)',
@@ -1608,7 +1798,7 @@ EXTRA_TRANSLATIONS = {
         '5.1 surround': 'Envolvente 5.1',
         '7.1 surround': 'Envolvente 7.1',
         'What the games are told the speakers are, which sets the choices in their Audio Output menu (stereo, 5.1, 7.1). Automatic follows the Windows speaker configuration of the default playback device; set it to 5.1 or 7.1 when the games only offer stereo.': 'Lo que se indica a los juegos sobre los altavoces, que define las opciones de su menú Salida de audio (estéreo, 5.1, 7.1). Automático sigue la configuración de altavoces de Windows del dispositivo de reproducción predeterminado; elige 5.1 o 7.1 si los juegos solo ofrecen estéreo.',
-        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'Activado + boost (NVIDIA Reflex Boost: los relojes de la GPU se mantienen altos)',
+        'On + boost (NVIDIA: GPU clocks stay up)': 'Activado + boost (NVIDIA: los relojes de la GPU se mantienen altos)',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.':
         'NVIDIA Reflex en tarjetas GeForce, AMD Anti-Lag 2 en tarjetas Radeon (con un controlador reciente). El juego espera a leer el mando hasta que la GPU está lista para el siguiente cuadro, así lo que pulsas se ve antes. Ayuda más cuando la GPU es el límite; el contador de FPS lo muestra cuando está activado.',
         "PlayStation buttons (the game's own)": 'Botones de PlayStation (originales del juego)',
@@ -1678,6 +1868,56 @@ EXTRA_TRANSLATIONS = {
         '{} shader files were not saved; they are built again when needed.': '{} archivos de shaders no se guardaron; se vuelven a crear cuando hacen falta.',
         '{}: prepared; the shaders are still being saved while you play.': '{}: preparado; los shaders se siguen guardando mientras juegas.',
         'Saving the prepared shaders before the game ends: {} left': 'Guardando los shaders preparados antes de que termine el juego: quedan {}',
+        'Version':
+            'Versión',
+        '(installed)':
+            '(instalada)',
+        '(test build)':
+            '(versión de prueba)',
+        'Change version':
+            'Cambiar versión',
+        'Installed: {}. Another release of the port: go back to an earlier one if this one has a problem, and forward again. Saves, settings and the shader cache stay as they are.':
+            'Instalada: {}. Otra versión del port: vuelve a una anterior si esta tiene un problema, y después avanza de nuevo. Las partidas, los ajustes y la caché de shaders se quedan como están.',
+        'Show test builds (pre-releases)':
+            'Mostrar versiones de prueba (preliminares)',
+        'Back to {}':
+            'Volver a {}',
+        'Could not load the list of versions: {}':
+            'No se pudo cargar la lista de versiones: {}',
+        'This version may prepare its shaders once more.':
+            'Puede que esta versión vuelva a preparar sus shaders.',
+        'Choose another version in the list first.':
+            'Elige primero otra versión de la lista.',
+        'Close the game before changing the version.':
+            'Cierra el juego antes de cambiar de versión.',
+        'Change to version {}? The launcher closes, changes the version and opens again. Saves, settings and the shader cache are kept. Version {} is kept in the versions folder, so you can come back to it.':
+            '¿Cambiar a la versión {}? El launcher se cierra, cambia la versión y se vuelve a abrir. Se conservan las partidas, los ajustes y la caché de shaders. La versión {} se guarda en la carpeta versions, para que puedas volver a ella.',
+        'Version {} has no version choice: its Update button brings you back to the newest version.':
+            'La versión {} no tiene selector de versión: su botón «Actualizar» te lleva de vuelta a la versión más reciente.',
+        'Could not change the version: {}':
+            'No se pudo cambiar la versión: {}',
+        'Open log folder':
+            'Abrir carpeta del registro',
+        'Remove backups':
+            'Quitar copias',
+        'Remove backups ({} MB)':
+            'Quitar copias ({} MB)',
+        'Delete the kept versions? This frees {} MB. The installed version stays as it is; going back to another one then needs a download.':
+            '¿Borrar las versiones guardadas? Se liberan {} MB. La versión instalada se queda como está; para volver a otra hará falta entonces una descarga.',
+        'Could not remove the backups: {}':
+            'No se pudieron quitar las copias: {}',
+        'Backups removed: {} MB freed.':
+            'Copias quitadas: {} MB liberados.',
+        'Could not change the version, and not every file could be moved back: {}':
+            'No se pudo cambiar la versión y no todos los archivos pudieron volver a su sitio: {}',
+        'Files of version {} (the one installed before), in {}: {}':
+            'Archivos de la versión {} (la instalada antes), en {}: {}',
+        'Files of the version you were changing to, in {}: {}':
+            'Archivos de la versión a la que cambiabas, en {}: {}',
+        'Nothing was deleted. To use version {} again, move its files back into {}.':
+            'No se ha borrado nada. Para volver a usar la versión {}, devuelve sus archivos a {}.',
+        "This folder is inside the port's program files or its versions folder, which a version change moves and Remove backups deletes: {}. Move it somewhere else and choose it again in the launcher first.":
+            'Esta carpeta está dentro de los archivos del programa del port o de su carpeta versions, que un cambio de versión mueve y «Quitar copias» borra: {}. Primero muévela a otro sitio y vuelve a elegirla en el launcher.',
     },
     'pt': {
         'Auto (as Windows reports)':
@@ -1841,12 +2081,16 @@ EXTRA_TRANSLATIONS = {
         'Step 2 of 2: compiling them for your graphics card':
         'Etapa 2 de 2: compilando-os para sua placa de vídeo',
         'Saving the prepared shaders': 'Salvando os shaders preparados',
+        'Character motion vectors': 'Vetores de movimento dos personagens',
+        'With DLSS or FSR: more accurate motion for characters, so moving characters smear less. A small CPU cost; applies at the next start.':
+        'Com DLSS ou FSR: movimento mais preciso dos personagens, que deixam menos rastro ao se mover. Custa um pouco de CPU; vale a partir da próxima inicialização.',
         'Pause in the background': 'Pausar em segundo plano',
         'The game stands still while its window is minimized or another window has the focus, and its pause menu opens when you come back to gameplay.':
         'O jogo fica parado enquanto a janela dele está minimizada ou outra janela está em foco, e o menu de pausa abre quando você volta à partida.',
         'Step 1 of 3: reading the shaders': 'Etapa 1 de 3: lendo os shaders',
         'Step 2 of 3: compiling them for your graphics card': 'Etapa 2 de 3: compilando-os para sua placa de vídeo',
         'Step 1 of 3: finding the shaders in your game files (only this once)': 'Etapa 1 de 3: procurando os shaders nos arquivos do jogo (só desta vez)',
+        'Moving the shader cache into one file (only this once)': 'Movendo o cache de shaders para um único arquivo (só desta vez)',
         'Step 3 of 3: saving the prepared shaders': 'Etapa 3 de 3: salvando os shaders preparados',
         'Step 1 of 2: finding the shaders in your game files (only this once)':
         'Etapa 1 de 2: procurando os shaders nos arquivos do jogo (só desta vez)',
@@ -1901,6 +2145,11 @@ EXTRA_TRANSLATIONS = {
         'Automatic (spin on CPUs with more than 8 threads)': 'Automático (espera ativa em CPUs com mais de 8 threads)',
         'Spin (smoothest camera)': 'Espera ativa (câmera mais suave)',
         'Sleep (saves CPU)': 'Repouso (economiza CPU)',
+        'Frame pacing': 'Ritmo de quadros',
+        'Balanced': 'Equilibrado',
+        'Smoothest (uses more GPU)': 'Mais suave (usa mais GPU)',
+        "Shows frames at even intervals for smoother motion. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the GPU busy and uses more power; best on desktop PCs.":
+            'Mostra os quadros em intervalos regulares para um movimento mais suave. Desligado: como antes. Equilibrado: um pouco mais de carga na GPU. Mais suave: o mais suave, mas mantém a GPU ocupada e consome mais energia; ideal em PCs de mesa.',
         "1920 × 1080 (the games' own)": '1920 × 1080 (original dos jogos)',
         "1920 × 1080 (the game's own)": '1920 × 1080 (original do jogo)',
         'Automatic (native; 1920 × 1080 on cards with 6 GB or less)': 'Automática (nativa; 1920 × 1080 em placas com 6 GB ou menos)',
@@ -1930,6 +2179,7 @@ EXTRA_TRANSLATIONS = {
         'High': 'Alta',
         'Maximum': 'Máxima',
         'Very high': 'Muito alta',
+        'Default (per anti-aliasing)': 'Padrão (conforme o antisserrilhamento)',
         'AMD FSR 3.1 (Native AA)': 'AMD FSR 3.1 (AA nativo)',
         'AMD FSR 4 (Native AA)': 'AMD FSR 4 (AA nativo)',
         'AMD FSR 4.1.1 (Native AA)': 'AMD FSR 4.1.1 (AA nativo)',
@@ -1943,7 +2193,7 @@ EXTRA_TRANSLATIONS = {
         'Keyboard and mouse keys': 'Teclas de teclado e mouse',
         'Xbox buttons': 'Botões de Xbox',
         'Nintendo buttons (B A Y X)': 'Botões de Nintendo (B A Y X)',
-        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': 'Baixa latência (NVIDIA Reflex / AMD Anti-Lag 2)',
+        'Low latency': 'Baixa latência',
         'Audio': 'Áudio',
         'Speakers': 'Alto-falantes',
         'Automatic (the Windows speaker setup)': 'Automático (configuração de alto-falantes do Windows)',
@@ -1951,7 +2201,7 @@ EXTRA_TRANSLATIONS = {
         '5.1 surround': 'Surround 5.1',
         '7.1 surround': 'Surround 7.1',
         'What the games are told the speakers are, which sets the choices in their Audio Output menu (stereo, 5.1, 7.1). Automatic follows the Windows speaker configuration of the default playback device; set it to 5.1 or 7.1 when the games only offer stereo.': 'O que é informado aos jogos sobre os alto-falantes, que define as opções do menu Saída de áudio deles (estéreo, 5.1, 7.1). Automático segue a configuração de alto-falantes do Windows do dispositivo de reprodução padrão; escolha 5.1 ou 7.1 quando os jogos só oferecem estéreo.',
-        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'Ativado + boost (NVIDIA Reflex Boost: os clocks da GPU ficam altos)',
+        'On + boost (NVIDIA: GPU clocks stay up)': 'Ativado + boost (NVIDIA: os clocks da GPU ficam altos)',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.':
         'NVIDIA Reflex em placas GeForce, AMD Anti-Lag 2 em placas Radeon (com um driver recente). O jogo espera para ler o controle até a GPU estar pronta para o próximo quadro, então o que você aperta aparece antes. Ajuda mais quando a GPU é o limite; o contador de FPS mostra quando está ativado.',
         "PlayStation buttons (the game's own)": 'Botões de PlayStation (originais do jogo)',
@@ -2021,6 +2271,56 @@ EXTRA_TRANSLATIONS = {
         '{} shader files were not saved; they are built again when needed.': '{} arquivos de shaders não foram salvos; eles são criados de novo quando necessário.',
         '{}: prepared; the shaders are still being saved while you play.': '{}: preparado; os shaders ainda estão sendo salvos enquanto você joga.',
         'Saving the prepared shaders before the game ends: {} left': 'Salvando os shaders preparados antes de o jogo fechar: faltam {}',
+        'Version':
+            'Versão',
+        '(installed)':
+            '(instalada)',
+        '(test build)':
+            '(versão de teste)',
+        'Change version':
+            'Mudar versão',
+        'Installed: {}. Another release of the port: go back to an earlier one if this one has a problem, and forward again. Saves, settings and the shader cache stay as they are.':
+            'Instalada: {}. Outra versão do port: volte a uma anterior se esta tiver um problema, e depois avance de novo. Os jogos salvos, as configurações e o cache de shaders ficam como estão.',
+        'Show test builds (pre-releases)':
+            'Mostrar versões de teste (pré-lançamentos)',
+        'Back to {}':
+            'Voltar para {}',
+        'Could not load the list of versions: {}':
+            'Não foi possível carregar a lista de versões: {}',
+        'This version may prepare its shaders once more.':
+            'Esta versão pode preparar os shaders mais uma vez.',
+        'Choose another version in the list first.':
+            'Escolha primeiro outra versão na lista.',
+        'Close the game before changing the version.':
+            'Feche o jogo antes de mudar de versão.',
+        'Change to version {}? The launcher closes, changes the version and opens again. Saves, settings and the shader cache are kept. Version {} is kept in the versions folder, so you can come back to it.':
+            'Mudar para a versão {}? O launcher fecha, muda a versão e abre de novo. Os jogos salvos, as configurações e o cache de shaders são mantidos. A versão {} fica guardada na pasta versions, para que você possa voltar a ela.',
+        'Version {} has no version choice: its Update button brings you back to the newest version.':
+            'A versão {} não tem escolha de versão: o botão «Atualizar» dela leva você de volta à versão mais recente.',
+        'Could not change the version: {}':
+            'Não foi possível mudar a versão: {}',
+        'Open log folder':
+            'Abrir pasta do registro',
+        'Remove backups':
+            'Remover cópias',
+        'Remove backups ({} MB)':
+            'Remover cópias ({} MB)',
+        'Delete the kept versions? This frees {} MB. The installed version stays as it is; going back to another one then needs a download.':
+            'Apagar as versões guardadas? Isso libera {} MB. A versão instalada fica como está; para voltar a outra será preciso então um download.',
+        'Could not remove the backups: {}':
+            'Não foi possível remover as cópias: {}',
+        'Backups removed: {} MB freed.':
+            'Cópias removidas: {} MB liberados.',
+        'Could not change the version, and not every file could be moved back: {}':
+            'Não foi possível mudar a versão, e nem todos os arquivos puderam voltar para o lugar: {}',
+        'Files of version {} (the one installed before), in {}: {}':
+            'Arquivos da versão {} (a instalada antes), em {}: {}',
+        'Files of the version you were changing to, in {}: {}':
+            'Arquivos da versão para a qual você estava mudando, em {}: {}',
+        'Nothing was deleted. To use version {} again, move its files back into {}.':
+            'Nada foi excluído. Para usar a versão {} de novo, mova os arquivos dela de volta para {}.',
+        "This folder is inside the port's program files or its versions folder, which a version change moves and Remove backups deletes: {}. Move it somewhere else and choose it again in the launcher first.":
+            'Esta pasta está dentro dos arquivos de programa do port ou da pasta versions dele, que uma mudança de versão move e “Remover cópias” exclui: {}. Primeiro mova-a para outro lugar e escolha-a de novo no launcher.',
     },
     'fr': {
         'Auto (as Windows reports)':
@@ -2185,12 +2485,16 @@ EXTRA_TRANSLATIONS = {
         'Step 2 of 2: compiling them for your graphics card':
         'Étape 2 sur 2 : compilation pour votre carte graphique',
         'Saving the prepared shaders': 'Enregistrement des shaders préparés',
+        'Character motion vectors': 'Vecteurs de mouvement des personnages',
+        'With DLSS or FSR: more accurate motion for characters, so moving characters smear less. A small CPU cost; applies at the next start.':
+        'Avec DLSS ou FSR : un mouvement plus précis pour les personnages, qui laissent moins de traînées en bougeant. Coûte un peu de temps processeur ; s’applique au prochain démarrage.',
         'Pause in the background': 'Pause en arrière-plan',
         'The game stands still while its window is minimized or another window has the focus, and its pause menu opens when you come back to gameplay.':
         "Le jeu s'arrête tant que sa fenêtre est réduite ou qu'une autre fenêtre a le focus, et son menu pause s'ouvre quand vous revenez en jeu.",
         'Step 1 of 3: reading the shaders': 'Étape 1 sur 3 : lecture des shaders',
         'Step 2 of 3: compiling them for your graphics card': 'Étape 2 sur 3 : compilation pour votre carte graphique',
         'Step 1 of 3: finding the shaders in your game files (only this once)': 'Étape 1 sur 3 : recherche des shaders dans les fichiers du jeu (cette fois seulement)',
+        'Moving the shader cache into one file (only this once)': 'Déplacement du cache de shaders dans un seul fichier (cette fois seulement)',
         'Step 3 of 3: saving the prepared shaders': 'Étape 3 sur 3 : enregistrement des shaders préparés',
         'Step 1 of 2: finding the shaders in your game files (only this once)':
         'Étape 1 sur 2 : recherche des shaders dans les fichiers du jeu (cette fois seulement)',
@@ -2245,6 +2549,11 @@ EXTRA_TRANSLATIONS = {
         'Automatic (spin on CPUs with more than 8 threads)': 'Automatique (attente active sur les processeurs de plus de 8 threads)',
         'Spin (smoothest camera)': 'Attente active (caméra la plus fluide)',
         'Sleep (saves CPU)': 'Veille (économise le processeur)',
+        'Frame pacing': 'Cadence des images',
+        'Balanced': 'Équilibrée',
+        'Smoothest (uses more GPU)': 'La plus fluide (sollicite plus le GPU)',
+        "Shows frames at even intervals for smoother motion. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the GPU busy and uses more power; best on desktop PCs.":
+            'Affiche les images à intervalles réguliers pour un mouvement plus fluide. Désactivée : comme avant. Équilibrée : une petite charge GPU en plus. La plus fluide : la plus fluide, mais occupe le GPU en permanence et consomme plus ; idéale sur PC de bureau.',
         "1920 × 1080 (the games' own)": '1920 × 1080 (d’origine)',
         "1920 × 1080 (the game's own)": '1920 × 1080 (d’origine)',
         'Automatic (native; 1920 × 1080 on cards with 6 GB or less)': 'Automatique (native ; 1920 × 1080 sur les cartes de 6 Go ou moins)',
@@ -2274,6 +2583,7 @@ EXTRA_TRANSLATIONS = {
         'High': 'Élevée',
         'Maximum': 'Maximale',
         'Very high': 'Très élevée',
+        'Default (per anti-aliasing)': 'Par défaut (selon l’anticrénelage)',
         'AMD FSR 3.1 (Native AA)': 'AMD FSR 3.1 (AA natif)',
         'AMD FSR 4 (Native AA)': 'AMD FSR 4 (AA natif)',
         'AMD FSR 4.1.1 (Native AA)': 'AMD FSR 4.1.1 (AA natif)',
@@ -2287,7 +2597,7 @@ EXTRA_TRANSLATIONS = {
         'Keyboard and mouse keys': 'Touches du clavier et de la souris',
         'Xbox buttons': 'Boutons Xbox',
         'Nintendo buttons (B A Y X)': 'Boutons Nintendo (B A Y X)',
-        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': 'Faible latence (NVIDIA Reflex / AMD Anti-Lag 2)',
+        'Low latency': 'Faible latence',
         'Audio': 'Audio',
         'Speakers': 'Haut-parleurs',
         'Automatic (the Windows speaker setup)': 'Automatique (configuration des haut-parleurs de Windows)',
@@ -2295,7 +2605,7 @@ EXTRA_TRANSLATIONS = {
         '5.1 surround': 'Surround 5.1',
         '7.1 surround': 'Surround 7.1',
         'What the games are told the speakers are, which sets the choices in their Audio Output menu (stereo, 5.1, 7.1). Automatic follows the Windows speaker configuration of the default playback device; set it to 5.1 or 7.1 when the games only offer stereo.': 'Ce qui est indiqué aux jeux sur les haut-parleurs, ce qui fixe les choix de leur menu Sortie audio (stéréo, 5.1, 7.1). Automatique suit la configuration des haut-parleurs de Windows du périphérique de lecture par défaut ; choisis 5.1 ou 7.1 si les jeux ne proposent que la stéréo.',
-        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'Activé + boost (NVIDIA Reflex Boost : les fréquences du GPU restent hautes)',
+        'On + boost (NVIDIA: GPU clocks stay up)': 'Activé + boost (NVIDIA : les fréquences du GPU restent hautes)',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.':
         'NVIDIA Reflex sur les cartes GeForce, AMD Anti-Lag 2 sur les cartes Radeon (avec un pilote récent). Le jeu attend que le GPU soit prêt pour l’image suivante avant de lire la manette : ce que vous appuyez s’affiche plus tôt. Cela aide surtout quand le GPU est la limite ; le compteur de FPS l’indique quand il est activé.',
         "PlayStation buttons (the game's own)": 'Boutons PlayStation (d’origine)',
@@ -2365,6 +2675,56 @@ EXTRA_TRANSLATIONS = {
         '{} shader files were not saved; they are built again when needed.': "{} fichiers de shaders n'ont pas été enregistrés ; ils sont recréés au besoin.",
         '{}: prepared; the shaders are still being saved while you play.': '{} : préparé ; les shaders sont encore enregistrés pendant que vous jouez.',
         'Saving the prepared shaders before the game ends: {} left': 'Enregistrement des shaders préparés avant la fermeture du jeu : encore {}',
+        'Version':
+            'Version',
+        '(installed)':
+            '(installée)',
+        '(test build)':
+            '(version de test)',
+        'Change version':
+            'Changer de version',
+        'Installed: {}. Another release of the port: go back to an earlier one if this one has a problem, and forward again. Saves, settings and the shader cache stay as they are.':
+            'Installée : {}. Une autre version du portage : revenez à une version antérieure si celle-ci pose un problème, puis repassez à la suivante. Les sauvegardes, les réglages et le cache des shaders restent tels quels.',
+        'Show test builds (pre-releases)':
+            'Afficher les versions de test (préversions)',
+        'Back to {}':
+            'Revenir à {}',
+        'Could not load the list of versions: {}':
+            'Impossible de charger la liste des versions : {}',
+        'This version may prepare its shaders once more.':
+            'Cette version préparera peut-être ses shaders une nouvelle fois.',
+        'Choose another version in the list first.':
+            'Choisissez d’abord une autre version dans la liste.',
+        'Close the game before changing the version.':
+            'Fermez le jeu avant de changer de version.',
+        'Change to version {}? The launcher closes, changes the version and opens again. Saves, settings and the shader cache are kept. Version {} is kept in the versions folder, so you can come back to it.':
+            'Passer à la version {} ? Le launcher se ferme, change de version et se rouvre. Les sauvegardes, les réglages et le cache des shaders sont conservés. La version {} est gardée dans le dossier versions, pour que vous puissiez y revenir.',
+        'Version {} has no version choice: its Update button brings you back to the newest version.':
+            'La version {} n’a pas de choix de version : son bouton « Mettre à jour » vous ramène à la version la plus récente.',
+        'Could not change the version: {}':
+            'Impossible de changer de version : {}',
+        'Open log folder':
+            'Ouvrir le dossier du journal',
+        'Remove backups':
+            'Supprimer les sauvegardes de version',
+        'Remove backups ({} MB)':
+            'Supprimer les sauvegardes de version ({} Mo)',
+        'Delete the kept versions? This frees {} MB. The installed version stays as it is; going back to another one then needs a download.':
+            'Supprimer les versions conservées ? Cela libère {} Mo. La version installée reste telle quelle ; revenir à une autre demandera alors un téléchargement.',
+        'Could not remove the backups: {}':
+            'Impossible de supprimer les sauvegardes de version : {}',
+        'Backups removed: {} MB freed.':
+            'Sauvegardes de version supprimées : {} Mo libérés.',
+        'Could not change the version, and not every file could be moved back: {}':
+            "Impossible de changer de version, et certains fichiers n'ont pas pu être remis en place : {}",
+        'Files of version {} (the one installed before), in {}: {}':
+            'Fichiers de la version {} (celle installée avant), dans {} : {}',
+        'Files of the version you were changing to, in {}: {}':
+            'Fichiers de la version vers laquelle vous passiez, dans {} : {}',
+        'Nothing was deleted. To use version {} again, move its files back into {}.':
+            "Rien n'a été supprimé. Pour utiliser à nouveau la version {}, remettez ses fichiers dans {}.",
+        "This folder is inside the port's program files or its versions folder, which a version change moves and Remove backups deletes: {}. Move it somewhere else and choose it again in the launcher first.":
+            "Ce dossier se trouve dans les fichiers du programme du port ou dans son dossier versions, qu'un changement de version déplace et que « Supprimer les sauvegardes de version » efface : {}. Déplacez-le d'abord ailleurs, puis choisissez-le à nouveau dans le launcher.",
     },
     # Russian (EU-Russian CUSA02344 players): poncho-ajmv's translation from the upstream port (PR #713)
     # where the English text is the same as ours, the rest translated for this port; the shared
@@ -2680,7 +3040,7 @@ EXTRA_TRANSLATIONS = {
         'In the background the game starts at once but stutters until it is done.': 'В фоне игра запускается сразу, но подтормаживает, пока подготовка не закончится.',
         'In the background while playing': 'В фоне во время игры',
         'Keep the controller working in the background': 'Геймпад работает и в фоне',
-        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': 'Низкая задержка (NVIDIA Reflex / AMD Anti-Lag 2)',
+        'Low latency': 'Низкая задержка',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.': 'NVIDIA Reflex на картах GeForce, AMD Anti-Lag 2 на картах Radeon (с недавним драйвером). Игра читает геймпад, только когда видеокарта готова к следующему кадру, поэтому нажатия видны быстрее. Больше всего помогает, когда упор в видеокарту; счётчик FPS показывает, что функция включена.',
         'Native (the window, or the screen in fullscreen)': 'Родное (окно или экран в полноэкранном режиме)',
         'Nintendo buttons (B A Y X)': 'Кнопки Nintendo (B A Y X)',
@@ -2691,7 +3051,7 @@ EXTRA_TRANSLATIONS = {
         'Off only while aiming': 'Выключено только при прицеливании',
         'Official releases': 'Официальные выпуски',
         "On (the games' own)": 'Включено (как в играх)',
-        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'Включено + ускорение (NVIDIA Reflex Boost: частоты видеокарты не снижаются)',
+        'On + boost (NVIDIA: GPU clocks stay up)': 'Включено + ускорение (NVIDIA: частоты видеокарты не снижаются)',
         'On a screen or window wider than 16:9 (21:9, 32:9) gameplay shows more at the sides and fills it. Menus, loading screens and cutscene videos stay 16:9; the in-game HUD is stretched for now. Always fill never switches to 16:9 (if the switching misfires for you): menus, loading screens and videos are then stretched.': 'На экране или в окне шире 16:9 (21:9, 32:9) игровой процесс показывает больше по бокам и заполняет его. Меню, экраны загрузки и видеоролики остаются 16:9; игровой интерфейс пока растянут. «Всегда заполнять» никогда не переключается на 16:9 (если переключение у вас срабатывает неверно): тогда меню, экраны загрузки и видео растягиваются.',
         'Original picture': 'Исходная картинка',
         "Other regions' releases of a known game version. The first start then reads all the game files (about 60 GB) once to find the shaders. This can take a very long time: leave it running, a progress bar shows how far it is.": 'Издания других регионов известной версии игры. Тогда первый запуск один раз прочитает все файлы игры (около 60 ГБ), чтобы найти шейдеры. Это может занять очень много времени: не прерывайте его, полоса прогресса показывает, сколько осталось.',
@@ -2707,12 +3067,16 @@ EXTRA_TRANSLATIONS = {
         'Reset all settings': 'Сбросить все настройки',
         'Reset every setting to its default?': 'Вернуть все настройки к значениям по умолчанию?',
         'Saving the prepared shaders': 'Сохранение подготовленных шейдеров',
+        'Character motion vectors': 'Векторы движения персонажей',
+        'With DLSS or FSR: more accurate motion for characters, so moving characters smear less. A small CPU cost; applies at the next start.':
+        'С DLSS или FSR: более точное движение персонажей, движущиеся персонажи меньше размываются. Немного нагружает процессор; действует со следующего запуска.',
         'Pause in the background': 'Пауза в фоне',
         'The game stands still while its window is minimized or another window has the focus, and its pause menu opens when you come back to gameplay.':
         'Игра останавливается, пока её окно свёрнуто или активно другое окно, и при возвращении в игру открывается меню паузы.',
         'Step 1 of 3: reading the shaders': 'Шаг 1 из 3: чтение шейдеров',
         'Step 2 of 3: compiling them for your graphics card': 'Шаг 2 из 3: компиляция под вашу видеокарту',
         'Step 1 of 3: finding the shaders in your game files (only this once)': 'Шаг 1 из 3: поиск шейдеров в файлах игры (только один раз)',
+        'Moving the shader cache into one file (only this once)': 'Перенос кэша шейдеров в один файл (только один раз)',
         'Step 3 of 3: saving the prepared shaders': 'Шаг 3 из 3: сохранение подготовленных шейдеров',
         'Shader preparation': 'Подготовка шейдеров',
         'Shader preparation is not available for this copy of the game (version {}).': 'Подготовка шейдеров недоступна для этой копии игры (версия {}).',
@@ -2728,6 +3092,11 @@ EXTRA_TRANSLATIONS = {
         'Collection menu': 'Меню сборника',
         "Skip the friends' stats notice": 'Пропускать сообщение о статистике друзей',
         'Sleep (saves CPU)': 'Сон (экономит процессор)',
+        'Frame pacing': 'Равномерность кадров',
+        'Balanced': 'Сбалансированно',
+        'Smoothest (uses more GPU)': 'Максимально плавно (больше нагрузка на GPU)',
+        "Shows frames at even intervals for smoother motion. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the GPU busy and uses more power; best on desktop PCs.":
+            'Показывает кадры через равные промежутки для более плавного движения. Выкл.: как раньше. Сбалансированно: небольшая дополнительная нагрузка на GPU. Максимально плавно: самое плавное, но GPU всё время занят и потребляет больше энергии; лучше для настольных ПК.',
         'Speed': 'Скорость',
         'Spin (smoothest camera)': 'Ожидание в цикле (самая плавная камера)',
         'Spinning keeps several CPU cores busy while the game waits for work. Sleeping saves them (best for 4-8 thread CPUs) and is just as smooth.': 'Ожидание в цикле занимает несколько ядер процессора, пока игра ждёт работы. Сон экономит их (лучше всего для процессоров с 4-8 потоками) и так же плавен.',
@@ -2752,6 +3121,7 @@ EXTRA_TRANSLATIONS = {
         'Unlock all chapters': 'Открыть все главы',
         'Version {}': 'Версия {}',
         'Very high': 'Очень высокая',
+        'Default (per anti-aliasing)': 'По умолчанию (по сглаживанию)',
         'Walk (hold with the movement keys)': 'Шаг (удерживать вместе с клавишами движения)',
         'Walk speed': 'Скорость шага',
         'When': 'Когда',
@@ -2782,6 +3152,56 @@ EXTRA_TRANSLATIONS = {
         '{} shader files were not saved; they are built again when needed.': '{} файлов шейдеров не сохранено; при необходимости они будут созданы заново.',
         '{}: prepared; the shaders are still being saved while you play.': '{}: подготовлено; шейдеры ещё сохраняются во время игры.',
         'Saving the prepared shaders before the game ends: {} left': 'Сохранение подготовленных шейдеров перед закрытием игры: осталось {}',
+        'Version':
+            'Версия',
+        '(installed)':
+            '(установлена)',
+        '(test build)':
+            '(тестовая сборка)',
+        'Change version':
+            'Сменить версию',
+        'Installed: {}. Another release of the port: go back to an earlier one if this one has a problem, and forward again. Saves, settings and the shader cache stay as they are.':
+            'Установлена: {}. Другая версия порта: вернитесь к более ранней, если с этой что-то не так, а потом снова перейдите на новую. Сохранения, настройки и кэш шейдеров остаются как есть.',
+        'Show test builds (pre-releases)':
+            'Показывать тестовые сборки (предварительные версии)',
+        'Back to {}':
+            'Вернуться к {}',
+        'Could not load the list of versions: {}':
+            'Не удалось загрузить список версий: {}',
+        'This version may prepare its shaders once more.':
+            'Возможно, эта версия ещё раз подготовит шейдеры.',
+        'Choose another version in the list first.':
+            'Сначала выберите в списке другую версию.',
+        'Close the game before changing the version.':
+            'Закройте игру перед сменой версии.',
+        'Change to version {}? The launcher closes, changes the version and opens again. Saves, settings and the shader cache are kept. Version {} is kept in the versions folder, so you can come back to it.':
+            'Перейти на версию {}? Лаунчер закроется, сменит версию и откроется снова. Сохранения, настройки и кэш шейдеров сохраняются. Версия {} остаётся в папке versions, так что к ней можно вернуться.',
+        'Version {} has no version choice: its Update button brings you back to the newest version.':
+            'В версии {} нет выбора версии: её кнопка «Обновление» вернёт вас к самой новой версии.',
+        'Could not change the version: {}':
+            'Не удалось сменить версию: {}',
+        'Open log folder':
+            'Открыть папку журнала',
+        'Remove backups':
+            'Удалить резервные копии',
+        'Remove backups ({} MB)':
+            'Удалить резервные копии ({} МБ)',
+        'Delete the kept versions? This frees {} MB. The installed version stays as it is; going back to another one then needs a download.':
+            'Удалить сохранённые версии? Освободится {} МБ. Установленная версия останется как есть; чтобы вернуться к другой, потом понадобится загрузка.',
+        'Could not remove the backups: {}':
+            'Не удалось удалить резервные копии: {}',
+        'Backups removed: {} MB freed.':
+            'Резервные копии удалены: освобождено {} МБ.',
+        'Could not change the version, and not every file could be moved back: {}':
+            'Не удалось сменить версию, и не все файлы удалось вернуть на место: {}',
+        'Files of version {} (the one installed before), in {}: {}':
+            'Файлы версии {} (установленной ранее), в {}: {}',
+        'Files of the version you were changing to, in {}: {}':
+            'Файлы версии, на которую выполнялся переход, в {}: {}',
+        'Nothing was deleted. To use version {} again, move its files back into {}.':
+            'Ничего не удалено. Чтобы снова пользоваться версией {}, переместите её файлы обратно в {}.',
+        "This folder is inside the port's program files or its versions folder, which a version change moves and Remove backups deletes: {}. Move it somewhere else and choose it again in the launcher first.":
+            'Эта папка находится внутри файлов программы порта или его папки versions, которые смена версии перемещает, а «Удалить резервные копии» удаляет: {}. Сначала переместите её в другое место и снова выберите в лаунчере.',
     },
 }
 

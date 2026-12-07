@@ -9,7 +9,6 @@
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/videoout/driver.h"
-#include "core/libraries/videoout/game_frame.h"
 #include "sdl_window.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderdoc.h"
@@ -43,6 +42,8 @@
 #include <sstream>
 #include <system_error>
 #include <thread>
+#include <algorithm>
+#include <string>
 #include <vector>
 #include <vk_mem_alloc.h>
 #include <SDL3/SDL.h>
@@ -244,7 +245,20 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     if (swapchain.UsesReleaseQueue() ||
         (PresentRelease::Mode() >= 1 && PresentRelease::Supported(instance))) {
         release = std::make_unique<PresentRelease>(instance);
-        LowLatency::SetGpuHolds(release->Ready() ? (swapchain.UsesReleaseQueue() ? 2 : 1) : 0);
+        LowLatency::SetGpuHolds(release->Ready()
+                                    ? (swapchain.UsesReleaseQueue() ? 2
+                                       : release->HostTimed()       ? 3
+                                       : release->ShortSpin()       ? 4
+                                                                    : 1)
+                                    : 0);
+    }
+    // No GPU holds on this device: the presenter thread's hold (mode 0) gates and holds every paced
+    // frame with no GPU-bound step-aside (the old CPU gate's FPS loss), so even presents are off
+    // instead. BB_EVEN_RELEASE=0 asks for that hold on purpose (A/B) and keeps it.
+    if (LowLatency::EvenPresents() && PresentRelease::Mode() != 0 && !(release && release->Ready())) {
+        LowLatency::EvenPresentsOff(release ? "the device clock's calibration failed"
+                                            : "no GPU holds on this device: it lacks the shader device clock, "
+                                              "calibrated timestamps or 64-bit timestamps");
     }
 }
 
@@ -269,10 +283,6 @@ Presenter::~Presenter() {
         DestroyGenerated(&frame);
         vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
         device.destroyImageView(frame.image_view);
-        if (frame.other.image) {
-            device.destroyImageView(frame.other.image_view);
-            vmaDestroyImage(instance.GetAllocator(), frame.other.image, frame.other.allocation);
-        }
         device.destroyFence(frame.present_done);
     }
     if (hudless_frame.image) {
@@ -412,57 +422,15 @@ bool Presenter::IsVideoOutSurface(const AmdGpu::ColorBuffer& color_buffer) const
     return std::ranges::find(vo_buffers_addr, color_buffer.Address()) != vo_buffers_addr.cend();
 }
 
-bool Presenter::KeepFrameSizes() const {
-    // bbport: both frame sizes stay allocated (about 75 MiB a frame more at 3440x1440 with the
-    // FSR pass) unless video memory is tight (a card or budget under 5 GB, as the staging pool's
-    // and the arena's own rules).
-    static const bool keep = [this] {
-        const char* env = std::getenv("BB_KEEP_FRAME_SIZES");
-        if (env) {
-            return env[0] != '0';
-        }
-        return instance.GetTotalMemoryBudget() >= 5_GB;
-    }();
-    return keep;
-}
-
 void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     const vk::Device device = instance.GetDevice();
-    DestroyGenerated(frame); // made again at the new size when needed
-    // bbport: the presenter switches between two frame sizes (16:9 menus and scenes, gameplay
-    // filling an ultrawide window). Making the frames (and the FSR pass images) again at each
-    // switch put ~316 MiB of new video memory in one frame at U3's gameplay start, and the
-    // kernel then blocked a queue submission for 18-24 ms ~0.5 s later (the horse ride's worst
-    // hitch, 25-32 ms, in 10 of 11 runs before; none in 6 runs with this). The
-    // other size's image is kept and swapped in; it is made ahead (PrewarmFrame).
-    const bool hdr = swapchain.GetHDR();
-    if (KeepFrameSizes() && frame->image && frame != &hudless_frame) {
-        if (frame->other.image && frame->other.width == width && frame->other.height == height &&
-            frame->other.is_hdr == hdr) {
-            std::swap(frame->image, frame->other.image);
-            std::swap(frame->image_view, frame->other.image_view);
-            std::swap(frame->allocation, frame->other.allocation);
-            std::swap(frame->width, frame->other.width);
-            std::swap(frame->height, frame->other.height);
-            std::swap(frame->is_hdr, frame->other.is_hdr);
-            return;
-        }
-        if (frame->other.image) {
-            device.destroyImageView(frame->other.image_view);
-            vmaDestroyImage(instance.GetAllocator(), frame->other.image, frame->other.allocation);
-        }
-        frame->other = {frame->width, frame->height, frame->is_hdr, frame->allocation, frame->image,
-                        frame->image_view};
-        frame->image = vk::Image{};
-        frame->image_view = vk::ImageView{};
-        frame->allocation = nullptr;
-    }
     if (frame->image_view) {
         device.destroyImageView(frame->image_view);
     }
     if (frame->image) {
         vmaDestroyImage(instance.GetAllocator(), frame->image, frame->allocation);
     }
+    DestroyGenerated(frame); // made again at the new size when needed
 
     const vk::Format format = FrameGenerator::ColorFormat;
     const vk::ImageCreateInfo image_info = {
@@ -517,20 +485,6 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     frame->height = height;
 
     frame->is_hdr = swapchain.GetHDR();
-}
-
-void Presenter::PrewarmFrame(Frame* frame, u32 width, u32 height) {
-    // The other size's image, made now (before it is needed) through RecreateFrame: the current
-    // image goes aside, the new one is made, then they swap back.
-    if (!KeepFrameSizes() || frame->width == 0 || width == 0 || height == 0 ||
-        (frame->width == width && frame->height == height) ||
-        (frame->other.image && frame->other.width == width && frame->other.height == height &&
-         frame->other.is_hdr == swapchain.GetHDR())) {
-        return;
-    }
-    const u32 keep_width = frame->width, keep_height = frame->height;
-    RecreateFrame(frame, width, height);           // current aside, the other size made
-    RecreateFrame(frame, keep_width, keep_height); // swapped back
 }
 
 Frame* Presenter::PrepareLastFrame() {
@@ -838,6 +792,59 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     if (frame_dump_trigger && frame_dump_poll++ % 30 == 0 && std::remove(frame_dump_trigger) == 0) {
         frame_dump_left = frame_dump_burst;
     }
+    // bbport (diagnosis, picture A/Bs that must show the same moment): counted in gameplay frames from the first one
+    // (frame_scene_count, below). BB_FRAME_DUMP_AT=<n>[,<n>...]: a burst of presented frames at each, and the
+    // upscaler's dump (BB_DUMP_TRIGGER's file is created). BB_FRAME_PAD_AT=<n>:<token>[,<n>:<token>...]: the
+    // tokens are written to BB_PAD_FILE at that frame (a pan that starts on the same frame in every run).
+    static u32 frame_scene_count = 0;
+    static u32 frame_scene_seen = ~0u;
+    if (frame_scene_count != frame_scene_seen) {
+        frame_scene_seen = frame_scene_count;
+        static const std::vector<u32> dump_at = [] {
+            std::vector<u32> at;
+            for (const char* p = std::getenv("BB_FRAME_DUMP_AT"); p && *p;) {
+                char* end = nullptr;
+                at.push_back(u32(std::strtoul(p, &end, 10)));
+                p = (end && *end == ',') ? end + 1 : nullptr;
+            }
+            return at;
+        }();
+        if (frame_scene_count && std::ranges::find(dump_at, frame_scene_count) != dump_at.end()) {
+            frame_dump_left = frame_dump_burst;
+            if (const char* up = std::getenv("BB_DUMP_TRIGGER")) {
+                if (FILE* f = std::fopen(up, "w")) {
+                    std::fclose(f);
+                }
+            }
+            std::printf("Frame dump: gameplay frame %u\n", frame_scene_count);
+        }
+        static const std::vector<std::pair<u32, std::string>> pad_at = [] {
+            std::vector<std::pair<u32, std::string>> at;
+            std::string all = std::getenv("BB_FRAME_PAD_AT") ? std::getenv("BB_FRAME_PAD_AT") : "";
+            for (size_t pos = 0; pos < all.size();) {
+                size_t end = all.find(',', pos);
+                if (end == std::string::npos) {
+                    end = all.size();
+                }
+                const std::string item = all.substr(pos, end - pos);
+                if (const size_t colon = item.find(':'); colon != std::string::npos) {
+                    at.emplace_back(u32(std::strtoul(item.c_str(), nullptr, 10)), item.substr(colon + 1));
+                }
+                pos = end + 1;
+            }
+            return at;
+        }();
+        for (const auto& [at, tokens] : pad_at) {
+            const char* pad_file = std::getenv("BB_PAD_FILE");
+            if (at == frame_scene_count && pad_file) {
+                if (FILE* f = std::fopen(pad_file, "w")) {
+                    std::fputs(tokens.c_str(), f);
+                    std::fclose(f);
+                }
+                std::printf("Frame pad: gameplay frame %u: '%s'\n", at, tokens.c_str());
+            }
+        }
+    }
     const bool frame_dump = frame_dump_left > 0;
     if (frame_dump) {
         --frame_dump_left;
@@ -856,6 +863,10 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
     // bbport: a widened gameplay frame fills the window (runtime_ultrawide.c).
     const bool scene = rasterizer->TakeSceneFrame();
+    // (BB_FRAME_DUMP_AT / BB_FRAME_PAD_AT: gameplay frames since the first one; checked at the next frame.)
+    if (scene || frame_scene_count) {
+        ++frame_scene_count;
+    }
     if (runtime_ultrawide_fill) {
         static bool noted = false;
         if (scene && !noted) {
@@ -1466,10 +1477,16 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
         }
     };
     // GPU holds: each image is held to its own time on the GPU (the first, which carries the
-    // frame's times, to the target), none on this thread.
-    // (1: a time long passed, so PresentImage takes the ready time only and holds nothing)
+    // frame's times, to the target), none on this thread. A frame that is not held (the GPU-bound
+    // step-aside: no hold end; or its target passed by now) is spaced from now on this thread, as
+    // without holds: else its images went out back to back (shown for almost no time under VRR,
+    // FIFO Relaxed or Mailbox, then a gap). Its images only take their ready times on the GPU
+    // (1: a time long passed, so PresentImage holds nothing).
+    const bool gpu_spaced =
+        gpu_hold && hold_end > std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto space_from = gpu_spaced ? start : std::chrono::steady_clock::now();
     const auto hold_at = [&](u32 index) -> s64 {
-        return !gpu_hold ? 0 : hold_end ? (start + step * index).time_since_epoch().count() : 1;
+        return !gpu_hold ? 0 : gpu_spaced ? (space_from + step * index).time_since_epoch().count() : 1;
     };
     u32 shown = 0;
     for (; shown < generated; ++shown) {
@@ -1477,15 +1494,20 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
             if (behind()) {
                 break;
             }
-            if (!gpu_hold) {
-                wait_until(start + step * shown);
+            if (!gpu_spaced) {
+                wait_until(space_from + step * shown);
             }
         }
         PresentImage(frame, frame->generated[shown].image, false, 0, hold_at(shown),
                      shown == 0 ? flip_arg : -1);
+        if (shown == 0 && gpu_hold && !gpu_spaced && !is_reusing_frame && is_game_frame) {
+            // not held: its times are in (the first image); the next frame's GPU work need not wait
+            // at the gate while this thread spaces the rest
+            LowLatency::GatePostSubmitted(flip_arg);
+        }
     }
-    if (shown && !behind() && !gpu_hold) {
-        wait_until(start + step * shown);
+    if (shown && !behind() && !gpu_spaced) {
+        wait_until(space_from + step * shown);
     }
     // bbport: low latency mode: the game's own frame carries its frame id, from the game's frame
     // number (its flip argument; vk_low_latency.h).
@@ -1538,13 +1560,12 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, u64 laten
     // bbport: the frame is blitted (letterboxed) straight into the swapchain image.
     const vk::Image swapchain_image = swapchain.Image();
     auto& scheduler = present_scheduler;
-    const auto cmdbuf = scheduler.CommandBuffer();
+    // bbport even presents: this submission needs only the frame's own draw work submitted; the
+    // next frame's first draw flush waits for it at the gate (LowLatency::GateBeforeSubmit).
+    const u64 async_up_to = frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle()
+                                ? frame->ready_tick
+                                : ~u64{0};
 
-    if (EmulatorSettings.IsVkHostMarkersEnabled()) {
-        cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
-            .pLabelName = "Present",
-        });
-    }
     // bbport even presents: this image's present waits for a hold to its time on the release
     // queue (vk_present_release.h), after its blit here; nothing here waits for it.
     // With the release queue every present goes there, a paced one after its hold there; else a
@@ -1555,16 +1576,57 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, u64 laten
     // A paced frame whose target has passed by now is not held (its hold would end at once): no
     // hold commands and nothing after it waits for its blit; only its ready time is taken.
     bool hold_recorded = false;
+    u64 host_release = 0; ///< host-timed: the release value the blit's submission waits for
+    u32 spin_slot = ~0u;  ///< short spin: the hold whose submission waits for its time here
     if (held && !via_release) {
         const s64 now = std::chrono::steady_clock::now().time_since_epoch().count();
         if (hold_until > now) {
             const s64 period = std::max<s64>(Libraries::VideoOut::FrameCapPeriodNs(), 1'000'000);
-            release->RecordHold(cmdbuf, hold_flip, hold_until,
-                                std::clamp<s64>(hold_until - now + period, 0, 100'000'000));
-            hold_recorded = true;
+            const s64 limit = std::clamp<s64>(hold_until - now + period, 0, 100'000'000);
+            if (release->HostTimed()) {
+                // Host-timed (BB_EVEN_RELEASE=3): the frame's ready time in a submission of its
+                // own (it waits for the frame), then this one (the blit) waits idle for our
+                // thread's release at the target. Both are queued now.
+                const u32 slot = release->RecordHostReady(scheduler.CommandBuffer(), hold_flip, hold_until);
+                SubmitInfo ready_info{};
+                ready_info.AddWait(frame->ready_semaphore, frame->ready_tick);
+                ready_info.async_up_to = async_up_to;
+                scheduler.Flush(ready_info);
+                host_release = release->QueueRelease(slot, hold_until, limit);
+                release->RecordHostRelease(scheduler.CommandBuffer(), slot);
+                hold_recorded = host_release != 0; // 0: released for the exit, not held
+            } else if (release->ShortSpin()) {
+                // Short spin (BB_EVEN_RELEASE=4): the frame's ready time in a submission of its
+                // own, queued now (it waits for the frame), so it is when the frame's work ends;
+                // then this one (the spin to the target, the blit) is queued only W before the
+                // target (SubmitWait below).
+                const u32 slot = release->RecordSpinReady(scheduler.CommandBuffer(), hold_flip, hold_until);
+                if (slot < PresentRelease::Slots) {
+                    SubmitInfo ready_info{};
+                    ready_info.AddWait(frame->ready_semaphore, frame->ready_tick);
+                    ready_info.async_up_to = async_up_to;
+                    scheduler.Flush(ready_info);
+                    release->RecordSpin(scheduler.CommandBuffer(), slot, hold_until, limit);
+                    spin_slot = slot;
+                }
+                hold_recorded = true;
+            } else {
+                const u32 slot = release->RecordHold(scheduler.CommandBuffer(), hold_flip, hold_until, limit);
+                hold_recorded = true;
+                if (release->ShortSpin()) {
+                    spin_slot = slot; // short spin (BB_EVEN_RELEASE=4): submitted just before the target
+                }
+            }
         } else {
-            release->RecordLate(cmdbuf, hold_flip);
+            release->RecordLate(scheduler.CommandBuffer(), hold_flip);
         }
+    }
+    const auto cmdbuf = scheduler.CommandBuffer();
+
+    if (EmulatorSettings.IsVkHostMarkersEnabled()) {
+        cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
+            .pLabelName = "Present",
+        });
     }
 
     {
@@ -1690,17 +1752,28 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, u64 laten
     SubmitInfo info{};
     info.AddWait(swapchain.GetImageAcquiredSemaphore());
     info.AddWait(frame->ready_semaphore, frame->ready_tick);
+    if (host_release) {
+        info.AddWait(release->HostTimeline(), host_release); // the host-timed hold: idle until our release
+    }
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     if (last) {
         // Also covers the generated frames' submissions before it on this queue.
         info.AddSignal(frame->present_done);
     }
-    // bbport even presents: this submission needs only the frame's own draw work submitted; the
-    // next frame's first draw flush waits for it at the gate (LowLatency::GateBeforeSubmit).
-    const u64 async_up_to = frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle()
-                                ? frame->ready_tick
-                                : ~u64{0};
     info.async_up_to = async_up_to;
+    if (spin_slot != ~0u) {
+        // Short spin (BB_EVEN_RELEASE=4): the ready time's submission is in; this one (the spin to
+        // the target, then the blit) goes to the GPU only W before the target, so the GPU spins for
+        // about W. The next frame's GPU work stays behind it as in mode 1: the gate holds that
+        // frame's first draw submission until GatePostSubmitted below (deadline: target + a period).
+        release->SubmitWait(spin_slot, hold_until, [&] {
+            u64 value = 0;
+            return VULKAN_HPP_DEFAULT_DISPATCHER.vkGetSemaphoreCounterValue(
+                       static_cast<VkDevice>(instance.GetDevice()), static_cast<VkSemaphore>(frame->ready_semaphore),
+                       &value) == VK_SUCCESS &&
+                   value >= frame->ready_tick;
+        });
+    }
     scheduler.Flush(info);
     const u64 present_tick = scheduler.CurrentTick() - 1; // what this submission signals
     if (release && PresentRelease::Probing()) {
@@ -1815,18 +1888,6 @@ Frame* Presenter::GetRenderFrame(bool fill) {
     if (frame->width != want_width || frame->height != want_height ||
         frame->is_hdr != swapchain.GetHDR()) {
         RecreateFrame(frame, want_width, want_height);
-    }
-    // bbport: the other frame size made ahead (at the title, not when gameplay starts).
-    if (window_frame_width != expected_frame_width || window_frame_height != expected_frame_height) {
-        const bool other_fill = !fill;
-        const u32 other_width = other_fill ? window_frame_width : expected_frame_width;
-        const u32 other_height = other_fill ? window_frame_height : expected_frame_height;
-        PrewarmFrame(frame, other_width, other_height);
-        if (KeepFrameSizes() && fsr_settings.enable) {
-            // the FSR pass's images at the gameplay size (filling the window); it may not run at 16:9
-            fsr_pass.SetKeepSizes(true);
-            fsr_pass.Prewarm({window_frame_width, window_frame_height});
-        }
     }
     frame->fill = fill;
 

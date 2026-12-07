@@ -41,6 +41,8 @@ out/pyenv/Scripts/python.exe -m PyInstaller --noconfirm --clean --log-level WARN
 
 # The package is assembled in a fresh staging folder and zipped from there; dist/uncharted-windows
 # (a playable copy that may hold saves and settings) is only refreshed afterwards.
+# The top-level entries placed here are listed in PROGRAM_FILES (launcher/uncharted_launcher.py): what the
+# launcher's version switch moves out when it changes the installed release.
 dest=out/stage/uncharted-windows
 rm -rf -- out/stage
 mkdir -p "$dest/bin" "$dest/launcher" "$dest/scripts" "$dest/patches"
@@ -65,6 +67,11 @@ cp run.py LICENSE "$dest/"
 cp -r shaders "$dest/"
 # The commit this build is made from: the launcher writes it at the top of last_run.log.
 git rev-parse --short HEAD > "$dest/commit.txt" 2>/dev/null || rm -f "$dest/commit.txt"
+# The exact release of a build made for a tag (GitHub Actions, as v0.3.6.65.1-test): the launcher's version switch
+# tells a test build's backup from the release with the same number by it (RELEASE_FILE).
+if [ "${GITHUB_REF_TYPE:-}" = tag ] && [ -n "${GITHUB_REF_NAME:-}" ]; then
+    printf '%s\n' "$GITHUB_REF_NAME" > "$dest/release.txt"
+fi
 cp packaging/windows/README-Uncharted.txt "$dest/README.txt"
 # The newest release notes (the launcher's What's new window): the five newest docs/releases/v*.md.
 mkdir -p "$dest/notes"
@@ -90,8 +97,6 @@ if [[ -f out/bbport_dlss.dll && -f out/nvngx_dlss.dll ]]; then
     cp out/bbport_dlss.dll out/nvngx_dlss.dll "$dest/bin/"
     if [[ -f out/nvngx_dlssg.dll ]]; then cp out/nvngx_dlssg.dll "$dest/bin/"; fi
     cp out/NVIDIA-DLSS-LICENSE.txt "$dest/licenses/"
-    # The bridge's PCLStats part is built from the Reflex SDK's pclstats.h (NVIDIA's SDK licence).
-    if [[ -f out/NVIDIA-REFLEX-LICENSE.txt ]]; then cp out/NVIDIA-REFLEX-LICENSE.txt "$dest/licenses/"; fi
     cp gpu/dlss_bridge/LICENSE.txt "$dest/licenses/bbport_dlss-LICENSE.txt"
 else
     echo "DLSS bridge not built (packaging/windows/build_dlss.sh): no DLSS in this package" >&2

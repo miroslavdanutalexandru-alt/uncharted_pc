@@ -33,9 +33,6 @@ int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
  * code (TerminateProcess; ExitProcess could hang in libsrt's detach, and exit()'s destructors
  * waited for the GPU). Every exit of the game and every STOP go through it. */
 __attribute__((noreturn)) void runtime_quit(int code);
-/* Windows: waits (at most 2 s) until the console output written so far has reached its destination
- * (probe.c's output writer thread); call before ending the process without runtime_quit. */
-void runtime_output_flush(void);
 /* Fault handler: a fault inside a partial remap in progress waits for it; returns 1 to retry. */
 int runtime_memory_wait_carve(uintptr_t address);
 const char *runtime_import_name(const char *name);
@@ -171,19 +168,9 @@ void __attribute__((ms_abi)) runtime_checkpoint_frame_u2_eu(uint64_t rdi, uint64
                                                            const uint64_t *regs);
 void __attribute__((ms_abi)) runtime_checkpoint_frame_u2_us(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
                                                            const uint64_t *regs);
-/* runtime_onehit.c: Uncharted 2 damage after Npc::ComputeArmorDamage's armour step (One Hit Kills; BB_ONEHIT_LOG=1
- * prints each attack); runtime_u2_npc_damage notes the attack at the function's start (1.02). */
+/* runtime_onehit.c: Uncharted 2 Npc::ComputeArmorDamage (One Hit Kills; BB_ONEHIT_LOG=1 prints each attack). */
 void __attribute__((ms_abi)) runtime_u2_npc_damage(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
                                                           const uint64_t *regs);
-/* runtime_onehit.c: Uncharted 3 damage after Npc::ComputeArmorDamage's armour step (One Hit Kills vs body armour). */
-void __attribute__((ms_abi)) runtime_u3_armor_damage_102(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
-                                                         const uint64_t *regs);
-void __attribute__((ms_abi)) runtime_u3_armor_damage_100(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
-                                                         const uint64_t *regs);
-void __attribute__((ms_abi)) runtime_u2_armor_damage_100(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
-                                                         const uint64_t *regs);
-void __attribute__((ms_abi)) runtime_u2_armor_damage_102(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
-                                                         const uint64_t *regs);
 void __attribute__((ms_abi)) runtime_u1_jetski_skill(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
                                                      const uint64_t *regs);
 void __attribute__((ms_abi)) runtime_u1_respond_to_attack(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
@@ -246,6 +233,13 @@ int runtime_guest_callback_wanted(const RuntimeGuestCallback *c, uint64_t offset
 /* Before the search: verified[i] is 1 where entry i has a fixed offset whose code equals its signature in this image
  * (runtime_pad.c picks each game's mouse camera from it). */
 void runtime_guest_callbacks_verified(const uint8_t *verified, size_t count);
+/* The scene at its own size (runtime_scenesize.c, BB_SCENE_OWN_SIZE=1): prepare finds the code, the callbacks are its
+ * hooks, pair2 and patch are called by runtime_patch_resolution, frame once per game frame. */
+void runtime_scenesize_prepare(unsigned char *image, uint64_t size);
+const RuntimeGuestCallback *runtime_scenesize_callbacks(size_t *count);
+int runtime_scenesize_pair2(unsigned *width, unsigned *height);
+void runtime_scenesize_patch(uint8_t *code, uint64_t size);
+void runtime_scenesize_frame(void);
 /* A callback's view of the guest's saved xmm register `x` (0-7; 4 floats), written back when the callback returns. */
 float *runtime_callback_xmm(const uint64_t *regs, int x);
 /* BB_PAD_TIMING=1 (diagnosis): blocking waits noted per thread (name, start, duration); the pad

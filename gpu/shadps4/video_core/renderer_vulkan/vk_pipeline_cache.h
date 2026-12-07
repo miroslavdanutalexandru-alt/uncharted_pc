@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <shared_mutex>
+#include <string>
 #include <variant>
 #include <boost/container/static_vector.hpp>
 #include <tsl/robin_map.h>
@@ -46,10 +47,14 @@ namespace Vulkan {
 
 /// bbport diagnosis (BB_VS_CHECK): prints the vertex shaders that output bad positions.
 void VertexCheckPoll();
+void LoopCountPoll(); ///< BB_LOOP_COUNT: names the shaders that recorded a long loop
 
 class Instance;
 class Scheduler;
 class ShaderCache;
+namespace Motion {
+struct StillProgram; // motion_still.h
+}
 
 struct Program {
     struct Module {
@@ -65,6 +70,8 @@ struct Program {
     /// bbport: `info` as translated, for draw-preparation workers (they must not read `info`,
     /// whose user data the GPU thread rewrites every draw). Guarded by programs_mutex.
     std::unique_ptr<Shader::Info> info_template;
+    /// bbport (still draws): a vertex program's still data (StillProgramOf), looked up once.
+    mutable std::atomic<Motion::StillProgram*> still{nullptr};
 
     Program() = default;
     Program(Shader::HwStage stage, Shader::SwStage l_stage, Shader::ShaderParams params)
@@ -80,6 +87,10 @@ struct Program {
         modules[perm_idx] = {module, std::move(spec)};
     }
 };
+
+/// bbport (still draws): a stored SPIR-V binary of program `pgm_hash` (any of its permutations) from the shader
+/// cache; false when it holds none. Any thread.
+bool LoadStoredShaderBinary(u64 pgm_hash, std::vector<u32>& spv);
 
 struct DrawIndirectParams {
     u16 vertex_sgpr_offset;
@@ -105,6 +116,18 @@ struct PipelineSelection {
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     GraphicsPipelineKey graphics_key{};
     bool motion = false;
+    /// bbport (object motion twins): the motion twin's stages are looked up only (GetProgram creates nothing and waits
+    /// for no claim); `twin_missing` is set when one is not there yet. `no_motion`: select the ordinary pipeline.
+    /// `twin_wanted` (set by every selection): the twin of this draw is not ready, its ordinary pipeline was
+    /// selected (a worker builds the twin after the draw is handed over, BuildMotionTwin).
+    bool twin_lookup = false;
+    bool twin_missing = false;
+    bool no_motion = false;
+    bool twin_wanted = false;
+    bool twin_build = false; ///< a worker's BuildMotionTwin: the twin's stages are translated when missing
+    /// The twin rule's TwinRuleColourMaps of the pixel shader variant just selected (GetProgram); true until a
+    /// selection has worked it out (a program made in play on the GPU thread), so such a draw wants no twin.
+    bool fs_colour_maps = true;
     bool ui_squeeze = false; ///< bbport: ultrawide UI draw (UiSqueezeDraw)
     /// bbport (BB_GPL): select the split-layout variant: the pre-raster stages declare their resources in descriptor
     /// set 1, numbered from 0 (the fragment stage keeps set 0), so each half can be a pipeline library of its own.
@@ -125,8 +148,16 @@ struct PrepWorker {
         VAddr pgm_base;
         const std::vector<u32>* flat;
     };
+    /// The worker's copy of a program's Info, with the permutation its last draw of the program took: compared
+    /// first (as the GPU thread's Program::last_used). The motion twins' permutations stand behind the ordinary
+    /// ones in a program's list: found by walking it, a twin draw compared ~12 specializations for each of its
+    /// stage programs (~280 ns of a twin draw's preparation), an ordinary draw 2.
+    struct Info : Shader::Info {
+        explicit Info(const Shader::Info& info) : Shader::Info(info) {}
+        size_t last_perm = 0;
+    };
     // Node-based: stages keep pointers to these Infos while later stages are inserted.
-    std::unordered_map<const Program*, Shader::Info> infos;
+    std::unordered_map<const Program*, Info> infos;
     boost::container::static_vector<Stage, MaxShaderStages> stages;
     bool failed = false;
     bool compile = false; ///< may translate missing programs and build pipelines
@@ -137,6 +168,67 @@ struct PreparedDraw;
 
 /// bbport (shader variant list): one line of a variant list (vk_pipeline_serialization.cpp).
 struct ListedVariant;
+
+/// bbport (object motion): what a G-buffer pipeline's motion twin adds to its key: the motion vector attachment
+/// (Shader::MotionVectors::Output). The twin's stage hashes are its own (the stages' motion permutations).
+void AddMotionAttachment(GraphicsPipelineKey& key);
+/// bbport (object motion twins, the object motion log line): draws that went out with the ordinary pipeline while
+/// their twin was not ready (selected on the GPU thread / by a worker); twins made in play (BuildMotionTwin: loaded
+/// from the driver's cache, its time in all and the longest), of them the ones the driver compiled (not in its cache)
+/// and those whose shader stages had to be translated (not prepared).
+inline std::atomic<u64> g_twin_fallback_gpu{0}, g_twin_fallback_worker{0}, g_twins_built_in_play{0};
+/// bbport (object motion twins): the twins' shader variants are still being loaded behind the game (step 5d of the
+/// warm-up): no twin is loaded or translated meanwhile (its draws take their ordinary pipelines).
+inline std::atomic<bool> g_twin_stages_pending{false};
+inline std::atomic<u64> g_twin_load_ns{0}, g_twin_load_max_ns{0}, g_twins_compiled_in_play{0},
+    g_twins_translated_in_play{0};
+
+/// bbport (object motion twins, the rule; uncharted_local_notes/cmrule_report.md): which draws are G-buffer draws
+/// and so have a motion twin. One rule for the shader preparation (step 5c builds a twin only for a key inside it)
+/// and for the game (RefreshGraphicsKey asks for a twin only inside it: a draw outside takes its ordinary pipeline,
+/// with no vectors stored, and no twin is ever looked up, translated or built for it):
+///   - colour target 0 is the G-buffer's: 16-bit float RGBA, written in full (all four channels) by the pixel
+///     shader, without blending;
+///   - the scene depth with its stencil (32-bit float depth, 8-bit stencil);
+///   - the pixel shader is not a lit-pass shader. The games draw the scene's geometry twice into that same target
+///     with that same state: the G-buffer pass (depth and stencil written: the motion draws) and the lit pass (never
+///     a motion draw). A pixel shader variant belongs to one pass, and a lit-pass one shows both of these: it samples
+///     through two or more samplers, and one of its textures is a colour map (sRGB) or an environment map (a cube).
+///     The G-buffer shaders of Uncharted 3 have one sampler at most (a few read their colour map's alpha); those of
+///     Uncharted 1 and 2 have up to three but read data maps only (normals, gloss). Either sign alone would cut
+///     more, but each holds in only one engine generation: a shader is left out only with both.
+/// The checkpoint tours of all three games (2026-11-23: 256 stops, 2,120 twins used) drew every one of their twins
+/// inside it; the keys outside are the lit pass and the blended, colour-only and depth-only passes (decals,
+/// transparent and emissive layers, UI, shadows), which never were motion draws. MotionTwinRuleTarget is the part a
+/// draw's registers give before its shaders are selected (MotionTwinRuleKeyTarget: the same on a key, with the pixel
+/// shader writing target 0); MotionTwinRuleShader the part its pixel shader variant gives (its sampler count and
+/// TwinRuleColourMaps of its specialization); MotionTwinRule all of it, on a key (`pixel_shader`,
+/// `pixel_shader_spec`: its pixel shader's Info and that variant's specialization, null when it has none).
+bool TwinRuleColourMaps(const Shader::StageSpecialization& pixel_shader_spec);
+bool MotionTwinRuleShader(size_t samplers, bool colour_maps);
+bool MotionTwinRuleKeyTarget(const GraphicsPipelineKey& key);
+bool MotionTwinRuleTarget(AmdGpu::DepthBuffer::ZFormat z_format, AmdGpu::DepthBuffer::StencilFormat stencil_format,
+                          bool depth_clip_enable, const Shader::PsColorBuffer& target0, bool target0_blended,
+                          u32 target0_write_mask);
+bool MotionTwinRule(const GraphicsPipelineKey& key, const Shader::Info* pixel_shader,
+                    const Shader::StageSpecialization* pixel_shader_spec);
+/// Selections whose registers allowed a motion draw (the G-buffer test of RefreshGraphicsKey) but which the rule
+/// left out (the motion twin rule log line; the first of each kind is logged with its fields; `pixel_shader`: the
+/// rule failed on the shader, else on the target).
+inline std::atomic<u64> g_twin_rule_outside{0};
+void NoteTwinRuleOutside(AmdGpu::DepthBuffer::ZFormat z_format, AmdGpu::DepthBuffer::StencilFormat stencil_format,
+                         bool depth_clip_enable, const Shader::PsColorBuffer& target0, bool target0_blended,
+                         u32 target0_write_mask, const Shader::Info* pixel_shader, bool colour_maps = false);
+
+/// bbport (object motion twins, diagnosis for narrowing the prepared twins): BB_TWIN_USAGE_LOG=<file> appends one
+/// line per distinct twin key a draw bound (and once more when one of its draws first had history), and per twin made
+/// in play; BB_TWIN_CANDIDATE_LOG=<file>: the preparation (step 5c) writes every graphics key with its candidate
+/// verdict. Both describe the key with DescribeTwinKey (the base key's fields, the motion attachment left out), for
+/// uncharted_autotest/session_tools/charmotion/twin_narrow.py.
+std::string DescribeTwinKey(const GraphicsPipelineKey& key);
+bool TwinUsageLogOn();
+/// `how`: "draw" (a draw bound the twin), "inplay-built" / "inplay-compiled" / "inplay-translated" (BuildMotionTwin).
+void NoteTwinUsage(const GraphicsPipelineKey& key, u64 vs_pgm, u64 ps_pgm, bool history, const char* how);
 
 /// bbport: held shared while a pipeline is created in a pipeline cache, alone while the driver's cache data is read.
 std::shared_mutex& PipelineCacheUse();
@@ -174,6 +266,10 @@ public:
     bool PrepareGraphicsPipeline(PipelineSelection& sel);
     /// bbport: builds the selected graphics pipeline for a worker when it does not exist yet.
     void EnsureWorkerPipeline(PipelineSelection& sel);
+    /// bbport (object motion twins): worker side, after its draw went out with the ordinary pipeline
+    /// (sel.twin_wanted): translates the twin's stages and builds the twin for the draws to come. The GPU thread
+    /// never translates or builds a twin and never waits for one (it draws the ordinary pipeline meanwhile).
+    void BuildMotionTwin(PipelineSelection& sel);
 
     /// bbport: GPU-thread side: the pipeline for a prepared draw after checking that registers
     /// and flattened user data match; null to take the regular path.
@@ -242,7 +338,6 @@ private:
     /// The driver cache blob was written by this device and driver version.
     bool DriverCacheHeaderMatches(const char* data, size_t size) const;
     void SaveDriverCache();
-    size_t DriverCacheSize();
     void DriverCacheSaver(std::stop_token stop);
 
     void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,
@@ -351,7 +446,6 @@ private:
     std::filesystem::path driver_cache_path;
     std::mutex driver_cache_mutex;
     std::atomic<u32> driver_cache_dirty{0}; ///< pipelines created since the last save
-    size_t driver_cache_loaded_size = 0;
     std::jthread driver_cache_saver;
 
     // Only if Config::collectShadersForDebug()

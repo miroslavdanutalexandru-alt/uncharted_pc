@@ -66,9 +66,21 @@ struct Values {
     std::atomic<int> preset{NativeAA};
     std::atomic<bool> sharpen{true};
     std::atomic<float> sharpness{0.3f};
+    /// FSR quality fix 4 (2026-11-22): sharpness "auto" (the launcher's Default, BB_FSR_SHARPNESS=auto):
+    /// the renderer sets `sharpness` each frame to the upscaler's default (AutoSharpness); a value from
+    /// the menu's slider ends it.
+    std::atomic<bool> sharpness_auto{false};
     std::atomic<bool> jitter{true};
+    /// Off by default again (FSR quality, 2026-11-22 night): on, it marked the whole hazy desert / town
+    /// (distant dunes and rock: frame-to-frame change 9.0 vs 0.4 off, still view), so FSR 3.1 dropped its
+    /// history there and showed the raw jitter: the shimmer the user saw. BB_REACTIVE=1 / the menu: on.
+    /// Saved as reactive_mask; from the old key `reactive` only an explicit 1 is read.
     std::atomic<bool> reactive{false};
     std::atomic<bool> object_motion{true};
+    /// The characters' own motion vectors with Uncharted's velocity-pass camera (the G-buffer pipelines' motion
+    /// twins): the launcher's and the in-game menu's "Character motion vectors". Read once, before the shader
+    /// warm-up (the rasterizer); a change applies after restarting the game. BB_CHARACTER_MOTION=0/1 overrides it.
+    std::atomic<bool> character_motion{false};
     std::atomic<float> reactive_scale{1.0f};
     std::atomic<float> reactive_threshold{0.2f};
     std::atomic<float> reactive_max{0.9f};
@@ -81,8 +93,6 @@ struct Values {
     std::atomic<int> display_mode{DisplayWindowed}; ///< window.cpp reads it when the window opens
     /// The FPS counter also draws the game's frame times of the last few seconds.
     std::atomic<bool> show_fps_graph{false};
-    /// The FPS counter's G-SYNC / FreeSync / VRR indicator (bbport_vrr.h); off: its source is never started.
-    std::atomic<bool> show_vrr{false};
     // FSR 4 checks (menu): the provider's auto exposure, the jitter sign it is given.
     std::atomic<bool> fsr4_auto_exposure{true};
     std::atomic<bool> fsr4_invert_jitter{false};
@@ -150,6 +160,7 @@ struct Values {
     int startup_preset = NativeAA;
     int startup_upscaler = UpscalerFsr3;
     bool startup_object_motion = true;
+    bool startup_character_motion = false;
     bool startup_effects[EffectCount]{};
     int startup_model_lod = 0;
     int startup_output_res = OutputDefault;
@@ -188,6 +199,8 @@ bool SetHdrKey(const std::string& key, const std::string& value, std::string& ap
 float PresetScale(int preset);
 const char* PresetName(int preset);
 const char* UpscalerName(int upscaler);
+/// The sharpness "auto" gives this upscaler (FSR quality fix 4).
+float AutoSharpness(int upscaler);
 const char* FrameGenName(int frame_gen);
 const char* DisplayModeName(int mode);
 

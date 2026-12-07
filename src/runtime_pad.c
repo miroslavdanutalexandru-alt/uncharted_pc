@@ -5534,23 +5534,14 @@ static const unsigned char u1_menu_update_code[]={0x55,0x48,0x89,0xe5,0x41,0x57,
                                                   0x80,0x00,0x00,0x00,0x49,0x89,0xfe,0x4c,0x8b,0x3d};
 static const unsigned char u2_menu_update_eu_code[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
                                                      0x48,0x83,0xec,0x78,0x49,0x89,0xfe,0x4c,0x8b,0x25};
-/* Uncharted 2 damage after Npc::ComputeArmorDamage's armour step (runtime_onehit.c): 1.00 in the caller after both
- * helpers, mov r14d, eax; mov [rbp-0x4040], r14d (10 bytes moved; then cmp r14d, r13d); 1.02 where the final damage
- * goes into the record, mov rax, [rbp-0x4040]; mov rcx, [rbp-0x4038] (14 bytes moved; then the stores to [r15+8] and
- * [r15]), the attack noted by the hook at the function's start: push rbp; mov rbp,rsp; push r15/r14/r13/r12/rbx;
- * sub rsp,0x40f8. */
-static const unsigned char u2_armor_damage_100[]={0x41,0x89,0xc6,0x44,0x89,0xb5,0xc0,0xbf,0xff,0xff,0x45,0x39,0xee};
-static const unsigned char u2_armor_damage_102[]={0x48,0x8b,0x85,0xc0,0xbf,0xff,0xff,0x48,0x8b,0x8d,0xc8,0xbf,0xff,0xff,
-                                                  0x49,0x89,0x4f,0x08,0x49,0x89,0x07};
-/* Uncharted 3 damage after the armour step (runtime_onehit.c): 1.02 inside Npc::ComputeArmorDamage, mov [rbp-0x4040],
- * ebx (6 bytes moved; then mov rax, [r14+8]); 1.00 in its caller after both helpers, mov r15d, eax; mov [rbp-0x4040],
- * r15d (10 bytes moved; then mov rax, [r14+8]). */
-static const unsigned char u3_armor_damage_102[]={0x89,0x9d,0xc0,0xbf,0xff,0xff,0x49,0x8b,0x46,0x08};
-static const unsigned char u3_armor_damage_100[]={0x41,0x89,0xc7,0x44,0x89,0xbd,0xc0,0xbf,0xff,0xff,0x49,0x8b,0x46,0x08};
+/* Uncharted 2 Npc::ComputeArmorDamage (runtime_onehit.c), where an attack's damage reaches the NPC's health (before
+ * RespondToAttack, which only reacts): push rbp; mov rbp,rsp; push r15/r14/r13/r12/rbx; sub rsp,.. (EU 0x30430: 0x88,
+ * 1.02 0x244ef0: 0x40f8). */
 /* Uncharted 1 Npc::RespondToAttack (runtime_onehit.c), EU and 1.02 alike: push rbp ... sub rsp,0xa8. */
 static const unsigned char u1_respond_attack[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0xa8,0x00,0x00,0x00};
 /* Uncharted 1 BuddyJetskiSkill update (runtime_onehit.c), all four code versions: push rbp ... sub rsp,0xb8; mov r14,rsi. */
 static const unsigned char u1_jetski_skill[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0xb8,0x00,0x00,0x00,0x49,0x89,0xf6,0x48};
+static const unsigned char u2_armor_damage_eu[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0x88,0x00,0x00,0x00};
 static const unsigned char u2_armor_damage_us[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0xf8,0x40,0x00,0x00};
 static const unsigned char u2_menu_update_us_code[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
                                                      0x48,0x81,0xec,0xd8,0x00,0x00,0x00,0x49,0x89,0xfd,0x4c,0x8b,0x25};
@@ -5952,7 +5943,7 @@ static const RuntimeGuestCallback guest_callbacks[]={
     MV("U3 menu music into the London Underground (1.00)",0x69b13d,u3_menu_music_code_100,sizeof(u3_menu_music_code_100),7, u3_menu_music_into_level,NULL),
 
     /* Mevlock 0.3.6.57-0.3.6.59: U3 camera additive fade-out (BB_CAMERA_ADDITIVE_FADE=0: off), U2 Monastery sniper
-     * (BB_U2_MONASTERY_SNIPER=0: off; kill-player trace only with BB_SNIPER_TRACE=1), One-Hit armour damage. */
+     * (BB_U2_MONASTERY_SNIPER=0: off; kill-player trace only with BB_SNIPER_TRACE=1). */
     MV("U3 camera additive fade-out (1.02)",0x10217f6,u3_camera_additive_done,sizeof(u3_camera_additive_done),7,runtime_u3_camera_additive_102,NULL),
     MV("U3 camera additive fade-out (1.00)",0x6b4d76,u3_camera_additive_done,sizeof(u3_camera_additive_done),7,runtime_u3_camera_additive_100,NULL),
     MV("U2 monastery sniper: spawn (1.02)",0x2e57b0,u2_sniper_spawn_102,sizeof(u2_sniper_spawn_102),6,runtime_u2_sniper_spawn_102,NULL),
@@ -5975,11 +5966,8 @@ static const RuntimeGuestCallback guest_callbacks[]={
     MV("U2 NPC debug log (diagnosis, 1.02)",0x214c50,u2_npclog_102,sizeof(u2_npclog_102),7,runtime_npclog_line,NULL),
     MV("U1 NPC respond to attack",0x13ed0,u1_respond_attack,sizeof(u1_respond_attack),6,runtime_u1_respond_to_attack,NULL),
     MV("U1 jet ski buddy (One Hit Kills)",0x4bf80,u1_jetski_skill,sizeof(u1_jetski_skill),6,runtime_u1_jetski_skill,NULL),
-    MV("U2 NPC damage after armour (EU)",0x2fff0,u2_armor_damage_100,sizeof(u2_armor_damage_100),10,runtime_u2_armor_damage_100,NULL),
-    MV("U2 NPC armor damage start (1.02)",0x244ef0,u2_armor_damage_us,sizeof(u2_armor_damage_us),6,runtime_u2_npc_damage,NULL),
-    MV("U2 NPC damage after armour (1.02)",0x245b3e,u2_armor_damage_102,sizeof(u2_armor_damage_102),14,runtime_u2_armor_damage_102,NULL),
-    MV("U3 NPC damage after armour (1.02)",0x35784e,u3_armor_damage_102,sizeof(u3_armor_damage_102),6,runtime_u3_armor_damage_102,NULL),
-    MV("U3 NPC damage after armour (EU)",0x2a6ff,u3_armor_damage_100,sizeof(u3_armor_damage_100),10,runtime_u3_armor_damage_100,NULL),
+    MV("U2 NPC armor damage (EU)",0x30430,u2_armor_damage_eu,sizeof(u2_armor_damage_eu),6,runtime_u2_npc_damage,NULL),
+    MV("U2 NPC armor damage (1.02)",0x244ef0,u2_armor_damage_us,sizeof(u2_armor_damage_us),6,runtime_u2_npc_damage,NULL),
 };
 #pragma clang diagnostic pop
 void runtime_guest_callbacks_verified(const uint8_t *verified, size_t count) {

@@ -20,6 +20,7 @@
 #include "video_core/renderer_vulkan/vk_constant_ring.h"
 #include "video_core/renderer_vulkan/vk_ring_collector.h"
 #include "video_core/renderer_vulkan/vk_scene_resolution.h"
+#include "video_core/renderer_vulkan/motion_survey.h"
 #include "video_core/renderer_vulkan/vk_object_motion.h"
 #include "video_core/renderer_vulkan/vk_draw_pipe.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
@@ -148,10 +149,6 @@ public:
     bool HasPendingGpuWrite(VAddr address, u64 size) {
         return PendingWriteOverlaps(address, size);
     }
-    /// Stage A/B, before reading guest memory a pending GPU write may change: the draws handed
-    /// to the recording thread run first (drain), and a chained WriteData into it lands
-    /// (chained_writes.h), which a drain alone does not wait for.
-    void LandPendingWrite(VAddr address, u64 size);
     /// Submits the work recorded so far, in order with the draws handed to the recording thread
     /// (no drain: stage A goes on decoding).
     void FlushInOrder();
@@ -525,6 +522,7 @@ private:
     bool scene_started = false;
     VAddr frame_display_address = 0; ///< display buffer of the last frame start
     std::unique_ptr<ObjectMotion> object_motion;
+    Motion::Survey motion_survey; ///< BB_MOTION_STATIC_LOG=1 (diagnosis)
     bool motion_draw = false;
     u64 motion_geometry{};    ///< vertex-stream identity of the current direct draw
     bool gbuffer_draw = false;

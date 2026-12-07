@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <condition_variable>
 #include <cstring>
+#include <ctime>
+#include <string_view>
 #include <filesystem>
 #include <csetjmp>
 #include <fstream>
@@ -38,8 +40,10 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
+#include "video_core/renderer_vulkan/vk_object_motion.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_pipeline_binary.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "bbport_exposure_fix.h"
@@ -142,6 +146,78 @@ void SetupVertexCheck(const Instance& instance) {
     std::printf("VS check: on (vertex shaders compiled now, none from the shader cache)\n");
 }
 } // namespace
+
+// bbport diagnosis: BB_LOOP_COUNT=1: shaders record their hash when one invocation takes
+// Shader::LoopCount::Threshold loop back edges; LoopCountPoll names each such shader once.
+namespace {
+u32* loop_count_mapped = nullptr;
+
+void SetupLoopCount(const Instance& instance) {
+    const char* env = std::getenv("BB_LOOP_COUNT");
+    if (!env || env[0] != '1' || Shader::LoopCount::address) {
+        return;
+    }
+    const auto features = instance.GetPhysicalDevice().getFeatures();
+    if (!features.vertexPipelineStoresAndAtomics || !features.fragmentStoresAndAtomics) {
+        std::printf("Loop count: stores from vertex or pixel shaders unsupported, off\n");
+        return;
+    }
+    const VkDeviceSize size = 16 + Shader::LoopCount::Slots * Shader::LoopCount::RecordWords * 4;
+    const VkBufferCreateInfo buffer_ci{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = size,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+    };
+    const VmaAllocationCreateInfo alloc_ci{
+        .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                 VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,
+        .usage = VMA_MEMORY_USAGE_AUTO,
+        .requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    };
+    VkBuffer buffer{};
+    VmaAllocation allocation{};
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(instance.GetAllocator(), &buffer_ci, &alloc_ci, &buffer, &allocation,
+                        &info) != VK_SUCCESS || !info.pMappedData) {
+        std::printf("Loop count: buffer creation failed, off\n");
+        return;
+    }
+    loop_count_mapped = static_cast<u32*>(info.pMappedData);
+    std::memset(loop_count_mapped, 0, size);
+    Shader::LoopCount::address = instance.GetDevice().getBufferAddress({.buffer = buffer});
+    std::printf("Loop count: on (shaders cached apart, '-loops' folder); a shader is named once when one "
+                "invocation takes %u loop back edges\n", Shader::LoopCount::Threshold);
+}
+} // namespace
+
+void LoopCountPoll() {
+    if (!loop_count_mapped) {
+        return;
+    }
+    const u32 count = __atomic_load_n(&loop_count_mapped[0], __ATOMIC_ACQUIRE);
+    if (!count) {
+        return;
+    }
+    __atomic_store_n(&loop_count_mapped[0], 0u, __ATOMIC_RELEASE);
+    static std::map<std::pair<u32, u32>, u64> hits; // (hash, stage) -> invocations so far
+    static u64 total = 0;
+    total += count;
+    std::map<std::pair<u32, u32>, u32> now;
+    for (u32 i = 0; i < std::min(count, Shader::LoopCount::Slots); ++i) {
+        const u32* record = &loop_count_mapped[4 + i * Shader::LoopCount::RecordWords];
+        ++now[{record[0], record[1]}];
+    }
+    static constexpr const char* stages[] = {"pixel", "hull", "domain", "vertex", "geometry", "compute"};
+    for (const auto& [key, n] : now) {
+        if (hits[key]++ == 0) {
+            std::printf("Loop count: %s shader %08x took %u loop back edges in one invocation "
+                        "(%u invocations this flip; %llu in all so far)\n",
+                        key.second < std::size(stages) ? stages[key.second] : "?", key.first,
+                        Shader::LoopCount::Threshold, n, static_cast<unsigned long long>(total));
+        }
+        hits[key] += n - 1;
+    }
+}
 
 void VertexCheckPoll() {
     if (!vertex_check_mapped) {
@@ -478,6 +554,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     : instance{instance_}, scheduler{scheduler_}, liverpool{liverpool_},
       desc_heap{instance, scheduler.GetWorkSemaphore(), DescriptorHeapSizes} {
     SetupVertexCheck(instance);
+    SetupLoopCount(instance);
     sel.regs = &liverpool->regs;
     const auto& vk12_props = instance.GetVk12Properties();
     profile = Shader::Profile{
@@ -597,7 +674,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     ASSERT_MSG(created.result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
                vk::to_string(created.result));
     pipeline_cache = std::move(created.value);
-    driver_cache_loaded_size = DriverCacheSize();
+    // bbport: the driver's own pipeline binaries in the shader pack (AMD warm start; vk_pipeline_binary.h): the stored
+    // ones are checked against this driver before any pipeline is made.
+    PipelineBinaries::Setup(instance);
     if (!driver_cache_path.empty()) {
         driver_cache_saver = std::jthread([this](std::stop_token stop) { DriverCacheSaver(stop); });
     }
@@ -712,16 +791,6 @@ void PipelineCache::PublishGraphics() {
 std::shared_mutex& PipelineCacheUse() {
     static std::shared_mutex use;
     return use;
-}
-
-size_t PipelineCache::DriverCacheSize() {
-    size_t size = 0;
-    std::unique_lock use{PipelineCacheUse()};
-    if (pipeline_cache && instance.GetDevice().getPipelineCacheData(*pipeline_cache, &size,
-                                                                   nullptr) != vk::Result::eSuccess) {
-        return 0;
-    }
-    return size;
 }
 
 /// Writes the driver's pipeline cache beside the shader blobs (temp file, then rename).
@@ -871,6 +940,10 @@ void FlushPipelineCacheForExit(const std::function<bool(u32 left)>& note) {
     if (auto* cache = g_exit_pipeline_cache) {
         cache->SaveForExit(note);
     }
+    PipelineBinaries::PrintStats("this session");
+    if (Storage::DataBase::Instance().IsOpened()) {
+        Storage::DataBase::Instance().PrintWriteStats();
+    }
 }
 
 // bbport: shader/pipeline compile time on the GPU thread, reported by BB_FRAME_STATS.
@@ -953,13 +1026,110 @@ bool PipelineCache::PrepareGraphicsPipeline(PipelineSelection& worker_sel) {
     }
     auto& worker = *worker_sel.worker;
     worker.compile = worker_compile;
+    worker_sel.twin_build = false;
+    worker_sel.no_motion = false;
+    auto* const split = MotionCost::worker_split;
     if (!RefreshGraphicsKey(worker_sel) || worker.failed) {
         return false;
     }
-    if (worker.compile) {
+    if (split) {
+        split->Mark(MotionCost::WorkerSplit::Key);
+    }
+    // The selected pipeline in the pipeline table, looked up once a draw: a twin's answer (built or not) is also
+    // EnsureWorkerPipeline's (there or not). (The twin's own lookup before that one's was a second shared lock and
+    // a second hash of the key on every twin draw of every worker.)
+    enum class Entry { Absent, Refused, Built };
+    const auto lookup = [&] {
+        std::shared_lock lock{pipelines_mutex};
+        const auto it = graphics_pipelines.find(worker_sel.graphics_key);
+        return it == graphics_pipelines.end() ? Entry::Absent : it->second ? Entry::Built : Entry::Refused;
+    };
+    Entry entry = lookup();
+    // bbport (object motion twins): a twin whose stages are there but which is not built yet is built after the
+    // draw is handed over too (BuildMotionTwin): the draw goes out with its ordinary pipeline now.
+    if (worker_sel.graphics_key.motion_vectors && Shader::MotionVectors::characters && entry != Entry::Built) {
+        worker.stages.clear();
+        worker_sel.no_motion = true;
+        const bool ok = RefreshGraphicsKey(worker_sel);
+        worker_sel.no_motion = false;
+        if (!ok || worker.failed) {
+            return false;
+        }
+        worker_sel.twin_wanted = true;
+        entry = lookup();
+    }
+    if (worker_sel.twin_wanted) {
+        g_twin_fallback_worker.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (split) {
+        split->Mark(MotionCost::WorkerSplit::Lookup);
+    }
+    if (worker.compile && entry == Entry::Absent) {
         EnsureWorkerPipeline(worker_sel);
     }
+    if (split) {
+        split->Mark(MotionCost::WorkerSplit::Ensure);
+    }
     return true;
+}
+
+void PipelineCache::BuildMotionTwin(PipelineSelection& worker_sel) {
+    auto& worker = *worker_sel.worker;
+    if (!worker_sel.twin_wanted || !worker.compile || !IsWarm() ||
+        g_twin_stages_pending.load(std::memory_order_acquire)) {
+        return;
+    }
+    worker_sel.twin_wanted = false;
+    // The prepared draw has its copy of the stages: these are only for the construction.
+    worker.stages.clear();
+    worker.failed = false;
+    // The twin's stages are looked up first (prepared: the shader preparation made them, step 5c); only a twin it did
+    // not prepare has them translated now.
+    bool ok = RefreshGraphicsKey(worker_sel);
+    bool translated = false; // (BB_TWIN_USAGE_LOG)
+    if (ok && !worker.failed && !worker_sel.graphics_key.motion_vectors && worker_sel.twin_wanted) {
+        translated = true;
+        worker_sel.twin_wanted = false;
+        worker.stages.clear();
+        g_twins_translated_in_play.fetch_add(1, std::memory_order_relaxed);
+        worker_sel.twin_build = true;
+        ok = RefreshGraphicsKey(worker_sel);
+        worker_sel.twin_build = false;
+    }
+    worker_sel.twin_wanted = false;
+    if (ok && !worker.failed && worker_sel.graphics_key.motion_vectors) {
+        bool there = false;
+        {
+            std::shared_lock lock{pipelines_mutex};
+            there = graphics_pipelines.contains(worker_sel.graphics_key);
+        }
+        if (!there) {
+            const u64 misses = PipelineBinaries::DriverCacheMisses();
+            const auto start = std::chrono::steady_clock::now();
+            EnsureWorkerPipeline(worker_sel);
+            const u64 ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - start)
+                                   .count());
+            g_twins_built_in_play.fetch_add(1, std::memory_order_relaxed);
+            g_twin_load_ns.fetch_add(ns, std::memory_order_relaxed);
+            for (u64 max = g_twin_load_max_ns.load(std::memory_order_relaxed);
+                 ns > max && !g_twin_load_max_ns.compare_exchange_weak(max, ns, std::memory_order_relaxed);) {
+            }
+            // (Another thread's compile in the same span counts too: an upper bound.)
+            const bool compiled = PipelineBinaries::DriverCacheMisses() != misses;
+            if (compiled) {
+                g_twins_compiled_in_play.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (TwinUsageLogOn()) {
+                const auto* vs = worker_sel.infos[u32(Shader::SwStage::Vertex)];
+                const auto* ps = worker_sel.infos[u32(Shader::SwStage::Fragment)];
+                NoteTwinUsage(worker_sel.graphics_key, vs ? vs->pgm_hash : 0, ps ? ps->pgm_hash : 0, false,
+                              translated ? "inplay-translated" : compiled ? "inplay-compiled" : "inplay-built");
+            }
+        }
+    }
+    worker.stages.clear();
+    worker.failed = false;
 }
 
 /// bbport: a draw-preparation worker builds the pipeline of the draw it prepares when it does
@@ -1120,7 +1290,27 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     if (!RefreshGraphicsKey(sel)) {
         return nullptr;
     }
+    if (sel.twin_wanted) {
+        g_twin_fallback_gpu.fetch_add(1, std::memory_order_relaxed);
+    }
     {
+        std::shared_lock lock{pipelines_mutex};
+        const auto it = graphics_pipelines.find(sel.graphics_key);
+        // (A twin the driver refused is a null entry: the ordinary pipeline then.)
+        if (it != graphics_pipelines.end() && (it->second || !sel.graphics_key.motion_vectors)) {
+            return it->second.get();
+        }
+    }
+    if (sel.graphics_key.motion_vectors && Shader::MotionVectors::characters) {
+        // bbport (object motion twins): its stages are there but not the twin itself: never built here, nor waited
+        // for. The ordinary pipeline draws until a worker has built it (BuildMotionTwin).
+        sel.no_motion = true;
+        const bool ok = RefreshGraphicsKey(sel);
+        sel.no_motion = false;
+        g_twin_fallback_gpu.fetch_add(1, std::memory_order_relaxed);
+        if (!ok) {
+            return nullptr;
+        }
         std::shared_lock lock{pipelines_mutex};
         const auto it = graphics_pipelines.find(sel.graphics_key);
         if (it != graphics_pipelines.end()) {
@@ -1389,6 +1579,182 @@ void PipelineCache::PrepareComputePipeline(PipelineSelection& worker_sel) {
     ReleaseClaim(claim_id);
 }
 
+// bbport (object motion twins, diagnosis: BB_TWIN_USAGE_LOG / BB_TWIN_CANDIDATE_LOG, vk_pipeline_cache.h).
+template <typename T>
+static std::string TwinBytes(const T& value) {
+    std::string out;
+    const auto* bytes = reinterpret_cast<const u8*>(&value);
+    for (size_t i = sizeof(T); i-- > 0;) {
+        out += fmt::format("{:02x}", bytes[i]);
+    }
+    return out;
+}
+
+std::string DescribeTwinKey(const GraphicsPipelineKey& key) {
+    constexpr u32 mv = Shader::MotionVectors::Output;
+    const bool twin = key.motion_vectors != 0;
+    const u32 mrt = twin ? key.mrt_mask & ~(1u << mv) : key.mrt_mask;
+    u32 stages = 0;
+    for (u32 st = 0; st < MaxShaderStages; ++st) {
+        stages |= key.stage_hashes[st] ? 1u << st : 0;
+    }
+    u32 vbf = 0;
+    for (const auto format : key.vertex_buffer_formats) {
+        vbf += format != vk::Format::eUndefined;
+    }
+    u32 cb_mask = key.cb_shader_mask.raw;
+    if (twin) {
+        cb_mask &= ~(0xfu << (mv * 4));
+    }
+    std::string text = fmt::format(
+        "kh={:016x}\tnca={}\tmrt={:02x}\tntg={}\tz={}\tst={}\tns={}\tds={}\tprim={}\tpoly={}\tclip={}\tpvl={}\tdclip={}"
+        "\tdclamp={}\tlogic={:02x}\tcbm={:08x}\tui={}\tsplit={}\tpcp={}\tvbf={}\tstg={:02x}",
+        u64(std::hash<GraphicsPipelineKey>{}(key)), twin ? std::popcount(mrt) : key.num_color_attachments, mrt,
+        std::popcount(mrt), u32(key.z_format), u32(key.stencil_format), u32(key.num_samples), u32(key.depth_samples),
+        u32(key.prim_type), u32(key.polygon_mode), u32(key.clip_space), u32(key.provoking_vtx_last),
+        u32(key.depth_clip_enable), u32(key.depth_clamp_enable), u32(key.logic_op), cb_mask, key.ui_squeeze,
+        key.split_sets, key.patch_control_points, vbf, stages);
+    for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+        if (!(mrt & (1u << cb))) {
+            continue;
+        }
+        const auto& c = key.color_buffers[cb];
+        text += fmt::format("\tt{}={}.{}.{}.{}.{}.{}/b{}/w{:x}/s{}", cb, u32(c.data_format), u32(c.num_format),
+                            u32(c.num_conversion), u32(c.export_format), u32(c.blend_self_scale),
+                            TwinBytes(c.swizzle), TwinBytes(key.blend_controls[cb]), u32(key.write_masks[cb]),
+                            u32(key.color_samples[cb]));
+    }
+    return text;
+}
+
+bool TwinUsageLogOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_TWIN_USAGE_LOG");
+        return env && *env;
+    }();
+    return on;
+}
+
+void NoteTwinUsage(const GraphicsPipelineKey& key, u64 vs_pgm, u64 ps_pgm, bool history, const char* how) {
+    if (!TwinUsageLogOn()) {
+        return;
+    }
+    static std::mutex mutex;
+    static std::FILE* file = nullptr;
+    static std::unordered_map<u64, u32> seen; // line kind (how + history) -> once each
+    const u64 kh = std::hash<GraphicsPipelineKey>{}(key);
+    const u64 kind = kh ^ (std::hash<std::string_view>{}(how) * 0x9e3779b97f4a7c15ULL) ^ (history ? 0x5bd1e995ULL : 0);
+    std::scoped_lock lock{mutex};
+    if (!seen.emplace(kind, 1).second) {
+        return;
+    }
+    if (!file) {
+        file = std::fopen(std::getenv("BB_TWIN_USAGE_LOG"), "ab");
+        if (!file) {
+            return;
+        }
+        std::fprintf(file, "start\t%lld\n", static_cast<long long>(std::time(nullptr)));
+    }
+    std::fprintf(file, "use\thow=%s\thist=%u\tvs=%016llx\tps=%016llx\t%s\n", how, u32(history),
+                 static_cast<unsigned long long>(vs_pgm), static_cast<unsigned long long>(ps_pgm),
+                 DescribeTwinKey(key).c_str());
+    std::fflush(file);
+}
+
+bool MotionTwinRuleTarget(AmdGpu::DepthBuffer::ZFormat z_format, AmdGpu::DepthBuffer::StencilFormat stencil_format,
+                          bool depth_clip_enable, const Shader::PsColorBuffer& target0, bool target0_blended,
+                          u32 target0_write_mask) {
+    // (Depth clipping is not part of the rule: the tours' twins all had it on, but the few keys of this class with
+    // it off, 24 of U3's 9,580, are kept as margin. The parameter stays for the log line.)
+    static_cast<void>(depth_clip_enable);
+    constexpr u32 all_channels = u32(vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                                     vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA);
+    return z_format == AmdGpu::DepthBuffer::ZFormat::Z32Float &&
+           stencil_format != AmdGpu::DepthBuffer::StencilFormat::Invalid &&
+           target0.data_format == AmdGpu::DataFormat::Format16_16_16_16 &&
+           target0.num_format == AmdGpu::NumberFormat::Float && !target0_blended &&
+           target0_write_mask == all_channels;
+}
+
+bool TwinRuleColourMaps(const Shader::StageSpecialization& pixel_shader_spec) {
+    for (const auto& image : pixel_shader_spec.images) {
+        if (image.is_srgb || image.is_cube) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool MotionTwinRuleShader(size_t samplers, bool colour_maps) {
+    return !(samplers >= 2 && colour_maps);
+}
+
+bool MotionTwinRuleKeyTarget(const GraphicsPipelineKey& key) {
+    // (A key holds a target's blend register only when it blends: all zero otherwise.)
+    static const AmdGpu::BlendControl no_blend{};
+    return (key.mrt_mask & 1u) != 0 &&
+           MotionTwinRuleTarget(key.z_format, key.stencil_format, key.depth_clip_enable != 0, key.color_buffers[0],
+                                std::memcmp(&key.blend_controls[0], &no_blend, sizeof(no_blend)) != 0,
+                                u32(key.write_masks[0]));
+}
+
+bool MotionTwinRule(const GraphicsPipelineKey& key, const Shader::Info* pixel_shader,
+                    const Shader::StageSpecialization* pixel_shader_spec) {
+    return MotionTwinRuleKeyTarget(key) && pixel_shader && pixel_shader_spec &&
+           MotionTwinRuleShader(pixel_shader->samplers.size(), TwinRuleColourMaps(*pixel_shader_spec));
+}
+
+void NoteTwinRuleOutside(AmdGpu::DepthBuffer::ZFormat z_format, AmdGpu::DepthBuffer::StencilFormat stencil_format,
+                         bool depth_clip_enable, const Shader::PsColorBuffer& t0, bool target0_blended,
+                         u32 target0_write_mask, const Shader::Info* pixel_shader, bool colour_maps) {
+    g_twin_rule_outside.fetch_add(1, std::memory_order_relaxed);
+    // The first selection of each kind (at most 32 kinds: the target's fields, or the pixel shader), so a log shows
+    // what the rule left out.
+    const u64 kind = pixel_shader ? pixel_shader->pgm_hash | 1ULL << 63
+                                  : u64(u32(z_format) | u32(stencil_format) << 2 | u32(depth_clip_enable) << 3 |
+                                        u32(target0_blended) << 4 | (target0_write_mask & 15u) << 6 |
+                                        u32(t0.data_format) << 10 | u32(t0.num_format) << 16);
+    static std::mutex mutex;
+    static std::vector<u64> seen;
+    static std::atomic<u32> kinds{0};
+    if (kinds.load(std::memory_order_relaxed) >= 32) {
+        return;
+    }
+    std::scoped_lock lock{mutex};
+    if (seen.size() >= 32 || std::ranges::find(seen, kind) != seen.end()) {
+        return;
+    }
+    seen.push_back(kind);
+    kinds.store(u32(seen.size()), std::memory_order_relaxed);
+    if (pixel_shader) {
+        std::printf("Motion twin rule: a G-buffer-like draw outside the rule takes its ordinary pipeline (no twin): its "
+                    "pixel shader %016llx has %zu samplers, %s, target mask %02x (a G-buffer shader writes target 0 "
+                    "and is not a lit-pass one: two or more samplers and a colour or environment map)\n",
+                    static_cast<unsigned long long>(pixel_shader->pgm_hash), pixel_shader->samplers.size(),
+                    colour_maps ? "reads a colour or environment map" : "no colour or environment map",
+                    u32(pixel_shader->mrt_mask));
+        return;
+    }
+    std::printf("Motion twin rule: a G-buffer-like draw outside the rule takes its ordinary pipeline (no twin): target 0 "
+                "format %u.%u, write mask %x, %s, depth format %u, stencil %u, depth clip %u\n",
+                u32(t0.data_format), u32(t0.num_format), target0_write_mask, target0_blended ? "blended" : "not blended",
+                u32(z_format), u32(stencil_format), u32(depth_clip_enable));
+}
+
+void AddMotionAttachment(GraphicsPipelineKey& key) {
+    constexpr u32 mv = Shader::MotionVectors::Output;
+    key.motion_vectors = 1;
+    key.mrt_mask |= 1u << mv;
+    key.num_color_attachments = mv + 1;
+    auto& color_buffer = key.color_buffers[mv];
+    color_buffer.data_format = AmdGpu::DataFormat::Format32_32_32_32;
+    color_buffer.num_format = AmdGpu::NumberFormat::Float;
+    color_buffer.swizzle = AmdGpu::IdentityMapping;
+    key.write_masks[mv] = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                          vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
+    key.color_samples[mv] = 1;
+}
+
 bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     std::memset(&sel.graphics_key, 0, sizeof(GraphicsPipelineKey));
     const auto& regs = (*sel.regs);
@@ -1441,8 +1807,41 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     // its stages are refreshed once, as the twin. (Refreshing the ordinary stages first and then
     // the twin's doubled the stage work of every G-buffer draw on the draw-preparation workers:
     // ~1.2 us a draw, 0.7-1.5 ms a frame at U3's market.)
-    const bool motion_first = motion_possible && Shader::MotionVectors::characters;
-    sel.motion = motion_first;
+    // The twin's stages are only looked up here: while one is not translated yet (or, below, while its pipeline is
+    // not built) the draw takes its ordinary pipeline, and a draw-preparation worker builds the twin after handing
+    // the draw over (BuildMotionTwin). The GPU thread never translates or builds a twin, nor waits for one (the
+    // shader preparation makes the twins of the shipped keys, vk_pipeline_serialization.cpp; one it did not make
+    // was compiled in play, on this thread). The draw then has the camera's motion only for those frames (the
+    // object motion pass ignores pixels whose stored depth is not the scene's).
+    // The twin rule (MotionTwinRule, vk_pipeline_cache.h): only a G-buffer draw has a twin, the same test the shader
+    // preparation applies to the keys (step 5c), here on the registers: target 0 as the first pass below fills it,
+    // its blending and write mask as the second pass does. A draw outside the rule is an ordinary draw from here on:
+    // no twin is looked up, wanted (BuildMotionTwin), translated or built for it, and it stores no vectors.
+    Shader::PsColorBuffer rule_target{};
+    bool rule_blended = false;
+    u32 rule_write_mask = 0;
+    bool in_rule = false;
+    if (motion_possible && Shader::MotionVectors::characters && !sel.no_motion) {
+        const auto& col_buf = regs.color_buffers[0];
+        const u32 target_mask = skip_cb_binding ? 0 : regs.color_target_mask.GetMask(0);
+        if (col_buf && target_mask) {
+            rule_target.data_format = col_buf.GetDataFmt();
+            rule_target.num_format = col_buf.GetNumberFmt();
+            rule_blended = regs.blend_control[0].enable && !col_buf.info.blend_bypass;
+            rule_write_mask = col_buf.Swizzle().ApplyMask(target_mask);
+        }
+        in_rule = MotionTwinRuleTarget(key.z_format, key.stencil_format, key.depth_clip_enable != 0, rule_target,
+                                       rule_blended, rule_write_mask);
+        if (!in_rule) {
+            NoteTwinRuleOutside(key.z_format, key.stencil_format, key.depth_clip_enable != 0, rule_target,
+                                rule_blended, rule_write_mask, nullptr);
+        }
+    }
+    const bool want_twin = in_rule;
+    const bool force_twin = want_twin && sel.twin_build; // BuildMotionTwin (a worker): translate the twin now
+    sel.twin_wanted = false;
+    bool motion_first = want_twin;
+    sel.motion = want_twin;
     sel.ui_squeeze = false;
 
     // First pass to fill render target information needed by shader recompiler
@@ -1471,12 +1870,57 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     }
 
     // Compile and bind shader stages
-    if (!RefreshGraphicsStages(sel)) {
+    const auto refresh_stages = [&] {
+        const size_t stages_mark = sel.worker ? sel.worker->stages.size() : 0;
+        sel.twin_lookup = sel.motion && want_twin && !force_twin;
+        sel.twin_missing = false;
+        bool ok = RefreshGraphicsStages(sel);
+        sel.twin_lookup = false;
+        if (sel.twin_missing) {
+            // The ordinary stages instead (the twin's lookup may have refreshed some of them: the worker's list
+            // of stages for its prepared draw goes back to before it).
+            sel.twin_missing = false;
+            sel.twin_wanted = true;
+            sel.motion = false;
+            motion_first = false;
+            if (sel.worker) {
+                sel.worker->stages.resize(stages_mark);
+            }
+            ok = RefreshGraphicsStages(sel);
+        }
+        return ok;
+    };
+    const size_t rule_stages_mark = sel.worker ? sel.worker->stages.size() : 0;
+    if (!refresh_stages()) {
         return false;
+    }
+    // The rule's part on the pixel shader, known once it is selected (the program's Info and the textures bound are
+    // the same for its ordinary and its motion variant): it writes target 0 and is not a lit-pass shader
+    // (MotionTwinRuleShader; GetProgram noted the variant's colour maps). A draw whose shader fails has no twin
+    // prepared: it goes back to the ordinary stages and wants no twin (nothing is translated or built for it, here
+    // or by BuildMotionTwin).
+    const auto* rule_shader = sel.infos[static_cast<u32>(Shader::SwStage::Fragment)];
+    if (want_twin && (sel.motion || sel.twin_wanted) &&
+        ((key.mrt_mask & 1u) == 0 || !rule_shader ||
+         !MotionTwinRuleShader(rule_shader->samplers.size(), sel.fs_colour_maps))) {
+        static const Shader::Info no_shader{};
+        NoteTwinRuleOutside(key.z_format, key.stencil_format, key.depth_clip_enable != 0, rule_target, rule_blended,
+                            rule_write_mask, rule_shader ? rule_shader : &no_shader, sel.fs_colour_maps);
+        sel.twin_wanted = false;
+        if (sel.motion) {
+            sel.motion = false;
+            motion_first = false;
+            if (sel.worker) {
+                sel.worker->stages.resize(rule_stages_mark);
+            }
+            if (!RefreshGraphicsStages(sel)) {
+                return false;
+            }
+        }
     }
     if (motion_possible) {
         const auto* vs = sel.infos[static_cast<u32>(Shader::SwStage::Vertex)];
-        if (motion_first) {
+        if (Shader::MotionVectors::characters) {
             // Uncharted: the twin already (the rasterizer gives each draw its history).
         } else if (vs) {
             // Shaders with a bone palette (motion_history.h). Small skeletons (weapons,
@@ -1519,7 +1963,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             const char* value = std::getenv("BB_OBJECT_MOTION_ALL");
             return value && value[0] == '1';
         }();
-        if (all_motion) {
+        if (all_motion && !Shader::MotionVectors::characters) {
             sel.motion = true;
         }
         if (sel.motion && !motion_first && !RefreshGraphicsStages(sel)) {
@@ -1528,7 +1972,10 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     }
     if (UiSqueezeDraw(regs, sel)) {
         sel.ui_squeeze = true;
-        if (!RefreshGraphicsStages(sel)) {
+        if (sel.worker) {
+            sel.worker->stages.clear(); // the squeezed stages replace those just selected
+        }
+        if (!refresh_stages()) {
             return false;
         }
         key.ui_squeeze = 1;
@@ -1565,17 +2012,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     }
 
     if (sel.motion) {
-        constexpr u32 mv = Shader::MotionVectors::Output;
-        key.motion_vectors = 1;
-        key.mrt_mask |= 1u << mv;
-        key.num_color_attachments = mv + 1;
-        auto& color_buffer = key.color_buffers[mv];
-        color_buffer.data_format = AmdGpu::DataFormat::Format32_32_32_32;
-        color_buffer.num_format = AmdGpu::NumberFormat::Float;
-        color_buffer.swizzle = AmdGpu::IdentityMapping;
-        key.write_masks[mv] = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                              vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
-        key.color_samples[mv] = 1;
+        AddMotionAttachment(key);
     }
 
     // Force all color samples to match depth samples to avoid unsupported MSAA configuration
@@ -1964,6 +2401,12 @@ vk::ShaderModule PipelineCache::TranslateModule(Shader::Info& info,
         module = CompileSPV(spv, instance.GetDevice());
     }
 
+    // bbport (still draws): what a vertex shader's position reads, for the program's still data (its binary may
+    // not be in the shader cache yet when its first draw comes).
+    if (info.hw_stage == HwStage::Vertex && Shader::MotionVectors::characters) {
+        NoteVertexShaderCode(info.pgm_hash, spv);
+    }
+
     const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);
     Vulkan::SetObjectName(instance.GetDevice(), module, name);
     if (EmulatorSettings.IsShaderCollect()) {
@@ -2176,16 +2619,59 @@ PipelineCache::NewProgram PipelineCache::CreateProgram(HwStage hw_stage, SwStage
     return result;
 }
 
+/// bbport (BB_SPEC_START_LOG=1, diagnosis): a stored permutation taken for a draw although it was translated for
+/// another binding start (its stage's resources numbered from another place in the descriptor set), while the stage
+/// has resource slots. Each permutation and start once, the first 64.
+static void NoteStartReuse(u64 pgm_hash, size_t perm_idx, const Shader::StageSpecialization& found,
+                           const Shader::StageSpecialization& wanted) {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_SPEC_START_LOG");
+        return env && env[0] == '1';
+    }();
+    if (!on || found.start.unified == wanted.start.unified) {
+        return;
+    }
+    const size_t slots = wanted.buffers.size() + wanted.images.size() + wanted.samplers.size();
+    if (slots == 0) {
+        return;
+    }
+    static std::mutex mutex;
+    static std::unordered_set<u64> seen;
+    std::scoped_lock lk{mutex};
+    const u64 id = pgm_hash ^ (u64(perm_idx) << 40) ^ (u64(wanted.start.unified) << 56);
+    if (seen.size() >= 64 || !seen.insert(id).second) {
+        return;
+    }
+    std::printf("Spec start: permutation %zu of %#x (translated for binding start %u) taken for start %u: %zu buffers, "
+                "%zu images, %zu samplers, %zu of their sharps valid (bitset %s)\n",
+                perm_idx, static_cast<unsigned>(pgm_hash), found.start.unified, wanted.start.unified,
+                wanted.buffers.size(), wanted.images.size(), wanted.samplers.size(), wanted.bitset.count(),
+                wanted.bitset.none() ? "empty" : "not empty");
+}
+
 PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage hw_stage,
                                                 SwStage sw_stage,
                                                 const Shader::ShaderParams& params,
                                                 Shader::Backend::Bindings& binding) {
     auto runtime_info = BuildRuntimeInfo(sel, hw_stage, sw_stage);
+    if (sw_stage == SwStage::Fragment) {
+        sel.fs_colour_maps = true; // (the twin rule: until this selection has its specialization)
+    }
     if (sel.worker) {
         // bbport: draw-preparation worker, with the worker's own Info copy. A program or
         // permutation that does not exist yet is translated here (the GPU thread then finds
         // it ready) when the worker may compile; otherwise the draw is left to the GPU thread.
         auto& worker = *sel.worker;
+        // BB_MOTION_COST: the worker's parts of this stage program (MotionCost::WorkerSplit).
+        auto* const split = MotionCost::worker_split;
+        u64 lap_start = split ? __rdtsc() : 0;
+        const auto lap = [&](MotionCost::WorkerSplit::Part part) {
+            if (split) {
+                const u64 now = __rdtsc();
+                split->v[part] += now - lap_start;
+                lap_start = now;
+            }
+        };
         for (int attempt = 0; attempt < 3; ++attempt) {
             const Program* program = nullptr;
             {
@@ -2194,6 +2680,11 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                 if (found_program != program_cache.end() && found_program->second->info_template) {
                     program = found_program->second.get();
                 }
+            }
+            lap(MotionCost::WorkerSplit::ProgramFind);
+            if (!program && sel.twin_lookup) {
+                sel.twin_missing = true; // the ordinary selection follows (RefreshGraphicsKey)
+                return {};
             }
             if (!program) {
                 if (!worker.compile || !WorkerTranslate(worker, hw_stage, sw_stage, params,
@@ -2221,21 +2712,42 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             }
             runtime_fault_recover = &recover;
             info.RefreshFlatBuf();
+            lap(MotionCost::WorkerSplit::InfoFlat);
             auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
             runtime_fault_recover = nullptr;
+            if (sw_stage == SwStage::Fragment) {
+                sel.fs_colour_maps = TwinRuleColourMaps(spec);
+            }
+            lap(MotionCost::WorkerSplit::Spec);
             size_t perm_idx = 0;
             vk::ShaderModule module{};
             std::optional<Shader::Gcn::FetchShaderData> fetch_shader;
             bool found = false;
             {
                 std::shared_lock lk{programs_mutex};
-                const auto it = std::ranges::find(program->modules, spec, &Program::Module::spec);
+                // The permutation this worker's last draw of the program took, first.
+                const size_t last = it_info->second.last_perm;
+                const bool again = last < program->modules.size() && program->modules[last].spec == spec;
+                const auto it = again ? program->modules.begin() + last
+                                      : std::ranges::find(program->modules, spec, &Program::Module::spec);
                 if (it != program->modules.end()) {
                     found = true;
                     perm_idx = std::distance(program->modules.begin(), it);
+                    it_info->second.last_perm = perm_idx;
                     module = it->module;
                     fetch_shader = it->spec.fetch_shader_data;
+                    NoteStartReuse(params.hash, perm_idx, it->spec, spec);
                 }
+                if (split) {
+                    split->v[MotionCost::WorkerSplit::PermCompares] +=
+                        again ? 1 : 1 + (found ? perm_idx + 1 : program->modules.size());
+                    ++split->v[MotionCost::WorkerSplit::Programs];
+                }
+            }
+            lap(MotionCost::WorkerSplit::PermFind);
+            if (!found && sel.twin_lookup) {
+                sel.twin_missing = true;
+                return {};
             }
             if (!found) {
                 if (!worker.compile || !WorkerTranslate(worker, hw_stage, sw_stage, params,
@@ -2256,6 +2768,11 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     }
 
     Program* program = FindProgram(params.hash);
+    if (!program && sel.twin_lookup) {
+        // bbport (object motion twins): the GPU thread never translates a twin's stage nor waits for one.
+        sel.twin_missing = true;
+        return {};
+    }
     if (!program) {
         AcquireClaim(params.hash);
         program = FindProgram(params.hash);
@@ -2279,6 +2796,9 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     info.user_data = params.user_data;
     info.RefreshFlatBuf();
     auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
+    if (sw_stage == SwStage::Fragment) {
+        sel.fs_colour_maps = TwinRuleColourMaps(spec);
+    }
 
     size_t perm_idx = 0;
     vk::ShaderModule module{};
@@ -2297,7 +2817,12 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             perm_idx = program->last_used;
             module = it->module;
             fetch_shader = it->spec.fetch_shader_data;
+            NoteStartReuse(params.hash, perm_idx, it->spec, spec);
         }
+    }
+    if (!found && sel.twin_lookup) {
+        sel.twin_missing = true;
+        return {};
     }
     if (!found) {
         AcquireClaim(params.hash);
@@ -2309,6 +2834,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                 perm_idx = std::distance(program->modules.begin(), it);
                 module = it->module;
                 fetch_shader = it->spec.fetch_shader_data;
+                NoteStartReuse(params.hash, perm_idx, it->spec, spec);
             }
         }
         if (!found) {

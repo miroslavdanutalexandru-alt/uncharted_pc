@@ -1,11 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "bbport_toggles.h"
-#ifdef _WIN32
-#include <windows.h>
-#endif
-#include <chrono>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <boost/container/static_vector.hpp>
@@ -23,7 +19,6 @@
 #include "video_core/renderer_vulkan/vk_xess.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_low_latency.h"
-#include "bbport_vrr.h"
 #include "video_core/renderer_vulkan/vk_vram.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
@@ -296,6 +291,53 @@ bool Instance::CreateDevice() {
     // Optional
     maintenance_5 = add_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
     maintenance_8 = add_extension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
+    // bbport (AMD warm start): AMD's Windows driver keeps none of its compiled pipelines in a VkPipelineCache (its data
+    // stays ~820 KiB whatever it built) and its own disk cache did not make them fast either: every start built every
+    // stored pipeline again (Uncharted 3 ~12 s, 2 ~4.7 s, 1 ~2 s on an RX 7800 XT, 26.11.1). With VK_KHR_pipeline_binary
+    // the driver hands out each pipeline's binaries, which the port keeps in its shader pack and gives back at the next
+    // start (vk_pipeline_binary.h). On for every driver exposing it, with one exception for a documented driver defect:
+    // NVIDIA's vkGetPipelineKeyKHR global-key query clobbers a callee-saved register (AnyPS5 PR #18082: Windows 610.88,
+    // Linux 610.57/620.70, crashes on 6 of 10 boots; all 30 forced runs on an RTX 3070), and NVIDIA's own
+    // VkPipelineCache already keeps everything (warm U3 0.9 s, U2 0.5-1.2 s). Revisit when NVIDIA documents a fix.
+    // BB_PIPELINE_BINARY=1/0 forces it on (diagnostic) or off. Off: the device is created exactly as before.
+    {
+        const auto has = [&](std::string_view extension) {
+            return std::ranges::find(available_extensions, extension) != available_extensions.end();
+        };
+        const bool extension = has(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+        bool feature = false;
+        vk::PhysicalDevicePipelineBinaryPropertiesKHR props{};
+        if (extension && maintenance_5) {
+            const auto chain = physical_device.getFeatures2<vk::PhysicalDeviceFeatures2,
+                                                            vk::PhysicalDevicePipelineBinaryFeaturesKHR>();
+            feature = chain.get<vk::PhysicalDevicePipelineBinaryFeaturesKHR>().pipelineBinaries;
+            const auto props_chain = physical_device.getProperties2<vk::PhysicalDeviceProperties2,
+                                                                    vk::PhysicalDevicePipelineBinaryPropertiesKHR>();
+            props = props_chain.get<vk::PhysicalDevicePipelineBinaryPropertiesKHR>();
+        }
+        const char* env = std::getenv("BB_PIPELINE_BINARY");
+        const bool nvidia = driver_id == vk::DriverId::eNvidiaProprietary;
+        const bool usable = extension && maintenance_5 && feature;
+        const bool wanted = env ? env[0] == '1' : !nvidia;
+        pipeline_binary = usable && wanted && add_extension(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+        const char* reason = !extension      ? "the driver has no VK_KHR_pipeline_binary"
+                             : !maintenance_5 ? "the driver has no VK_KHR_maintenance5"
+                             : !feature       ? "the driver's pipelineBinaries feature is off"
+                             : env            ? (wanted ? "BB_PIPELINE_BINARY=1" : "BB_PIPELINE_BINARY=0")
+                             : nvidia ? "NVIDIA: its pipeline cache keeps the pipelines, and its vkGetPipelineKeyKHR has a "
+                                        "documented defect; BB_PIPELINE_BINARY=1 forces it on"
+                                      : "the driver's binaries are kept in the shader pack";
+        if (extension && maintenance_5 && feature) {
+            std::printf("Pipeline binaries: %s (internal cache %d, its control %d, prefers it %d, precompiled %d, "
+                        "compressed %d; %s)\n",
+                        pipeline_binary ? "on" : "off", int(props.pipelineBinaryInternalCache),
+                        int(props.pipelineBinaryInternalCacheControl), int(props.pipelineBinaryPrefersInternalCache),
+                        int(props.pipelineBinaryPrecompiledInternalCache), int(props.pipelineBinaryCompressedData),
+                        reason);
+        } else {
+            std::printf("Pipeline binaries: off (%s)\n", reason);
+        }
+    }
     attachment_feedback_loop = add_extension(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
     if (attachment_feedback_loop) {
         attachment_feedback_loop =
@@ -589,17 +631,6 @@ bool Instance::CreateDevice() {
             enabled_extensions.push_back(name);
         }
     }
-    // bbport: the FPS counter's VRR indicator (bbport_vrr.h): its present timing source.
-    std::vector<const char*> vrr_extensions;
-    void* vrr_features = BbVrr::PrepareDevice(physical_device, available_extensions, vrr_extensions,
-                                              LowLatency::UsesPresentId());
-    for (const char* name : vrr_extensions) {
-        if (std::none_of(enabled_extensions.begin(), enabled_extensions.end(),
-                         [&](const char* e) { return std::string_view{e} == name; }) &&
-            enabled_extensions.size() < enabled_extensions.capacity()) {
-            enabled_extensions.push_back(name);
-        }
-    }
     vk::StructureChain device_chain = {
         vk::DeviceCreateInfo{
             .queueCreateInfoCount = static_cast<u32>(queue_infos.size()),
@@ -713,6 +744,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceMaintenance8FeaturesKHR{
             .maintenance8 = true,
         },
+        vk::PhysicalDevicePipelineBinaryFeaturesKHR{
+            .pipelineBinaries = true,
+        },
         vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT{
             .attachmentFeedbackLoopLayout = true,
         },
@@ -804,6 +838,9 @@ bool Instance::CreateDevice() {
     if (!maintenance_8) {
         device_chain.unlink<vk::PhysicalDeviceMaintenance8FeaturesKHR>();
     }
+    if (!pipeline_binary) {
+        device_chain.unlink<vk::PhysicalDevicePipelineBinaryFeaturesKHR>();
+    }
     if (!attachment_feedback_loop) {
         device_chain.unlink<vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT>();
         device_chain.unlink<vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT>();
@@ -838,14 +875,6 @@ bool Instance::CreateDevice() {
         }
         tail->pNext = static_cast<VkBaseOutStructure*>(latency_features);
     }
-    if (vrr_features) {
-        auto* tail = reinterpret_cast<VkBaseOutStructure*>(
-            &device_chain.get<vk::PhysicalDeviceFeatures2>());
-        while (tail->pNext) {
-            tail = tail->pNext;
-        }
-        tail->pNext = static_cast<VkBaseOutStructure*>(vrr_features);
-    }
     // bbport: XeSS enables its features in the chain (and may append structures to its end).
     if (Xess* xess = Xess::Get()) {
         xess->PatchDeviceFeatures(*instance, physical_device,
@@ -860,7 +889,6 @@ bool Instance::CreateDevice() {
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
     LowLatency::OnDevice(*device);
-    BbVrr::OnDevice(*device);
     if (Dlss* dlss = Dlss::Get()) {
         dlss->Initialize(*instance, physical_device, *device);
     }
@@ -921,56 +949,19 @@ bool Instance::CreateDevice() {
     Vram::allows = [](u64 bytes) { return vram_instance->VramAllows(bytes); };
     // bbport: the subgroup (lane) width the guest's 64-lane waves are split by, and whether compute shaders are held
     // to it (FixedComputeSubgroupSize; Intel can pick 8, 16 or 32 per shader).
-    const u32 fixed = IsSubgroupSize64Supported() ? 64 : FixedComputeSubgroupSize();
-    std::printf("GPU: subgroups of %u lanes (driver range %u-%u, size control %s, compute %s); compute shaders run "
-                "with %s\n",
+    const u32 fixed =
+        CanRequireSubgroupSize64(vk::ShaderStageFlagBits::eCompute) ? 64 : FixedComputeSubgroupSize();
+    std::printf("GPU: subgroups of %u lanes (driver range %u-%u, size control %s, compute %s, required-size "
+                "stages 0x%x); compute shaders run with %s\n",
                 vk11_props.subgroupSize, vk13_props.minSubgroupSize, vk13_props.maxSubgroupSize,
                 vk13_features.subgroupSizeControl ? "yes" : "no",
                 (vk13_props.requiredSubgroupSizeStages & vk::ShaderStageFlagBits::eCompute) ? "yes" : "no",
+                static_cast<u32>(vk13_props.requiredSubgroupSizeStages),
                 fixed ? fmt::format("{} lanes (fixed)", fixed).c_str() : "the driver's choice");
     return true;
 }
 
-namespace {
-// bbport diagnosis (stall lines, BB_STALL_MS): device memory VMA allocates and frees, by heap kind.
-void VKAPI_PTR CountAllocate(VmaAllocator, uint32_t type, VkDeviceMemory, VkDeviceSize size, void* user) {
-    const bool local = (static_cast<const VkPhysicalDeviceMemoryProperties*>(user)->memoryTypes[type].propertyFlags &
-                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
-    BbStats::vma_allocs[local].fetch_add(1, std::memory_order_relaxed);
-    BbStats::vma_alloc_bytes[local].fetch_add(size, std::memory_order_relaxed);
-    static const bool log_allocs = std::getenv("BB_STALL_MS") != nullptr;
-    if (log_allocs && size >= (16ull << 20)) {
-        // diagnosis: where large device memory comes from (exe offsets for llvm-symbolizer)
-        std::printf("VMA allocation: %.1f MB %s memory (type %u) from", double(size) / 1e6, local ? "video" : "system",
-                    type);
-#ifdef _WIN32
-        void* frames[14]{};
-        const USHORT n = RtlCaptureStackBackTrace(1, 14, frames, nullptr);
-        const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
-        for (USHORT i = 0; i < n; ++i) {
-            std::printf(" %#llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(frames[i]) - base));
-        }
-#endif
-        std::printf("\n");
-    }
-    BbStats::vma_last_alloc_ns.store(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
-            .count(),
-        std::memory_order_relaxed);
-}
-void VKAPI_PTR CountFree(VmaAllocator, uint32_t type, VkDeviceMemory, VkDeviceSize size, void* user) {
-    const bool local = (static_cast<const VkPhysicalDeviceMemoryProperties*>(user)->memoryTypes[type].propertyFlags &
-                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
-    BbStats::vma_frees[local].fetch_add(1, std::memory_order_relaxed);
-    BbStats::vma_free_bytes[local].fetch_add(size, std::memory_order_relaxed);
-}
-VkPhysicalDeviceMemoryProperties g_count_memory_properties{};
-VmaDeviceMemoryCallbacks g_count_callbacks{};
-} // namespace
-
 void Instance::CreateAllocator() {
-    g_count_memory_properties = memory_properties;
-    g_count_callbacks = {.pfnAllocate = CountAllocate, .pfnFree = CountFree, .pUserData = &g_count_memory_properties};
     const VmaVulkanFunctions functions = {
         .vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
         .vkGetDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
@@ -997,14 +988,7 @@ void Instance::CreateAllocator() {
                  (supports_memory_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0u),
         .physicalDevice = physical_device,
         .device = *device,
-        .preferredLargeHeapBlockSize = [&]() -> VkDeviceSize {
-            // BB_VMA_BLOCK_MB=<n> (test): VMA's block size on big heaps (default 256 MiB; 64 on small cards)
-            if (const char* env = std::getenv("BB_VMA_BLOCK_MB")) {
-                return VkDeviceSize(std::strtoull(env, nullptr, 10)) << 20;
-            }
-            return small_card ? 64_MB : 0;
-        }(),
-        .pDeviceMemoryCallbacks = &g_count_callbacks,
+        .preferredLargeHeapBlockSize = small_card ? 64_MB : 0,
         .pVulkanFunctions = &functions,
         .instance = *instance,
         .vulkanApiVersion = TargetVulkanApiVersion,

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <algorithm>
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
-#include "core/libraries/videoout/game_frame.h"
 
 #include <atomic>
 #include <chrono>
@@ -98,14 +97,11 @@ CameraMotion::CameraMotion(const Instance& instance_, Scheduler& scheduler_,
         std::printf("Camera motion: from the game's velocity pass (%zu shaders)\n",
                     velocity_shaders.size());
         // bbport (from BilalReloaded's Uncharted port, #84): characters' own motion (skinning,
-        // animation) from their vertices. Off by default (BB_CHARACTER_MOTION=1 turns it on): the
-        // vectors never reached the upscaler (the object motion frame, see the rasterizer), the
-        // picture was approved without them, and every G-buffer draw took a motion twin of its
-        // pipeline, compiled in play. Off: characters get the camera's motion, no twins.
-        const char* characters = std::getenv("BB_CHARACTER_MOTION");
-        Shader::MotionVectors::characters = characters && characters[0] == '1';
+        // animation) from their vertices; decided by the rasterizer before the pipeline warm-up
+        // (Shader::MotionVectors::characters), which prepares the G-buffer pipelines' motion twins.
+        // Off by default (the setting "Character motion vectors"). Off: characters get the camera's motion.
         std::printf("Camera motion: character motion vectors %s\n",
-                    Shader::MotionVectors::characters ? "on (BB_CHARACTER_MOTION=1)" : "off");
+                    Shader::MotionVectors::characters ? "on" : "off");
     }
     const auto device = instance.GetDevice();
     if (for_upscaler) {
@@ -207,6 +203,27 @@ CameraMotion::CameraMotion(const Instance& instance_, Scheduler& scheduler_,
 CameraMotion::~CameraMotion() = default;
 
 float CameraMotion::VerticalFov() const noexcept {
+    // FSR quality fix 6 (2026-11-22): velocity mode (Uncharted) never fills `current` (the far = 3000
+    // camera block is Bloodborne's), so the upscalers always got the fixed 1.0. The velocity pass's
+    // view from uv: view y = z (b v + d) with v 0..1 across the screen, so tan(fov / 2) = |b| / 2.
+    // BB_UPSCALER_REAL_FOV=0: the fixed value.
+    static const bool real_fov = [] {
+        const char* env = std::getenv("BB_UPSCALER_REAL_FOV");
+        return !(env && env[0] == '0');
+    }();
+    if (real_fov && velocity_mode && velocity_camera.valid) {
+        const float b = std::abs(velocity_camera.uv_to_view[1]);
+        const float fov = 2.0f * std::atan(0.5f * b);
+        if (std::isfinite(fov) && fov > 0.1f && fov < 3.0f) {
+            static bool noted = false;
+            if (!noted) {
+                noted = true;
+                std::printf("Camera motion: the game's vertical field of view for the upscalers: %.3f rad "
+                            "(%.1f degrees; BB_UPSCALER_REAL_FOV=0: 1.0)\n", fov, fov * 57.29578f);
+            }
+            return fov;
+        }
+    }
     if (current.proj[1] == 0.0f) {
         return 1.0f; // no camera constants (velocity mode): a typical 57 degrees
     }
@@ -921,7 +938,7 @@ void CameraMotion::OnVelocityConstants(const float* c, u32 dwords) {
                     std::atan2(fx, fz) * 57.29578f,
                     std::asin(std::clamp(fy / std::sqrt(fx * fx + fy * fy + fz * fz), -1.0f, 1.0f)) * 57.29578f,
                     c[15], c[19], c[23], c[0], c[1],
-                    static_cast<long long>(Libraries::VideoOut::CurrentGameFrames().submitted));
+                    static_cast<long long>(Libraries::VideoOut::g_gpu_flip_arg.load(std::memory_order_relaxed)));
     }
     // The stencil term on a platform: said once.
     static bool reported = false;
@@ -1088,7 +1105,10 @@ void CameraMotion::RecordVelocity(vk::CommandBuffer cmdbuf, vk::ImageView depth_
         .jitter = now_jitter,
         .previous_jitter = before_jitter,
         // BB_DLSS_ZERO_MOTION=1 (diagnosis): no camera motion vectors at all.
-        .mode = still ? 3u : (objects ? 4u : 2u) | (stencil_view ? camera.stencil_select : 0u),
+        // Bit 10 (BB_MOTION_GATE_CHECK=1, diagnosis): the object vectors' difference to the camera's is written.
+        .mode = still ? 3u
+                      : (objects ? 4u : 2u) | (stencil_view ? camera.stencil_select : 0u) |
+                            (objects && object_motion->GateCheck() ? 0x400u : 0u),
         .pad = 0,
         .stencil_offset = {camera.stencil_clip_offset[0], camera.stencil_clip_offset[1],
                            camera.stencil_clip_offset[2], 1.0f / jitter_scale},

@@ -85,13 +85,20 @@ void Set(Values& v, const std::string& key, const std::string& value) {
     } else if (key == "sharpen") {
         v.sharpen = i != 0;
     } else if (key == "sharpness") {
-        v.sharpness = Clamp(f, 0.0f, 2.0f);
+        v.sharpness_auto = value == "auto";
+        v.sharpness = v.sharpness_auto ? AutoSharpness(v.upscaler) : Clamp(f, 0.0f, 2.0f);
     } else if (key == "jitter") {
         v.jitter = i != 0;
     } else if (key == "reactive") {
+        // Files from before 0.3.6.67 wrote reactive=0 (the default then) on every save: only an
+        // explicit 1 is taken from that key; reactive_mask (BB_REACTIVE) is the setting now.
+        if (i != 0) v.reactive = true;
+    } else if (key == "reactive_mask") {
         v.reactive = i != 0;
     } else if (key == "object_motion") {
         v.object_motion = i != 0;
+    } else if (key == "character_motion") {
+        v.character_motion = i != 0;
     } else if (key == "reactive_scale") {
         v.reactive_scale = Clamp(f, 0.0f, 16.0f);
     } else if (key == "reactive_threshold") {
@@ -106,8 +113,6 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.gyro_aim = i != 0;
     } else if (key == "show_fps_graph") {
         v.show_fps_graph = i != 0;
-    } else if (key == "show_vrr") {
-        v.show_vrr = i != 0;
     } else if (key == "fsr4_auto_exposure") {
         v.fsr4_auto_exposure = i != 0;
     } else if (key == "fsr4_invert_jitter") {
@@ -218,9 +223,10 @@ void Load() {
     }
     const std::pair<const char*, const char*> env_keys[] = {
         {"BB_FSR_SHARPNESS", "sharpness"},        {"BB_JITTER", "jitter"},
-        {"BB_REACTIVE", "reactive"},              {"BB_REACTIVE_SCALE", "reactive_scale"},
+        {"BB_REACTIVE", "reactive_mask"},             {"BB_REACTIVE_SCALE", "reactive_scale"},
         {"BB_REACTIVE_THRESHOLD", "reactive_threshold"}, {"BB_REACTIVE_MAX", "reactive_max"},
         {"BB_UPSCALE_PRESET", "preset"},            {"BB_OBJECT_MOTION", "object_motion"},
+        {"BB_CHARACTER_MOTION", "character_motion"},
         {"BB_FRAME_GEN", "frame_gen"},              {"BB_FRAME_GEN_MULTIPLIER", "frame_gen_multiplier"},
         {"BB_HDR_PAPER_WHITE", "hdr_paper_white"},  {"BB_HDR_PEAK_NITS", "hdr_peak_nits"},
         {"BB_HDR_EXPOSURE", "hdr_exposure"},        {"BB_HDR_SATURATION", "hdr_saturation"},
@@ -254,6 +260,7 @@ void Load() {
     v.startup_preset = v.preset;
     v.startup_upscaler = v.upscaler;
     v.startup_object_motion = v.object_motion;
+    v.startup_character_motion = v.character_motion;
     for (int e = 0; e < EffectCount; ++e) {
         v.startup_effects[e] = v.effects[e];
     }
@@ -341,17 +348,24 @@ void Save() {
         std::printf("Settings: cannot write %s\n", Path());
         return;
     }
+    char sharpness[16];
+    if (v.sharpness_auto) {
+        std::snprintf(sharpness, sizeof(sharpness), "auto");
+    } else {
+        std::snprintf(sharpness, sizeof(sharpness), "%.2f", v.sharpness.load());
+    }
     std::fprintf(file,
                  "# bbport settings (in-game menu: Insert / L3+R3)\n"
-                 "upscaler=%s\npreset=%d\nsharpen=%d\nsharpness=%.2f\njitter=%d\n"
-                 "reactive=%d\nobject_motion=%d\nreactive_scale=%.2f\nreactive_threshold=%.2f\nreactive_max=%.2f\n"
-                 "debug_view=%d\nshow_fps=%d\nshow_fps_graph=%d\nshow_vrr=%d\ngyro_aim=%d\nfsr4_auto_exposure=%d\nfsr4_invert_jitter=%d\n"
+                 "upscaler=%s\npreset=%d\nsharpen=%d\nsharpness=%s\njitter=%d\n"
+                 "reactive_mask=%d\nobject_motion=%d\ncharacter_motion=%d\nreactive_scale=%.2f\nreactive_threshold=%.2f\n"
+                 "reactive_max=%.2f\n"
+                 "debug_view=%d\nshow_fps=%d\nshow_fps_graph=%d\ngyro_aim=%d\nfsr4_auto_exposure=%d\nfsr4_invert_jitter=%d\n"
                  "display_mode=%s\n",
                  UpscalerName(v.upscaler), v.preset.load(), int(v.sharpen.load()),
-                 v.sharpness.load(), int(v.jitter.load()), int(v.reactive.load()),
-                 int(v.object_motion.load()),
+                 sharpness, int(v.jitter.load()), int(v.reactive.load()),
+                 int(v.object_motion.load()), int(v.character_motion.load()),
                  v.reactive_scale.load(), v.reactive_threshold.load(), v.reactive_max.load(),
-                 v.debug_view.load(), int(v.show_fps.load()), int(v.show_fps_graph.load()), int(v.show_vrr.load()),
+                 v.debug_view.load(), int(v.show_fps.load()), int(v.show_fps_graph.load()),
                  int(v.gyro_aim.load()),
                  int(v.fsr4_auto_exposure.load()), int(v.fsr4_invert_jitter.load()),
                  DisplayModeName(v.display_mode));
@@ -489,6 +503,23 @@ const char* PresetName(int preset) {
 const char* UpscalerName(int upscaler) {
     static constexpr const char* names[UpscalerCount] = {"off", "fsr3", "fsr4", "fsr411", "taa", "dlss", "xess"};
     return names[std::clamp(upscaler, 0, UpscalerCount - 1)];
+}
+
+float AutoSharpness(int upscaler) {
+    // FSR 3.1: 0.5, judged on the U3 desert still view (fsrq report): AMD's sample 0.8 added grain to the
+    // sand (detail correlation 0.72 at 0.8, 0.76 at 0.5, 0.82 at 0.2; old 0.74) while 0.5 stays sharper than
+    // before (edge 182 vs 149). Its own
+    // RCAS works up to 1, the port's pass adds the rest. The others keep the launcher's old default
+    // (Low, 0.2), which DLSS was tuned with. BB_AUTO_SHARPNESS_FSR3 / _FSR4 override for tests.
+    static const float fsr3 = [] {
+        const char* env = std::getenv("BB_AUTO_SHARPNESS_FSR3");
+        return env && env[0] ? Clamp(float(std::atof(env)), 0.0f, 2.0f) : 0.5f;
+    }();
+    static const float fsr4 = [] {
+        const char* env = std::getenv("BB_AUTO_SHARPNESS_FSR4");
+        return env && env[0] ? Clamp(float(std::atof(env)), 0.0f, 2.0f) : 0.2f;
+    }();
+    return upscaler == UpscalerFsr3 ? fsr3 : IsFsr4(upscaler) ? fsr4 : 0.2f;
 }
 
 const char* FrameGenName(int frame_gen) {

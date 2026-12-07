@@ -30,11 +30,13 @@ namespace Shader::Optimization {
 void EffectLoopClampPass(IR::Program& program);
 
 void SsaRewritePass(IR::Program& program);
+/// bbport (exact variant key): replaces a vertex shader's v1/v2 placeholders (instance ID over a
+/// step rate) after the SSA rewrite and records which of them the program reads.
+void LowerInstanceStepRatePass(IR::Program& program, const RuntimeInfo& runtime_info);
 void SsaRepairPass(IR::Program& program);
 void PhiSimplificationPass(IR::Program& program);
 void InverseBallotEliminationPass(IR::Program& program);
-void SharedMemoryBoundsPass(IR::Program& program, const RuntimeInfo& runtime_info,
-                            const Profile& profile);
+void SharedMemoryBoundsPass(IR::Program& program, const RuntimeInfo& runtime_info);
 void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info,
                            const Profile& profile);
 void LowerHardwareIntrinsics(IR::Program& program);

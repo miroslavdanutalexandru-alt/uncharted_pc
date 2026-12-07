@@ -89,11 +89,10 @@ struct MotionVectors {
     /// the position array (vec4 per vertex; element 0 is scratch), fixed for the session.
     static inline u64 params_address = 0;
     static inline u64 positions_address = 0;
-    /// The emitted SPIR-V holds these stand-ins for the two addresses (params + 0..16 for the
-    /// two u32x4 halves of a record), so a cached shader does not depend on the session's
-    /// buffers; CompileSPV patches in the real values (PatchMotionAddresses).
-    static constexpr u64 ParamsPlaceholder = 0x5EC0DE0000000000ull;
-    static constexpr u64 PositionsPlaceholder = 0x5EC0DF0000000000ull;
+    /// The motion vertex shader reads both addresses from its push constants (MotionPushData,
+    /// resource.h): its code does not depend on the session's buffers, nor does the pipeline the
+    /// driver keeps for it. (Stand-in constants patched into each module made the driver's pipeline
+    /// differ whenever the buffers moved: the launcher's Prepare shaders had other addresses.)
     static constexpr u32 FlagStore = 1;
     static constexpr u32 FlagLoad = 2;
     /// bbport (from BilalReloaded's Uncharted port, #84): Uncharted's G-buffer passes (one or
@@ -110,6 +109,19 @@ struct VertexCheck {
     static constexpr u32 Slots = 1024;
     /// Per record: hash, vertex index, instance index, position x, y, z, w (bits), unused.
     static constexpr u32 RecordWords = 8;
+};
+
+/// bbport diagnosis (BB_LOOP_COUNT=1): every shader counts the loop back edges each invocation takes,
+/// and an invocation that reaches Threshold records its program hash and stage once at the buffer
+/// device address (u32 count, then two-word records from +16). Nothing is limited. The shaders hold
+/// Placeholder (CompileSPV puts the session's address in), so they are cached as usual, in a shader
+/// cache folder of their own.
+struct LoopCount {
+    static constexpr u64 Placeholder = 0x5EC0E00000000000ull;
+    static inline u64 address = 0; ///< 0: off
+    static constexpr u32 Threshold = 1u << 16;
+    static constexpr u32 Slots = 1024;
+    static constexpr u32 RecordWords = 2;
 };
 
 /// bbport (from eFMann's shadPS4 Bloodborne fork, 2.1.0-pre.4): the temporal upscaler's jitter added

@@ -16,9 +16,6 @@
 // BB_LOW_LATENCY: 0 off (default), 1 on, 2 on with NVIDIA's boost (GPU clocks stay up),
 // m: markers only (the driver's timings for A/B, no sleep).
 // BB_REFLEX_LOG=1: about once a second, the id sequence of each stage, its gaps and repeats.
-// NVIDIA: the same markers and ids also go out as NVIDIA's PC Latency Stats ETW events through
-// bbport_dlss.dll's optional exports (PresentMon's MsPCLatency, the NVIDIA overlay's PC latency);
-// BB_PCLSTATS=0: not.
 #pragma once
 
 #include <string>
@@ -101,8 +98,15 @@ void GateYieldBegin();
 void GateYieldEnd();
 /// Even presents are on (the frame start paces and BB_EVEN_PRESENT is not 0).
 bool EvenPresents();
+/// The presenter, once: the device cannot hold paced frames on the GPU (no shader device clock,
+/// calibrated timestamps or 64-bit timestamps, or the calibration failed). Even presents are then
+/// off for the session, as with BB_EVEN_PRESENT=0 (the presenter thread's hold has no GPU-bound
+/// step-aside); `why` is logged.
+void EvenPresentsOff(const char* why);
 /// How the presenter holds paced frames (vk_present_release.h): 0 on its thread, 1 on the GPU in the
-/// game's queue, 2 on the release queue.
+/// game's queue, 2 on the release queue, 3 in the game's queue with the GPU idle until our thread
+/// releases them (host-timed; the gate and the GPU-bound check as for 1), 4 as 1 but submitted
+/// just before the target (short spin; the gate holds the next frame's work until then).
 void SetGpuHolds(int mode);
 /// Reflex: the release queue presents beside the game's queue (out of band, not its frames' work).
 void MarkOutOfBandPresentQueue(vk::Queue queue);

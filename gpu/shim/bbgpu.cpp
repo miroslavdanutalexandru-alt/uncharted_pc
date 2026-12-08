@@ -2,6 +2,7 @@
 // bbport: glue between the C loader and the vendored shadPS4 video core.
 #include "bbport_overlay.h"
 #include "bbport_thumbnail.h"
+#include "bbport_options.h"
 #include "bbport_settings.h"
 #include "bbport_copy.h"
 #ifndef _WIN32
@@ -35,6 +36,7 @@
 #include "common/logging/log.h"
 #include "common/rdtsc.h"
 #include "core/libraries/kernel/orbis_error.h"
+#include "core/libraries/videoout/game_frame.h"
 #include "core/libraries/libs.h"
 #include "core/memory.h"
 #include "core/signals.h"
@@ -267,9 +269,12 @@ static void StartProfileWriter() {
 void BbSamplerStart(); // bbport_sampler.cpp (BB_SAMPLE_THREADS)
 
 extern "C" void runtime_freeze_reason(unsigned reason, int on, const char* why); // runtime_thread.c
+extern "C" void runtime_output_flush(void); // src/probe.c: the console output written before an exit
+extern "C" void runtime_savedata_finish_for_exit(void); // runtime_savedata.c
 
 extern "C" int bbgpu_init(const BbGpuConfig* config) {
     BbSettings::Load();
+    BbOptions::Load();
     BbSamplerStart();
 #ifdef BB_PGO_GENERATE
     StartProfileWriter();
@@ -288,6 +293,7 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
         std::printf("Preparation only: done\n");
         std::fflush(stdout);
 #ifdef _WIN32
+        runtime_output_flush();
         TerminateProcess(GetCurrentProcess(), 0);
 #endif
         std::_Exit(0);
@@ -337,15 +343,21 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
         // still to save the window is minimized, not hidden: its title (taskbar) says how many are left, and closing
         // it again ends the game at once (what is left is prepared at the next start).
         SDL_Window* sdl_window = window->GetSDLWindow();
-        if (Storage::DataBase::Instance().PendingWrites() == 0) {
+        const bool pending = Storage::DataBase::Instance().PendingWrites() != 0;
+        if (!pending) {
             SDL_HideWindow(sdl_window);
         } else {
             SDL_MinimizeWindow(sdl_window);
+        }
+        SDL_PumpEvents();
+        // A save the game is writing finishes first (at most 5 s, the game running again if it was frozen: the port's
+        // menu, the background; runtime_savedata.c), else the process ended with it half-written.
+        runtime_savedata_finish_for_exit();
+        if (pending) {
             // The game stops where it is while its shader files are saved (its sound and its writes with it), as on
             // the preparation page; the process ends after the wait.
             runtime_freeze_reason(4, 1, "saving shader files at the exit");
         }
-        SDL_PumpEvents();
         Vulkan::FlushPipelineCacheForExit([sdl_window](u32 left) {
             SDL_SetWindowTitle(sdl_window, ExitSavingTitle(left).c_str());
             bool closed_again = false;
@@ -361,6 +373,7 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
         // bbport: _Exit is ExitProcess on Windows, which still runs every DLL's detach code with
         // the other threads already gone: libsrt's (through FFmpeg) joined a thread through a
         // winpthread lock one of them held, and the process never ended (exit hang, lldb).
+        runtime_output_flush();
         TerminateProcess(GetCurrentProcess(), 0);
 #endif
         std::_Exit(0);
@@ -581,6 +594,14 @@ extern "C" int bbgpu_gyro_aim(void) {
     return BbSettings::Get().gyro_aim.load(std::memory_order_relaxed) ? 1 : 0;
 }
 
+extern "C" void bbgpu_save_failed_notice(const char* file, const char* why) {
+    BbOverlay::NotifySaveFailed(file ? file : "", why ? why : "");
+}
+
+extern "C" int bbgpu_overlay_captures_input(void) {
+    return BbOverlay::CapturesInput() ? 1 : 0;
+}
+
 extern "C" void bbgpu_overlay_key_configure(int slot, int kind, int code) {
     BbOverlay::ConfigureToggleKey(slot, kind, code);
 }
@@ -613,10 +634,16 @@ extern "C" void bbgpu_release_presents(void) {
     Vulkan::PresentRelease::ReleaseAllForExit();
 }
 
+extern "C" const char* bbgpu_game_frame_text(char* out, size_t size, int full) {
+    return Libraries::VideoOut::GameFrameText(out, size, full != 0);
+}
+
 extern "C" void bbgpu_prepare_exit(void) {
     // The menu's Quit (or a switch to another game of the collection): the window still shows the game; its title
     // says how many shader files are left (the window thread keeps pumping: closing it then minimizes it, and a
-    // second close ends the game at once).
+    // second close ends the game at once). The game stops where it is meanwhile, as when the window is closed (its
+    // sound, its input and its writes with it; runtime_quit let a save being written finish first).
+    runtime_freeze_reason(4, 1, "saving shader files at the exit");
     Vulkan::FlushPipelineCacheForExit([](u32 left) {
         if (g_window) {
             SDL_SetWindowTitle(g_window->GetSDLWindow(), ExitSavingTitle(left).c_str());

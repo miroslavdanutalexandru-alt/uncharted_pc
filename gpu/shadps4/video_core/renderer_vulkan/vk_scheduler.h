@@ -27,6 +27,7 @@
 #include "common/unique_function.h"
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_primitive.h"
+#include "video_core/renderer_vulkan/vk_gpu_timer.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
@@ -781,6 +782,8 @@ public:
     /// work changes to `label`; GPU time is reported per label.
     void MarkSegment(u32 label);
     [[nodiscard]] bool SegmentsEnabled() const;
+    /// BB_GPU_BUSY: the label of the open segment.
+    [[nodiscard]] u32 SegmentLabel() const;
 
     /// Records `func(vk::CommandBuffer)` in order with other commands. The closure must own
     /// everything it uses (capture by value): it may run later on the recording thread.
@@ -990,6 +993,14 @@ public:
 
     static std::mutex submit_mutex;
 
+    /// bbport: vkDeviceWaitIdle with every queue externally synchronized, as Vulkan requires:
+    /// the submit lock (GPU command thread, presenter) and each queue's own lock (the recording
+    /// thread submits with BB_ASYNC_SUBMIT under the graphics queue lock only; the release and
+    /// side queues have theirs). Without them a window resize or Alt+Enter waited while the
+    /// recording thread submitted on the graphics queue: the device was lost in game work right
+    /// after. The caller must hold none of these locks.
+    static vk::Result WaitDeviceIdle(vk::Device device);
+
 private:
     /// `invalidate_dynamic` false on the recording thread (the dynamic state is the caller's).
     void AllocateWorkerCommandBuffers(bool invalidate_dynamic = true);
@@ -1045,6 +1056,7 @@ private:
     const Instance& instance;
     Semaphore work_semaphore;
     CommandPool command_pool;
+    GpuTimer gpu_timer; ///< bbport: the command buffers' GPU time for the performance display
     DynamicState dynamic_state;
     SubmitFunc on_submit{};
     vk::CommandBuffer current_cmdbuf;

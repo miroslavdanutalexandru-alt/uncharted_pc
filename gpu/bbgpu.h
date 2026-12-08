@@ -2,6 +2,7 @@
  * GnmDriver, VideoOut and kernel event queues, adapted to the native loader. */
 #ifndef BBGPU_H
 #define BBGPU_H
+#include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -70,6 +71,10 @@ void bbgpu_game_frame_start(uint64_t frame, uint64_t kicked);
 /* Right after bbgpu_game_frame_start: ns from now to that frame's present target (0: none; even presents), for the
  * paced frame clock. */
 int64_t bbgpu_present_lead_ns(void);
+/* The game frame for a report line (core/libraries/videoout/game_frame.h): "game frame N" or, full, "game frame N
+ * started, S submitted, P presented" ("game frame unknown" without the number). Writes into out, returns it. Only
+ * loads; safe in the fault handler. */
+const char *bbgpu_game_frame_text(char *out, size_t size, int full);
 /* The shader cache's last writes, before the process ends without destructors (runtime_quit). */
 void bbgpu_prepare_exit(void);
 /* Right before the process ends itself (TerminateProcess: runtime_quit, a fault, a restart, the window's close):
@@ -81,6 +86,8 @@ void bbgpu_release_presents(void);
  * bound keys), 1 a PlayStation controller (the game's own buttons), 2 an Xbox or other controller
  * (Xbox buttons). */
 void bbgpu_prompts_controller(int device);
+/* 1 while a "stick left and right" prompt (U1's statue puzzle) was drawn in the last ms milliseconds. */
+int bbgpu_stick_side_recent(int ms);
 /* Mouse controls: look=1 captures the cursor while the game window has the focus (relative
  * mode). sample returns the motion (pixels) and wheel steps since the last call and the held
  * buttons (1 left, 2 right, 4 middle, 8 X1, 16 X2); 1 while the cursor is captured. */
@@ -133,17 +140,36 @@ void bbgpu_trophy_notify(int grade, const char *game, const char *name, const vo
 int bbgpu_mouse_take_look(float *dx, float *dy);
 /* The game window is in front (Windows; 1 without a window): the controller is read only then. */
 int bbgpu_window_foreground(void);
+/* The controller is also read while another window is in front (the launcher's and the in-game menu's "Keep the
+ * controller working in the background", BB_PAD_BACKGROUND=1 at start; bbport_live.h). */
+int bbgpu_pad_background(void);
+/* The game gets a local player name instead of 'signed out' (the launcher's and the in-game menu's "Skip the friends'
+ * stats notice", BB_OFFLINE_NPID=1 at start; bbport_live.h). */
+int bbgpu_offline_npid(void);
 /* The mouse in the game menus (src/runtime_menumouse.c, by antikmewzik): open=1 while a menu is on screen (the cursor is
  * given back and shown, mouse look's capture waits); the cursor's look: 0 the arrow, 1 over something that answers a
  * click (the hand), 2 the left button held. */
 void bbgpu_menu_cursor(int open);
 void bbgpu_set_cursor(int state);
-/* 1 when the last frame filled the window (a widened gameplay frame: its 16:9 layout stretched), 0 when shown at 16:9. */
-int bbgpu_frame_fills_window(void);
+/* How the frame last presented sits in the picture: 0 shown at 16:9 in the middle; 1 filling it (a widened gameplay
+ * frame, its UI squeezed back to 16:9 by runtime_ultrawide_scale); 2 filling it with its 16:9 layout stretched (Always
+ * fill's menus). For 1 and 2 the position (x, y) and size (w, h) in the picture (after bbgpu_window_to_picture) become
+ * those in the filling frame, which is letterboxed in a picture of another shape than the start's. */
+int bbgpu_frame_fills_window(float *x, float *y, int *w, int *h);
+/* The menu mouse: a cursor position (x, y) in the window's coordinates and the window's size (w, h) become the position
+ * in the game's picture and the picture's size. Unchanged when the picture is the whole window; a fullscreen picture
+ * below the screen's size (BB_FULLSCREEN_RES) is shown scaled with bars where its shape differs. */
+void bbgpu_window_to_picture(float *x, float *y, int *w, int *h);
 /* 1 while the Enter of an Alt+Enter (window <-> fullscreen) is still held: the game must not see it. */
 int bbgpu_window_enter_swallowed(void);
 /* The mouse movement over the last window_s seconds, in pixels per second, from the event times (paced cameras). */
 void bbgpu_mouse_rate(double window_s, float *rate_x, float *rate_y);
+/* In-game trophy notice (the overlay draws it for a few seconds, one at a time): grade 1 platinum,
+ * 2 gold, 3 silver, 4 bronze; png is the trophy's icon (a PNG file) or empty. */
+void bbgpu_trophy_notify(int grade, const char *game, const char *name, const void *png, uint64_t png_size);
+/* A save the game wrote did not reach the disk (runtime_file.c, once a session): a notice like the trophy's, with the
+ * file (a guest path) and the reason. */
+void bbgpu_save_failed_notice(const char *file, const char *why);
 /* The player is aiming (called while the aiming camera runs): BB_DOF=aim leaves out the game's
  * depth of field until shortly after the last call. */
 void bbgpu_note_aiming(void);

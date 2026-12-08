@@ -346,6 +346,8 @@ def link(game, out, module_names=DEFAULT_MODULES, exe='eboot.bin'):
         for relocation in relocs:
             f.write(struct.pack('<QQqq', *relocation))
         f.write(image)
+        f.flush()
+        os.fsync(f.fileno())
     report = dict(modules=[{k: (hex(v) if k in ('base', 'init', 'tls_address') else v) for k, v in t.items()} for t in table],
                   bindings=len(bindings), imports=len(names), fs_loads_patched=fs_patched,
                   main_tls=dict(zip(('vaddr', 'filesz', 'memsz', 'align'), main_tls_values)),

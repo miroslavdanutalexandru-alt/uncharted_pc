@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "bbport_toggles.h"
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +21,8 @@
 #include "video_core/texture_cache/image.h"
 
 #include <vk_mem_alloc.h>
+
+extern "C" void runtime_output_flush(void); // probe.c: console output written before the process ends
 
 namespace VideoCore {
 
@@ -228,8 +231,21 @@ UniqueImage::ReuseScope::~ReuseScope() {
 }
 
 void UniqueImage::Recycle() {
+    // fix/upload-wait: a big depth image replaced by a copy of it (ResolveDepthOverlap) leaves its
+    // memory as a spare for the next big depth image (the GPU is done with it here).
+    if (image && allocation && aliasable && size_bytes > MaxRecycledBytes / 2) {
+        const MemoryHandoff memory{allocator, allocation, size_bytes};
+        ForgetImageAddress(static_cast<VkImage>(image));
+        vmaDestroyImage(allocator, image, VK_NULL_HANDLE);
+        Vulkan::Vram::image_count.fetch_sub(1, std::memory_order_relaxed);
+        image = vk::Image{};
+        allocation = {};
+        size_bytes = 0;
+        ParkSpare(memory, true);
+        return;
+    }
     // Nothing is kept while an allocation is over the VRAM budget (Vram::urgent).
-    if (!image || image_ci.pNext || size_bytes > MaxRecycledBytes / 2 || !RecyclingEnabled() ||
+    if (!image || !allocation || image_ci.pNext || size_bytes > MaxRecycledBytes / 2 || !RecyclingEnabled() ||
         Vulkan::Vram::urgent.load(std::memory_order_relaxed) ||
         memory_pressure.load(std::memory_order_relaxed)) {
         Destroy();
@@ -310,9 +326,214 @@ static VmaPool ImagePool(VmaAllocator allocator, const VkImageCreateInfo& image_
     return pool;
 }
 
+namespace {
+thread_local std::optional<UniqueImage::MemoryHandoff>* adopt_handoff = nullptr;
+
+/// fix/upload-wait: depth images of 16 MiB or more get memory another image can be bound to later
+/// (VMA's CAN_ALIAS: a dedicated allocation without the dedicated-image info, which would tie the
+/// memory to this one image). BB_DEPTH_MEMORY_HANDOFF=0: off (memory of their own, as before).
+/// fix/4gall-review: small cards only (Vram::SmallCard): it saves memory near a small card's
+/// budget, while bigger cards keep the dedicated allocations the driver prefers for depth
+/// targets, exactly as before.
+bool HandoffEnabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_DEPTH_MEMORY_HANDOFF");
+        return !(env && env[0] == '0');
+    }();
+    return on && Vulkan::Vram::SmallCard();
+}
+constexpr vk::DeviceSize MinHandoffBytes = 16ull << 20;
+} // namespace
+
+UniqueImage::AdoptScope::AdoptScope(std::optional<MemoryHandoff>* handoff)
+    : previous{adopt_handoff} {
+    adopt_handoff = handoff;
+}
+
+UniqueImage::AdoptScope::~AdoptScope() {
+    adopt_handoff = previous;
+}
+
+std::optional<UniqueImage::MemoryHandoff> UniqueImage::DetachMemory() {
+    if (!image || !allocation || !aliasable) {
+        return std::nullopt;
+    }
+    MemoryHandoff handoff{allocator, allocation, size_bytes};
+    allocation = VK_NULL_HANDLE;
+    Vulkan::Vram::image_bytes.fetch_sub(size_bytes, std::memory_order_relaxed);
+    size_bytes = 0;
+    return handoff;
+}
+
+namespace {
+/// fix/upload-wait: memory of replaced depth images that no new image took at once (the GPU is done
+/// with it), kept a short while for the next big depth image: U2 grows a shadow array a few layers
+/// at a time (ResolveDepthOverlap copies into a new image) and the next size switch then found no
+/// memory to take. At most two, 256 MiB in all, 15 s each; none kept while an allocation is over
+/// the budget, and all go when the collector is under pressure (UniqueImage::DropSpares).
+struct SpareMemory {
+    UniqueImage::MemoryHandoff memory;
+    std::chrono::steady_clock::time_point parked;
+};
+constexpr std::size_t MaxSpares = 2;
+constexpr vk::DeviceSize MaxSpareBytes = 256ull << 20;
+constexpr auto SpareLifetime = std::chrono::seconds(15);
+std::mutex spare_mutex;
+std::vector<SpareMemory> spares; ///< oldest first; counted in Vram::image_bytes
+
+void FreeSpare(const SpareMemory& spare) {
+    vmaFreeMemory(spare.memory.allocator, spare.memory.allocation);
+    Vulkan::Vram::image_bytes.fetch_sub(spare.memory.size, std::memory_order_relaxed);
+}
+
+/// Removes the spares past their time (all with everything); the caller frees them unlocked.
+void TakeExpiredSpares(std::vector<SpareMemory>& out, bool everything) {
+    const auto now = std::chrono::steady_clock::now();
+    std::erase_if(spares, [&](const SpareMemory& spare) {
+        if (everything || now - spare.parked > SpareLifetime) {
+            out.push_back(spare);
+            return true;
+        }
+        return false;
+    });
+}
+
+/// Whether an image with these requirements may be bound to this memory.
+bool Fits(VmaAllocator allocator, VmaAllocation allocation, const vk::MemoryRequirements& req) {
+    VmaAllocationInfo info{};
+    vmaGetAllocationInfo(allocator, allocation, &info);
+    return req.size <= info.size && (req.memoryTypeBits & (1u << info.memoryType)) &&
+           (!req.alignment || info.offset % req.alignment == 0);
+}
+} // namespace
+
+void UniqueImage::ParkSpare(const MemoryHandoff& memory, bool counted) {
+    if (!counted) {
+        Vulkan::Vram::image_bytes.fetch_add(memory.size, std::memory_order_relaxed);
+    }
+    std::vector<SpareMemory> dropped;
+    {
+        std::scoped_lock lk{spare_mutex};
+        if (!HandoffEnabled() || Vulkan::Vram::urgent.load(std::memory_order_relaxed) ||
+            memory.size > MaxSpareBytes) {
+            dropped.push_back({memory, {}});
+        } else {
+            spares.push_back({memory, std::chrono::steady_clock::now()});
+            vk::DeviceSize bytes = 0;
+            for (const auto& spare : spares) {
+                bytes += spare.memory.size;
+            }
+            while (spares.size() > MaxSpares || bytes > MaxSpareBytes) {
+                bytes -= spares.front().memory.size;
+                dropped.push_back(spares.front());
+                spares.erase(spares.begin());
+            }
+        }
+    }
+    for (const auto& spare : dropped) {
+        FreeSpare(spare);
+    }
+}
+
+void UniqueImage::DropSpares(bool everything) {
+    std::vector<SpareMemory> dropped;
+    {
+        std::scoped_lock lk{spare_mutex};
+        TakeExpiredSpares(dropped, everything);
+    }
+    for (const auto& spare : dropped) {
+        FreeSpare(spare);
+    }
+}
+
+u64 UniqueImage::SpareBytes() {
+    std::scoped_lock lk{spare_mutex};
+    u64 bytes = 0;
+    for (const auto& spare : spares) {
+        bytes += spare.memory.size;
+    }
+    return bytes;
+}
+
+bool UniqueImage::TryAdopt(const vk::ImageCreateInfo& image_ci) {
+    // The memory of the image this one replaces (AdoptScope), else a spare, for the images that
+    // would get memory made to be aliased themselves (big depth images).
+    if (!device || image_ci.pNext || !HandoffEnabled() ||
+        !(image_ci.usage & vk::ImageUsageFlagBits::eDepthStencilAttachment)) {
+        return false;
+    }
+    const vk::DeviceImageMemoryRequirements query{.pCreateInfo = &image_ci};
+    const auto chain = device.getImageMemoryRequirements<vk::MemoryRequirements2,
+                                                         vk::MemoryDedicatedRequirements>(query);
+    const auto& req = chain.get<vk::MemoryRequirements2>().memoryRequirements;
+    if (chain.get<vk::MemoryDedicatedRequirements>().requiresDedicatedAllocation ||
+        req.size < MinHandoffBytes) {
+        return false;
+    }
+    std::optional<MemoryHandoff> memory;
+    bool counted = false; // a spare is still counted in Vram::image_bytes, a handoff is not
+    if (adopt_handoff && *adopt_handoff && (*adopt_handoff)->allocator == allocator &&
+        Fits(allocator, (*adopt_handoff)->allocation, req)) {
+        memory = **adopt_handoff;
+        adopt_handoff->reset();
+    } else {
+        std::vector<SpareMemory> expired;
+        {
+            std::scoped_lock lk{spare_mutex};
+            TakeExpiredSpares(expired, false);
+            // The smallest that fits.
+            auto best = spares.end();
+            for (auto it = spares.begin(); it != spares.end(); ++it) {
+                if (it->memory.allocator == allocator &&
+                    Fits(allocator, it->memory.allocation, req) &&
+                    (best == spares.end() || it->memory.size < best->memory.size)) {
+                    best = it;
+                }
+            }
+            if (best != spares.end()) {
+                memory = best->memory;
+                counted = true;
+                spares.erase(best);
+            }
+        }
+        for (const auto& spare : expired) {
+            FreeSpare(spare);
+        }
+    }
+    if (!memory) {
+        return false;
+    }
+    VkImage unsafe_image{};
+    const VkImageCreateInfo image_ci_unsafe = static_cast<VkImageCreateInfo>(image_ci);
+    if (vmaCreateAliasingImage(allocator, memory->allocation, &image_ci_unsafe, &unsafe_image) !=
+        VK_SUCCESS) {
+        // Not taken: back where it came from.
+        if (counted) {
+            ParkSpare(*memory, true);
+        } else {
+            *adopt_handoff = memory;
+        }
+        return false;
+    }
+    image = vk::Image{unsafe_image};
+    allocation = memory->allocation;
+    size_bytes = memory->size;
+    aliasable = true;
+    adopted = true;
+    NoteImageAddress(device, allocator, allocation, unsafe_image, size_bytes, image_ci);
+    if (!counted) {
+        Vulkan::Vram::image_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
+    }
+    Vulkan::Vram::image_count.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     this->image_ci = image_ci;
     ASSERT(!image);
+    if (TryAdopt(image_ci)) {
+        return;
+    }
     if (reuse_scopes && !image_ci.pNext && RecyclingEnabled()) {
         std::scoped_lock lk{recycled_mutex};
         for (auto it = recycled_images.rbegin(); it != recycled_images.rend(); ++it) {
@@ -326,8 +547,16 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
             }
         }
     }
+    // fix/upload-wait: big depth images can hand their memory to the image replacing them.
+    aliasable = false;
+    if (HandoffEnabled() && device && !image_ci.pNext &&
+        (image_ci.usage & vk::ImageUsageFlagBits::eDepthStencilAttachment)) {
+        const vk::DeviceImageMemoryRequirements query{.pCreateInfo = &image_ci};
+        aliasable = device.getImageMemoryRequirements(query).memoryRequirements.size >= MinHandoffBytes;
+    }
     const VmaAllocationCreateInfo alloc_ci = {
-        .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
+        .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT |
+                 (aliasable ? VMA_ALLOCATION_CREATE_CAN_ALIAS_BIT : 0u),
         .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
         .requiredFlags = 0,
         .preferredFlags = 0,
@@ -357,9 +586,9 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
         }
     }
     if (result != VK_SUCCESS && !Vulkan::Vram::Legacy()) {
-        // bbport: over the driver's budget. Evicting from here is not safe (the caller holds the
-        // texture cache and may be walking it): ask the collector to be aggressive at the next
-        // submission and let the driver place the image outside the budget (it pages other
+        // bbport: over the driver's budget. Evicting from here is not safe in general (the caller
+        // may hold the texture cache and be walking it): ask the collector to be aggressive at the
+        // next submission and let the driver place the image outside the budget (it pages other
         // memory out; on a card that really has no room this still fails).
         Vulkan::Vram::failed_allocs.fetch_add(1, std::memory_order_relaxed);
         Vulkan::Vram::urgent.store(true, std::memory_order_relaxed);
@@ -371,6 +600,68 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
             if (result == VK_SUCCESS) {
                 Vulkan::Vram::recovered_allocs.fetch_add(1, std::memory_order_relaxed);
             }
+        }
+    }
+    if (result != VK_SUCCESS && !Vulkan::Vram::Legacy()) {
+        // fix/review-vram: the card has no room even over the budget (issue #42: an assertion and
+        // the game stopped). Where the texture cache can (Vram::reclaimer: inside FindImage) it
+        // evicts images this request does not use and waits for the GPU, so their memory is gone,
+        // and the allocation is tried again, asking for more each round. Then system memory (slow,
+        // but the image works until the collector makes room). Only then the port gives up.
+        u64 need = estimate;
+        if (!need && device) {
+            const vk::DeviceImageMemoryRequirements req{.pCreateInfo = &image_ci};
+            need = device.getImageMemoryRequirements(req).memoryRequirements.size;
+        }
+        u64 freed_total = 0;
+        for (u32 round = 0; result != VK_SUCCESS && round < 3 && Vulkan::Vram::reclaimer; ++round) {
+            const u64 freed = Vulkan::Vram::reclaimer->Reclaim(std::max<u64>(need, 64ull << 20) << round);
+            if (freed == 0) {
+                break;
+            }
+            freed_total += freed;
+            result = vmaCreateImage(allocator, &image_ci_unsafe, &alloc_ci, &unsafe_image, &allocation,
+                                    &alloc_info);
+            if (result != VK_SUCCESS && (!Vulkan::Vram::Strict() || Vulkan::Vram::Allows(estimate))) {
+                VmaAllocationCreateInfo relaxed = alloc_ci;
+                relaxed.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+                result = vmaCreateImage(allocator, &image_ci_unsafe, &relaxed, &unsafe_image,
+                                        &allocation, &alloc_info);
+            }
+            if (result == VK_SUCCESS) {
+                Vulkan::Vram::recovered_allocs.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        const char* outcome = "made in video memory after that";
+        if (result != VK_SUCCESS) {
+            outcome = "made in system memory (slow until evicted)";
+            VmaAllocationCreateInfo host = alloc_ci;
+            host.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+            host.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+            result = vmaCreateImage(allocator, &image_ci_unsafe, &host, &unsafe_image, &allocation,
+                                    &alloc_info);
+            if (result == VK_SUCCESS) {
+                Vulkan::Vram::host_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        static std::atomic<u32> reported{0};
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 8 || result != VK_SUCCESS) {
+            std::printf("Textures: an image of %llu MiB (%ux%ux%u, %u layers, %u levels, %s) found no "
+                        "video memory even over the budget; %llu MiB evicted at once for it; %s\n",
+                        static_cast<unsigned long long>(need >> 20), image_ci.extent.width,
+                        image_ci.extent.height, image_ci.extent.depth, image_ci.arrayLayers,
+                        image_ci.mipLevels, vk::to_string(image_ci.format).c_str(),
+                        static_cast<unsigned long long>(freed_total >> 20),
+                        result == VK_SUCCESS ? outcome : "no memory for it anywhere");
+        }
+        if (result != VK_SUCCESS) {
+            // A clean stop that says what ran out, not an assertion.
+            std::printf("STOP: out of video and system memory for an image (%s) after evicting what "
+                        "could go; lower the render size or texture settings\n",
+                        vk::to_string(vk::Result{result}).c_str());
+            std::fflush(stdout);
+            runtime_output_flush();
+            std::_Exit(23);
         }
     }
     ASSERT_MSG(result == VK_SUCCESS, "Failed allocating image with error {}",
@@ -390,6 +681,9 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     if (info.pixel_format == vk::Format::eUndefined) {
         return;
     }
+    // feature/low-vram: the always-kept create counters (Vram::creates, the "VRAM:" line).
+    const Vulkan::Vram::EventTimer create_timer{Vulkan::Vram::creates, Vulkan::Vram::create_ns,
+                                                Vulkan::Vram::create_max_ns};
 
     image_uid = global_image_uid.Next();
     mip_hashes.resize(info.resources.levels);
@@ -443,6 +737,26 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
         LOG_ERROR(Render_Vulkan, "image format {} type {} is not supported (flags {}, usage {})",
                   vk::to_string(supported_format), vk::to_string(format_info.type),
                   vk::to_string(format_info.flags), vk::to_string(format_info.usage));
+    }
+    // fix/review-vram (issue #42): an image past what the GPU can make for this format (a garbage
+    // descriptor or register: thousands of layers) is invalid to create; drivers answer with
+    // VK_ERROR_OUT_OF_DEVICE_MEMORY or worse. Texture descriptors are checked before they get here
+    // (Rasterizer::ImageInPlausibleMemory); this is the last line for the other paths.
+    if (image_format_properties.result == vk::Result::eSuccess) {
+        const auto& limits = image_format_properties.value.imageFormatProperties;
+        if (info.size.width > limits.maxExtent.width || info.size.height > limits.maxExtent.height ||
+            info.size.depth > limits.maxExtent.depth ||
+            u32(info.resources.layers) > limits.maxArrayLayers) {
+            std::printf("STOP: the game asked for an image the GPU cannot make: %ux%ux%u, %u layers, "
+                        "%s at %#llx (the GPU's limit for it: %ux%ux%u, %u layers)\n",
+                        info.size.width, info.size.height, info.size.depth, u32(info.resources.layers),
+                        vk::to_string(supported_format).c_str(),
+                        static_cast<unsigned long long>(info.guest_address), limits.maxExtent.width,
+                        limits.maxExtent.height, limits.maxExtent.depth, limits.maxArrayLayers);
+            std::fflush(stdout);
+            runtime_output_flush();
+            std::_Exit(23);
+        }
     }
     supported_samples = image_format_properties.result == vk::Result::eSuccess
                             ? image_format_properties.value.imageFormatProperties.sampleCounts
@@ -517,7 +831,19 @@ ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_sam
         const auto view_id = backing->image_view_ids[backing->last_view];
         return (*slot_image_views)[view_id];
     }
-    const auto view_id = slot_image_views->insert(runtime->GetInstance(), view_info, *this);
+    // fix/mip-evict: a low backing holds the image's levels base_level.. as its levels 0..: the
+    // view asks for the same levels, the dropped ones read from the highest kept level (the
+    // requested view info stays the key).
+    ImageViewInfo mapped = view_info;
+    if (const u32 drop = backing->base_level; drop != 0) {
+        auto& range = mapped.range;
+        const u32 end = std::max(range.base.level + range.extent.levels, drop + 1) - drop;
+        range.base.level = range.base.level > drop ? range.base.level - drop : 0;
+        range.base.level = std::min(range.base.level, end - 1);
+        range.extent.levels = end - range.base.level;
+        mapped.min_lod = mapped.min_lod > drop * 256 ? mapped.min_lod - drop * 256 : 0;
+    }
+    const auto view_id = slot_image_views->insert(runtime->GetInstance(), mapped, *this);
     backing->image_view_infos.emplace_back(view_info);
     backing->image_view_ids.emplace_back(view_id);
     BbStats::views_created.fetch_add(1, std::memory_order_relaxed);
@@ -532,6 +858,11 @@ ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_sam
 void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,
                         vk::PipelineStageFlags2 dst_stage,
                         std::optional<SubresourceRange> subres_range) {
+    // fix/mip-evict: a low backing's levels are not the image's: it is always moved as a whole
+    // (only sampled reads use it).
+    if (backing->base_level != 0) {
+        subres_range.reset();
+    }
     auto& last_state = backing->state;
     auto& subresource_states = backing->subresource_states;
 

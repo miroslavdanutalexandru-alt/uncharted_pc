@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "gpu/shim/bbport_sizes.h"
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -27,6 +28,9 @@ int runtime_ultrawide_fill;
 /* The horizontal factor k (<= 1): the UI drawn over a widened frame is squeezed by it back to
  * its 16:9 layout (the pipeline cache's ultrawide UI vertex shaders). */
 float runtime_ultrawide_scale = 1.0f;
+/* The output's shape the view was widened for (0: not widened): the presenter makes and shows frames that fill the
+ * window at it (an output of another shape: letterboxed, not stretched). */
+float runtime_ultrawide_aspect;
 /* Set when BB_RENDER_RES patched the display mode: the presenter shows frames that do not fill
  * the window at 16:9 (the game's layout stretched over the larger buffer). */
 int runtime_render_resolution;
@@ -42,15 +46,38 @@ static float *volatile switch_constants;
 /* Gameplay frames get the widened view, others (menus, title screens, loading) the game's own:
  * called by the presenter for each frame it prepares. The game builds its camera a frame or
  * two ahead, so a switch shows up that much later. */
+static int selected = -1; /* the constants the block holds: 1 widened, 0 the game's own, -1 to be written */
 void runtime_ultrawide_select(int wide) {
     float *constants = switch_constants;
-    static int current = -1;
-    if (!constants || wide == current) return;
-    current = wide;
+    if (!constants || wide == selected) return;
+    selected = wide;
     for (int i = 0; i < 4; ++i) {
         float value = wide ? wide_constants[i] : narrow_constants[i];
         __atomic_store(&constants[i], &value, __ATOMIC_RELAXED);
     }
+}
+
+/* The field of view while the game runs (the in-game menu, gpu/shim/bbport_live.h). The zoom's factors are two of
+ * the widened constants: kz / fov and fov / kz (kz: the Hor+ factor of the zoom, fixed by the window's shape). */
+static float zoom_factor = 1.0f;
+static unsigned fov_percent = 100;
+static void set_fov_constants(unsigned percent) {
+    const float fov = (float)percent / 100.0f;
+    fov_percent = percent;
+    wide_constants[2] = zoom_factor / fov;
+    wide_constants[3] = fov / zoom_factor;
+}
+/* The camera's reads go through the stubs and their constants are in the block the presenter rewrites: a new field
+ * of view can be taken over. */
+int runtime_fov_live(void) { return switch_constants != NULL; }
+/* At the renderer's frame boundary, before runtime_ultrawide_select (the same thread): the field of view the
+ * following frames are built with, 60 to 150 percent. The block is written again by the select that follows, each
+ * constant as one aligned store (the game builds its cameras a frame or two ahead, on its own threads: a camera
+ * built during the change may take the zoom and its inverse from either side of it, for that one build). */
+void runtime_fov_take(unsigned percent) {
+    if (percent == fov_percent || percent < 60 || percent > 150 || !switch_constants) return;
+    set_fov_constants(percent);
+    selected = -1;
 }
 
 /* A writable page within 2 GiB of the code (rel32 from the stubs): from the pool reserved near the
@@ -58,7 +85,12 @@ void runtime_ultrawide_select(int wide) {
 void *runtime_near_image_alloc(size_t size); /* runtime_memory.c */
 /* The scene at its own size (runtime_scenesize.c, BB_SCENE_OWN_SIZE=1). */
 int runtime_scenesize_pair2(unsigned *width, unsigned *height);
+extern int runtime_scene_own_size; /* runtime_scenesize.c: the scene at its own size was set up */
 void runtime_scenesize_patch(uint8_t *code, uint64_t size);
+/* Sun shadows "High" (runtime_sunshadow.c): the memory its larger depth array needs from the render
+ * target heap 0x85 (0: off), and whether the heap sizing below included it. */
+uint64_t runtime_sunshadow_extra(const uint8_t *code, uint64_t size);
+void runtime_sunshadow_heap(int grown);
 static float *alloc_near(uint8_t *code, uint64_t size) {
     (void)code;
     (void)size;
@@ -171,8 +203,9 @@ static int parse_size(const char *s, unsigned *w, unsigned *h) {
     return 1;
 }
 
-/* The output size the frame is shown at: BB_ULTRAWIDE=WxH, else the screen in fullscreen, else
- * the window (BB_WINDOW_SIZE, as the launcher sets them). */
+/* The output size the frame is shown at: BB_ULTRAWIDE=WxH, else in fullscreen the screen (the fullscreen output size
+ * BB_FULLSCREEN_RES when one below the desktop's is chosen: gpu/shim/bbport_sizes.h), else the window
+ * (BB_WINDOW_SIZE, as the launcher sets them). */
 static int output_size(unsigned *w, unsigned *h) {
     const char *mode = getenv("BB_ULTRAWIDE");
     if (mode && parse_size(mode, w, h)) return 1;
@@ -183,8 +216,7 @@ static int output_size(unsigned *w, unsigned *h) {
         memset(&dm, 0, sizeof(dm));
         dm.dmSize = sizeof(dm);
         if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm) && dm.dmPelsWidth && dm.dmPelsHeight) {
-            *w = dm.dmPelsWidth;
-            *h = dm.dmPelsHeight;
+            bb_fullscreen_size(dm.dmPelsWidth, dm.dmPelsHeight, w, h);
             return 1;
         }
 #endif
@@ -319,6 +351,58 @@ static uint8_t *emit_u1_camera_guard(uint8_t *c, uint8_t *back, uint8_t base,
     return c; /* mirrored, non-cube unknown, or non-square camera: apply the usual multiplier */
 }
 
+/* U2 and U3 build their cameras like U1 (rendercamera.cpp, F = 0x250 in all their releases):
+ * the ordinary constructor, its inlined copies (the spot lights' shadow cameras: inverse aspect 1,
+ * zoom 1 / tan of half the cone) and the cube faces make right-handed bases, the reflection
+ * constructor mirrors all three vectors. So the same classification keeps their flashlights and
+ * other spot lights at the game's projection and still widens the reflections. Their 1.02 builds
+ * have only 6-9 KB of code padding (U2: 36 reads), too little for the U1 guard in every stub, so
+ * the classification is emitted once (emit_shared_camera_guard: the U1 guard on rax, which holds
+ * the camera, returning eax = 0 keep, 1 widen) and each stub calls it (emit_camera_guard_call). */
+static uint8_t *emit_shared_camera_guard(uint8_t *c, uint32_t field, uint32_t lo_bits, uint32_t hi_bits) {
+    /* The guard jumps to its keep label (after the widen return) on a kept camera: its address
+     * comes from the guard's length, which does not depend on the target. */
+    uint8_t trial[0x200];
+    const uint64_t length = (uint64_t)(emit_u1_camera_guard(trial, trial, 0, field, lo_bits, hi_bits) - trial);
+    uint8_t *keep = c + length + 6;
+    c = emit_u1_camera_guard(c, keep, 0, field, lo_bits, hi_bits);
+    const uint8_t tail[] = {0xb8, 1, 0, 0, 0, 0xc3, /* widen: mov eax,1; ret */
+                            0x31, 0xc0, 0xc3};     /* keep: xor eax,eax; ret */
+    memcpy(c, tail, sizeof(tail));
+    return c + sizeof(tail);
+}
+
+/* One stub's call of the shared check, after the original read: guest flags, rax and the 128-byte
+ * red zone are kept; a kept camera jumps back, a widened one falls through to the multiplier. */
+static uint8_t *emit_camera_guard_call(uint8_t *c, uint8_t *back, uint8_t base, const uint8_t *check) {
+    const uint8_t enter[] = {0x48, 0x8d, 0x64, 0x24, 0x80, /* lea rsp,[rsp-128] */
+                             0x9c, 0x50};                  /* pushfq; push rax */
+    memcpy(c, enter, sizeof(enter));
+    c += sizeof(enter);
+    if (base) { /* mov rax, base */
+        *c++ = base >= 8 ? 0x4c : 0x48;
+        *c++ = 0x89;
+        *c++ = (uint8_t)(0xc0 | ((base & 7) << 3));
+    }
+    *c++ = 0xe8; /* call check */
+    int32_t rel = (int32_t)(check - (c + 4));
+    memcpy(c, &rel, 4);
+    c += 4;
+    const uint8_t decide[] = {0x85, 0xc0, 0x58, /* test eax,eax; pop rax */
+                              0x75, 14};        /* jnz widen (over the 14-byte keep path) */
+    memcpy(c, decide, sizeof(decide));
+    c += sizeof(decide);
+    const uint8_t leave[] = {0x9d, 0x48, 0x8d, 0xa4, 0x24, 0x80, 0, 0, 0}; /* popfq; lea rsp,[rsp+128] */
+    memcpy(c, leave, sizeof(leave));
+    c += sizeof(leave);
+    *c++ = 0xe9; /* keep: jmp back */
+    rel = (int32_t)(back - (c + 4));
+    memcpy(c, &rel, 4);
+    c += 4;
+    memcpy(c, leave, sizeof(leave)); /* widen */
+    return c + sizeof(leave);
+}
+
 void runtime_patch_ultrawide(uint8_t *code, uint64_t size, uint64_t image_end) {
     const char *mode = getenv("BB_ULTRAWIDE");
     const int off = mode && mode[0] == '0' && mode[1] == 0;
@@ -335,8 +419,10 @@ void runtime_patch_ultrawide(uint8_t *code, uint64_t size, uint64_t image_end) {
          * the 16:9 one too; the taller view comes from k below) */
     }
     unsigned width = 1920, height = 1080;
+    /* Off, or no output size known: the 16:9 view. The camera's reads are routed through the stubs all the same,
+     * with constants of 1 where nothing is widened (x * 1.0f is x), so the field of view can change while the game
+     * runs (runtime_fov_take). */
     if (off || !output_size(&width, &height)) {
-        if (c == 1.0f) return;
         width = 1920;
         height = 1080;
     }
@@ -348,8 +434,7 @@ void runtime_patch_ultrawide(uint8_t *code, uint64_t size, uint64_t image_end) {
     /* Narrower than 16:9 (16:10, 4:3): Vert+, the horizontal view stays the 16:9 one and the vertical one grows: the inverse aspect is
      * scaled by (16/9) / aspect (> 1) and the zoom not; gameplay frames fill the window, their UI is squeezed back to 16:9 vertically. */
     const int narrow = aspect < 16.0f / 9.0f - 0.01f;
-    if (!wide && !narrow && fov_pct == 100 && c == 1.0f) return;
-    const float k = wide || narrow ? (16.0f / 9.0f) / aspect : 1.0f, fov = fov_pct / 100.0f;
+    const float k = wide || narrow ? (16.0f / 9.0f) / aspect : 1.0f;
     const float kz = wide ? k : 1.0f;   /* the zoom's factor: Hor+ widens the horizontal view, Vert+ keeps it */
 
     uint64_t persp[MAX_ANCHORS], ortho[MAX_ANCHORS];
@@ -432,11 +517,19 @@ void runtime_patch_ultrawide(uint8_t *code, uint64_t size, uint64_t image_end) {
     /* run.py sets the current executable again after each collection game switch. U1's
      * flashlight uses a square camera whose zoom is not 1: widening it clips the beam's
      * falloff into a hard circle. Preserve square positive-handed U1 cameras, while its
-     * reflected cameras still widen. U2/U3 retain their original cube-face check. */
+     * reflected cameras still widen. U2/U3 make the same check in one shared routine after
+     * their stubs (their 1.02 padding is too small for it in every stub). */
     const char *exe = getenv("BB_EXE");
     const int u1_guard = exe && strcmp(exe, "eboot.bin") == 0;
-    const uint64_t stride = screen_only ? (u1_guard ? 0x1c0 : 0x58) : 0x40;
-    if (cave + 0x20 + (uint64_t)ns * stride + 0x80 > size) {
+    const int shared_guard = screen_only && !u1_guard;
+    const uint64_t stride = screen_only ? (u1_guard ? 0x1c0 : 0x50) : 0x40;
+    uint64_t shared_size = 0;
+    if (shared_guard) {
+        uint8_t trial[0x200];
+        shared_size = (uint64_t)(emit_shared_camera_guard(trial, field, 0, 0) - trial);
+    }
+    const uint64_t shared_at = cave + 0x20 + (uint64_t)ns * stride;
+    if (shared_at + shared_size + 0x80 > size) {
         printf("Ultrawide: no room at the end of the game code, not applied\n");
         return;
     }
@@ -451,6 +544,16 @@ void runtime_patch_ultrawide(uint8_t *code, uint64_t size, uint64_t image_end) {
             return;
         }
     }
+    if (shared_guard) {
+        /* Likewise the call of the shared check (r12 base: REX byte) with the original read, vmulss and jump. */
+        uint8_t trial[0x80];
+        const uint64_t used = (uint64_t)(emit_camera_guard_call(trial, trial, 12, trial) - trial);
+        if (used + 10 + 13 > stride) {
+            printf("Ultrawide: the camera check call (%llu bytes) does not fit its stub, not applied\n",
+                   (unsigned long long)used);
+            return;
+        }
+    }
     /* Constants: k, 1/k (after a division), k/fov, fov/k. They live in a writable block near the
      * code so the presenter can switch them per frame (runtime_ultrawide_select): menus, title
      * screens and loading get the game's own view (all 1), gameplay the widened one. Without such
@@ -459,8 +562,8 @@ void runtime_patch_ultrawide(uint8_t *code, uint64_t size, uint64_t image_end) {
     wide_constants[1] = 1.0f / (k * c);
     narrow_constants[0] = c;
     narrow_constants[1] = 1.0f / c;
-    wide_constants[2] = kz / fov;
-    wide_constants[3] = fov / kz;
+    zoom_factor = kz;
+    set_fov_constants(fov_pct);
     float *constants = alloc_near(code, size);
     if (constants) {
         for (int i = 0; i < 4; ++i) constants[i] = narrow_constants[i];
@@ -490,14 +593,16 @@ void runtime_patch_ultrawide(uint8_t *code, uint64_t size, uint64_t image_end) {
      * are both 1 within 0.5% (a 90 degree cube face) is left alone; every other camera is widened,
      * the screen's views and the reflections too: square reflection cameras (U3's pub mirror,
      * water) kept a 16:9 view while the widened screen sampled them, so the screen's ultrawide
-     * sides showed the reflection's clamped edge (bands, 2026-10-24). U1's handedness guard
-     * additionally preserves its non-90-degree flashlight without excluding reflected views.
-     * The check keeps the flags
+     * sides showed the reflection's clamped edge (bands, 2026-10-24). The handedness check
+     * (emit_u1_camera_guard; in each stub for U1, shared for U2/U3) additionally keeps the
+     * non-90-degree spot lights (flashlights: square, right-handed) without excluding the
+     * reflected views (mirrored). The check keeps the flags
      * (pushfq/popfq): some reads sit between a compare and its jump. */
     const float square_lo = 0.995f, square_hi = 1.005f;
     uint32_t lo_bits, hi_bits;
     memcpy(&lo_bits, &square_lo, 4);
     memcpy(&hi_bits, &square_hi, 4);
+    if (shared_guard) emit_shared_camera_guard(code + shared_at, field, lo_bits, hi_bits);
     for (int s = 0; s < ns; ++s) {
         if (s >= skip_first && s <= skip_last) continue;
         const uint64_t at = sites[s].at, stub = cave + 0x20 + (uint64_t)s * stride;
@@ -505,34 +610,10 @@ void runtime_patch_ultrawide(uint8_t *code, uint64_t size, uint64_t image_end) {
         uint8_t *c = code + stub;
         memcpy(c, code + at, len);
         c += len;
-        uint8_t *apply_jump[4] = {NULL, NULL, NULL, NULL};
-        if (screen_only && u1_guard) {
+        if (screen_only && u1_guard)
             c = emit_u1_camera_guard(c, code + at + len, base, field, lo_bits, hi_bits);
-        } else if (screen_only) {
-            *c++ = 0x9c; /* pushfq */
-            for (int b = 0; b < 4; ++b) {
-                /* cmp dword [base + F (+4 for the zoom)], imm32: below 0.995 (jb) or above 1.005
-                 * (ja) -> apply (positive floats order like their bits) */
-                const uint32_t disp = field + (b >= 2 ? 4u : 0u);
-                if (base >= 8) *c++ = 0x41;
-                *c++ = 0x81;
-                *c++ = (uint8_t)(0xb8 | (base & 7));
-                if ((base & 7) == 4) *c++ = 0x24; /* rsp/r12 base: SIB byte (US U2 reads via r12) */
-                memcpy(c, &disp, 4);
-                memcpy(c + 4, (b & 1) ? &hi_bits : &lo_bits, 4);
-                c += 8;
-                c[0] = (b & 1) ? 0x77 : 0x72;
-                apply_jump[b] = c + 1;
-                c += 2;
-            }
-            *c++ = 0x9d; /* a cube face: popfq; jmp back */
-            c[0] = 0xe9;
-            int32_t back = (int32_t)((int64_t)(at + len) - (int64_t)(c - code + 5));
-            memcpy(c + 1, &back, 4);
-            c += 5;
-            for (int b = 0; b < 4; ++b) *apply_jump[b] = (uint8_t)(c - (apply_jump[b] + 1));
-            *c++ = 0x9d; /* apply: popfq */
-        }
+        else if (shared_guard)
+            c = emit_camera_guard_call(c, code + at + len, base, code + shared_at);
         const float *constant =
             constants + ((uint32_t)sites[s].op.disp == field ? 0 : 2) + (sites[s].op.op == 0x5e ? 1 : 0);
         /* vmulss xmm(reg), xmm(reg), [rip + constant] */
@@ -553,6 +634,7 @@ void runtime_patch_ultrawide(uint8_t *code, uint64_t size, uint64_t image_end) {
         memcpy(site + 5, nops[len - 5], len - 5u);
     }
     runtime_ultrawide_fill = wide || narrow;
+    runtime_ultrawide_aspect = runtime_ultrawide_fill ? aspect : 0.0f;
     /* the UI squeeze: k on x (Hor+), or minus the vertical factor aspect / (16/9) (Vert+: y; emit_spirv_special.cpp) */
     runtime_ultrawide_scale = narrow ? -(aspect / (16.0f / 9.0f)) : k;
     if (constants != (float *)(code + cave)) switch_constants = constants;
@@ -744,9 +826,14 @@ static int render_resolution(const uint8_t *code, uint64_t size, uint64_t image_
         known = 0;
         const char *env = getenv("BB_RENDER_RES");
         if (!env || !parse_size(env, &w, &h) || w < 640 || h < 360 || w > 7680 || h > 4320) return 0;
-        w &= ~15u; /* the game asserts displaySize.m_w % 16 == 0 */
-        h &= ~7u; /* the bloom chain: a quarter-size height that halves again (844 gave a big glint) */
-        if (w == 1920 && h == 1080) return 0;
+        const unsigned asked_w = w, asked_h = h;
+        bb_game_size(&w, &h); /* width % 16 (the game asserts it), height % 4 (gpu/shim/bbport_sizes.h) */
+        if (w != asked_w || h != asked_h)
+            printf("Render resolution: %ux%u asked, the game is patched to %ux%u (width a multiple of 16, height "
+                   "of %u)\n", asked_w, asked_h, w, h, bb_render_height_align());
+        /* The game's own size needs no patch, unless it draws its scene at a smaller size (runtime_scenesize.c): its
+         * pair 2 and scene readers take that size from here (review 2026-11-27b window_scaling W1). */
+        if (w == 1920 && h == 1080 && !runtime_scene_own_size) return 0;
         int blocks = 0, direct = 0, first = 0, second = 0, chroma = 0, entries = 0;
         int first_us = 0, second_us = 0, chroma_us = 0;
         for (uint64_t i = 0; i + 200 < size; ++i) {
@@ -1061,6 +1148,8 @@ void runtime_patch_resolution(uint8_t *code, uint64_t size, uint64_t image_end) 
     uint64_t grown = 0, heaps[2] = {0, 0}, total = 0, direct_total = 0, free_size = 0, cpu_size = 0;
     int moved = 0;
     const double ratio = (double)width * height / (1920.0 * 1080.0);
+    /* Sun shadows "High": heap 0x85 holds a depth array 104 MiB larger, whatever the render size. */
+    const uint64_t sun_extra = runtime_sunshadow_extra(code, size);
     /* Above about 3440x1440 the render target heaps don't fit under the GPU context's 4 GiB: heap
      * 0x85, the larger one, moves to the CPU context, whose area has the room (as BilalReloaded's
      * Uncharted port does; on a PC both are the same memory). The CPU context's area is mapped a
@@ -1078,10 +1167,16 @@ void runtime_patch_resolution(uint8_t *code, uint64_t size, uint64_t image_end) 
         memcpy(&gpu, entries[2] + 8, 8);
         memcpy(&free_now, entries[3] + 8, 8);
         memcpy(&cpu_size, cpu_entry + 8, 8);
-        const double need = (a + b) * (ratio - 1.0);
+        const double need = (a + b) * (ratio - 1.0) + (double)sun_extra;
         /* Staying may borrow from the GPU context's free entry, but not below 128 MiB: Uncharted 1
          * at 3840x1600 fitted with 63 MiB left and an allocation failed later (assert pData). */
-        const double fits = (double)(cap > gpu ? cap - gpu : 0) + (double)free_now - 128.0 * 1048576.0;
+        double fits = (double)(cap > gpu ? cap - gpu : 0) + (double)free_now - 128.0 * 1048576.0;
+        /* Sun shadows "High" never borrow: the free entry is what the game's general GPU allocator
+         * works from, and Uncharted 3 uses more than 159 MiB of its 209 at start (2026-11-30: with
+         * 50 MiB borrowed at 3440x1440 the first frame's allocations failed, assert pData, "GPU Mem
+         * F:0"). The heaps and the extra fit in the room under 4 GiB (4 MiB kept for the sizes'
+         * rounding), or heap 0x85 moves. */
+        if (sun_extra) fits = (double)(cap > gpu ? cap - gpu : 0) - 4.0 * 1048576.0;
         if (need > fits) {
             /* Both areas keep their size modulo 64 MiB (an area that didn't crashed right after
              * the CPU area was mapped, as BilalReloaded found): heap 0x85 grows in whole 64 MiB,
@@ -1093,7 +1188,7 @@ void runtime_patch_resolution(uint8_t *code, uint64_t size, uint64_t image_end) 
             const uint64_t gpu_new = (uint64_t)((int64_t)gpu + change);
             uint64_t b_new = 0;
             for (double margin = 1.1; margin >= 0.999; margin -= 0.025) {
-                b_new = ((uint64_t)(b * (1.0 + (ratio - 1.0) * margin)) + (uint64_t)mib64 - 1) &
+                b_new = ((uint64_t)(b * (1.0 + (ratio - 1.0) * margin)) + sun_extra + (uint64_t)mib64 - 1) &
                         ~((uint64_t)mib64 - 1);
                 if (cpu_size + b_new <= cpu_cap) break;
             }
@@ -1112,6 +1207,7 @@ void runtime_patch_resolution(uint8_t *code, uint64_t size, uint64_t image_end) 
                 total = gpu_new;
                 free_size = free_now;
                 moved = 1;
+                if (sun_extra) runtime_sunshadow_heap(1);
             }
         }
     }
@@ -1129,10 +1225,36 @@ void runtime_patch_resolution(uint8_t *code, uint64_t size, uint64_t image_end) 
         double margin = 1.1;
         if (need * margin > (double)room) margin = need > 0 ? (double)room / need : 1.0;
         if (margin < 1.0) margin = 1.0;
+        /* Sun shadows "High": heap 0x85 gets the extra on top of its growth with the pixel count,
+         * out of the room under 4 GiB only, never out of the free entry (see the move above; 4 MiB
+         * kept for the rounding). Where the room is short the heaps' margins shrink for it, heap
+         * 0x85's first (it also holds the shadow arrays, 98 MiB that do not grow with the render
+         * size, so growing it with the pixel count alone leaves room). If the heaps at their plain
+         * sizes and the extra don't fit, the sun shadows keep their size. */
+        double margins[2] = {margin, margin};
+        int sun_fits = 0;
+        if (sun_extra) {
+            const double scaled[2] = {heaps[0] * (ratio - 1.0), heaps[1] * (ratio - 1.0)};
+            const double usable = (double)room - (double)sun_extra - 4.0 * 1048576.0;
+            if (scaled[0] + scaled[1] <= usable) {
+                sun_fits = 1;
+                if (scaled[0] * margin + scaled[1] * margin > usable) {
+                    margins[1] = scaled[1] > 0 ? (usable - scaled[0] * margin) / scaled[1] : 1.0;
+                    if (margins[1] < 1.0) {
+                        margins[1] = 1.0;
+                        margins[0] = scaled[0] > 0 ? (usable - scaled[1]) / scaled[0] : 1.0;
+                    }
+                }
+            }
+        }
         uint64_t grow[2];
         for (int e = 0; e < 2; ++e) {
-            grow[e] = ((uint64_t)(heaps[e] * (ratio - 1.0) * margin) + mib2) & ~mib2;
+            grow[e] = ((uint64_t)(heaps[e] * (ratio - 1.0) * margins[e]) + mib2) & ~mib2;
             grown += grow[e];
+        }
+        if (sun_fits) {
+            grow[1] += sun_extra;
+            grown += sun_extra;
         }
         uint64_t borrowed = 0;
         if (grown > room) {
@@ -1156,6 +1278,7 @@ void runtime_patch_resolution(uint8_t *code, uint64_t size, uint64_t image_end) 
             heaps[e] += grow[e];
             memcpy(entries[e] + 8, &heaps[e], 8);
         }
+        if (sun_extra) runtime_sunshadow_heap(sun_fits);
         grown -= borrowed; /* the part that enlarges the context */
         total += grown;
         memcpy(entries[2] + 8, &total, 8);
@@ -1249,6 +1372,10 @@ int runtime_uncharted_game;
 /* KickJob's lastFrameNumber (the number of the last frame whose draw script was kicked), whatever
  * BB_PROJECTION_JITTER says; NULL: not found. Read by the low latency log (probe.c, game_frame_start). */
 const volatile uint64_t *runtime_draw_frame_number;
+/* g_frameState.m_frameCount, the game's own frame number (+1 per frame in its main loop, the number it passes as its
+ * flip argument); NULL: not found. Set by probe.c (install_game_frame_start) before the game runs; read by the low
+ * latency mode and by the reports that name the game frame (bbgpu_game_frame_text). */
+const volatile uint64_t *runtime_game_frame_count;
 
 typedef struct {
     const char *name;

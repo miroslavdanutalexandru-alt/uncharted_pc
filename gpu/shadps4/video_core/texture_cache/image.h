@@ -50,7 +50,9 @@ struct UniqueImage {
         : device{other.device}, allocator{std::exchange(other.allocator, VK_NULL_HANDLE)},
           allocation{std::exchange(other.allocation, VK_NULL_HANDLE)},
           image{std::exchange(other.image, VK_NULL_HANDLE)}, image_ci{std::move(other.image_ci)},
-          size_bytes{std::exchange(other.size_bytes, 0)} {}
+          size_bytes{std::exchange(other.size_bytes, 0)},
+          aliasable{std::exchange(other.aliasable, false)},
+          adopted{std::exchange(other.adopted, false)} {}
     UniqueImage& operator=(UniqueImage&& other) {
         if (this == &other) return *this;
         Destroy();
@@ -60,6 +62,8 @@ struct UniqueImage {
         allocation = std::exchange(other.allocation, VK_NULL_HANDLE);
         image_ci = std::move(other.image_ci);
         size_bytes = std::exchange(other.size_bytes, 0);
+        aliasable = std::exchange(other.aliasable, false);
+        adopted = std::exchange(other.adopted, false);
         return *this;
     }
 
@@ -90,6 +94,35 @@ struct UniqueImage {
         ~ReuseScope();
     };
 
+    /// fix/upload-wait: the device memory of an image that a new image at the same guest memory
+    /// replaces (TextureCache::ResolveOverlap), handed to that image instead of freed: a shadow map
+    /// whose size the game changes got a new 50-128 MiB allocation each time, and making it
+    /// resident at a small card's budget stalled the GPU 50-100 ms (U2 museum at 4 GB).
+    struct MemoryHandoff {
+        VmaAllocator allocator{};
+        VmaAllocation allocation{};
+        vk::DeviceSize size{};
+    };
+
+    /// Takes the memory away from this image (only memory made to be aliased, see aliasable);
+    /// the Vulkan image is destroyed later without it. The GPU may still use it through this image:
+    /// the image that adopts it orders its first access after all earlier work.
+    std::optional<MemoryHandoff> DetachMemory();
+
+    /// Create() calls on this thread bind the new image to *handoff where it fits (the size, the
+    /// alignment and the memory type its requirements allow) and then empty it.
+    /// Keeps memory no image took (the GPU done with it) for a later big depth image; counted:
+    /// already in Vram::image_bytes. DropSpares: those past their time, or all of them.
+    static void ParkSpare(const MemoryHandoff& memory, bool counted);
+    static void DropSpares(bool everything);
+    static u64 SpareBytes();
+
+    struct AdoptScope {
+        explicit AdoptScope(std::optional<MemoryHandoff>* handoff);
+        ~AdoptScope();
+        std::optional<MemoryHandoff>* previous;
+    };
+
     operator vk::Image() const {
         return image;
     }
@@ -105,6 +138,11 @@ public:
     vk::Image image{};
     vk::ImageCreateInfo image_ci{};
     vk::DeviceSize size_bytes{};
+    bool aliasable = false; ///< fix/upload-wait: memory made with VMA's CAN_ALIAS (no dedicated info)
+    bool adopted = false;   ///< fix/upload-wait: bound to a replaced image's memory (AdoptScope)
+
+private:
+    bool TryAdopt(const vk::ImageCreateInfo& image_ci);
 };
 
 struct Image {
@@ -131,6 +169,11 @@ struct Image {
 
     vk::DeviceSize GetHostImageSize() const {
         return backing->image.size_bytes;
+    }
+
+    /// fix/mip-evict: the current backing leaves out the top mip levels (TextureCache::ShrinkImage).
+    bool IsLow() const {
+        return backing && backing->base_level != 0;
     }
 
     bool IsTracked() {
@@ -186,6 +229,9 @@ public:
     bool bb_atlas = false;       ///< bbport: the U1 icon atlas, painted for the menu keys or the play keys
     u32 bb_atlas_generation = 0; ///< bbport: BbKeyIcons::MenuGeneration() when it was painted
     u32 bb_mode_generation = 0;  ///< bbport: BbKeyIcons::ModeGeneration() when a HUD button was painted (the input device changed since: upload it again)
+    /// bbport: when (steady clock ns) this key texture began showing the game's own picture while its keys or Xbox
+    /// buttons are painted (0: it shows what it should). The rasterizer leaves such prompts out for that short while.
+    s64 bb_key_pending_ns = 0;
     VAddr track_addr = 0;
     VAddr track_addr_end = 0;
     VAddr guest_begin = 0; ///< info.guest_address
@@ -193,6 +239,7 @@ public:
     BackingImage* backing{};
     /// bbport: gc tick of the last LRU touch; skips the LRU list (a cache miss) when current.
     mutable u64 lru_touched_tick = ~0ULL;
+    mutable u64 touched_clock_us = 0; ///< fix/upload-wait: the collector's clock at the last touch
     u64 tick_accessed_last{};
     ImageId depth_id{};
     u64 depth_uid{};
@@ -219,9 +266,33 @@ public:
         boost::container::small_vector<ImageViewId, 4> image_view_ids;
         u32 last_view = 0; ///< bbport: index of the view FindView returned last
         u32 num_samples;
+        /// fix/mip-evict: mip levels of the image this backing leaves out (0: all of them). A low
+        /// backing holds levels base_level.. of the image as its levels 0..; views are mapped.
+        u32 base_level = 0;
     };
     std::deque<BackingImage> backing_images;
     boost::container::static_vector<u64, 16> mip_hashes{};
+    u32 guest_uploads = 0; ///< fix/upload-wait diagnosis: RefreshImage uploads from guest memory
+    /// fix/similar-uploads diagnosis (BB_UPLOAD_TOP): what made the image dirty last (0 made,
+    /// 1 CPU write fault, 2 maybe (page touched), 3 GPU write as memory) and, for 3, the exe offset
+    /// of InvalidateMemoryFromGPU's caller.
+    u8 dirty_site = 0;
+    u32 dirty_caller = 0;
+    /// fix/similar-uploads: made again after the collector evicted it (TextureCache::NoteRecreated
+    /// found its key; the Big upload line).
+    bool came_back = false;
+    bool evicted = false; ///< fix/cut-thrash: freed by EvictImage (TextureCache::DeleteImage)
+    /// fix/mip-evict: backings retired by shrinks and restores (kept as empty entries, so a memo
+    /// holding a backing pointer never matches a newer backing); the collector's clock at the last
+    /// shrink and the bytes the full backing had then.
+    u16 retired_backings = 0;
+    u64 shrunk_us = 0;
+    bool comeback_counted = false; ///< bound again within 10 s of the last shrink: counted once
+    /// fix/mip-evict diagnosis (BB_TEX_TRACE): the trace's last touch of this image (ms) and the
+    /// properties it wrote last.
+    mutable u32 traced_touch_ms = 0;
+    mutable u8 traced_bits = 0xff;
+    u64 full_bytes = 0;
     u64 lru_id{};
     u64 hash{};
     /// bbport: pages of a GPU-written image the CPU faulted on since its last refresh, with
@@ -230,6 +301,9 @@ public:
     /// when a write came another way or too many pages were written.
     boost::container::small_vector<std::pair<VAddr, u64>, 4> cpu_write_pages;
     bool whole_check_needed = false;
+    /// feature/low-vram (BB_VRAM_PRIORITY): the memory priority given to this image's dedicated
+    /// allocations (0.5: the driver's default, never changed), TextureCache::UpdateMemoryPriorities.
+    float vram_priority = 0.5f;
     /// bbport: noted pages whose write watch this image dropped on its own (the rest of the image
     /// stays watched, so writes to other pages fault and are noted too). TextureCache::
     /// RestoreWatchHoles adds the watches back before the tracked range changes.

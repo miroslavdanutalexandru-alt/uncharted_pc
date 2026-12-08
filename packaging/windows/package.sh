@@ -27,7 +27,7 @@ out/pyenv/Scripts/python.exe -m pip install -q --disable-pip-version-check pyins
 # (datetime and hmac for scripts/save_editor.py, which the Saves page loads from the folder).
 hidden=()
 for module in argparse base64 collections datetime hashlib hmac json re shutil struct tempfile zlib ctypes.wintypes \
-              cheats uncharted_saves uncharted_art uncharted_fonts uncharted_i18n uncharted_widgets bbport_steam fsr4_opt PIL.ImageTk iced_x86; do
+              cheats port_options privacy uncharted_saves uncharted_art uncharted_fonts uncharted_i18n uncharted_widgets bbport_steam fsr4_opt PIL.ImageTk iced_x86; do
     hidden+=(--hidden-import "$module")
 done
 out/pyenv/Scripts/python.exe -m PyInstaller --noconfirm --clean --log-level WARN --windowed \
@@ -58,10 +58,15 @@ ldd "$dest/bin/bb-probe.exe" "$dest/bin/bb-gpu-capabilities.exe" |
     awk '/\/clang64\/bin\// {print $3}' | sort -u | while read -r dll; do
         cp -u "$dll" "$dest/bin/"
     done
+# The paper of the in-game menu's Journal style, read by bb-probe from its own folder (the overlay's
+# TakeJournalPaper; its licence: packaging/windows/licenses/journal-paper-LICENSE.txt, shipped below).
+cp gpu/shim/assets/journal_paper.png "$dest/bin/"
 # Only what run.py runs to prepare a game (Bloodborne's patch and mod tools stay out).
-cp scripts/prepare.py scripts/link_modules.py scripts/link_libc.py scripts/content_profile.py scripts/trophies.py scripts/isa_rewrite.py "$dest/scripts/"
+cp scripts/prepare.py scripts/link_modules.py scripts/link_libc.py scripts/content_profile.py scripts/trophies.py scripts/isa_rewrite.py scripts/game_languages.py "$dest/scripts/"
 cp scripts/save_editor.py "$dest/scripts/"  # the Saves page's Edit button (launcher: load_save_editor)
 cp patches/redzone.json "$dest/patches/"  # red-zone-safe guest stores (link_modules.py)
+# The FSR 4 download and build, for the new launcher (it runs this through Uncharted.exe --script).
+cp launcher/fsr4_opt.py "$dest/scripts/"
 cp run.py LICENSE "$dest/"
 # Shader preparation: the variant lists, pipeline keys and shader location indexes per release.
 cp -r shaders "$dest/"
@@ -73,6 +78,20 @@ if [ "${GITHUB_REF_TYPE:-}" = tag ] && [ -n "${GITHUB_REF_NAME:-}" ]; then
     printf '%s\n' "$GITHUB_REF_NAME" > "$dest/release.txt"
 fi
 cp packaging/windows/README-Uncharted.txt "$dest/README.txt"
+# The new launcher (launcher-cs, C# + WebView2, GPL-3.0-or-later; its window code is the Triforce launcher's): one
+# self-contained UnchartedLauncher.exe next to Uncharted.exe, which stays for run.py (--run), --install-update and the
+# FSR 4 build. Its version is the port's tag (v0.4.0), else the Python launcher's VERSION. UNCHARTED_SKIP_CS=1 leaves
+# it out (a build without the .NET SDK).
+if [ "${UNCHARTED_SKIP_CS:-0}" != 1 ]; then
+    # (the tag only for a tag build: a manual run of the workflow on a branch has the branch's name there)
+    cs_version=v$(sed -n "s/^VERSION = '\([^']*\)'.*/\1/p" launcher/uncharted_launcher.py)
+    if [ "${GITHUB_REF_TYPE:-}" = tag ] && [ -n "${GITHUB_REF_NAME:-}" ]; then cs_version=$GITHUB_REF_NAME; fi
+    powershell -NoProfile -ExecutionPolicy Bypass -File launcher-cs/build.ps1 -Version "$cs_version" -Rid win-x64
+    cp launcher-cs/out/UnchartedLauncher.exe "$dest/"
+    mkdir -p "$dest/licenses"
+    cp launcher-cs/LICENSE "$dest/licenses/UnchartedLauncher-GPL-3.0.txt"
+    cp launcher-cs/README.md "$dest/licenses/UnchartedLauncher-README.md"
+fi
 # The newest release notes (the launcher's What's new window): the five newest docs/releases/v*.md.
 mkdir -p "$dest/notes"
 ls docs/releases/v*.md | grep -vi draft | sort -V | tail -5 | while read -r note; do cp "$note" "$dest/notes/"; done
@@ -97,6 +116,8 @@ if [[ -f out/bbport_dlss.dll && -f out/nvngx_dlss.dll ]]; then
     cp out/bbport_dlss.dll out/nvngx_dlss.dll "$dest/bin/"
     if [[ -f out/nvngx_dlssg.dll ]]; then cp out/nvngx_dlssg.dll "$dest/bin/"; fi
     cp out/NVIDIA-DLSS-LICENSE.txt "$dest/licenses/"
+    # The bridge's PCLStats part is built from the Reflex SDK's pclstats.h (NVIDIA's SDK licence).
+    if [[ -f out/NVIDIA-REFLEX-LICENSE.txt ]]; then cp out/NVIDIA-REFLEX-LICENSE.txt "$dest/licenses/"; fi
     cp gpu/dlss_bridge/LICENSE.txt "$dest/licenses/bbport_dlss-LICENSE.txt"
 else
     echo "DLSS bridge not built (packaging/windows/build_dlss.sh): no DLSS in this package" >&2

@@ -28,6 +28,8 @@ namespace Vulkan {
 /// bbport: one lock for every submission, sparse bind and present on the graphics queue (the
 /// Vulkan recording thread submits too with BB_ASYNC_SUBMIT=1).
 inline std::mutex g_graphics_queue_mutex;
+/// bbport: the buffer cache's side queue (read-backs on the GPU thread, landings on bb:Landing).
+inline std::mutex g_side_queue_mutex;
 /// BB_ASYNC_SUBMIT=1: draw scheduler flushes handed to its recording thread, and those submitted.
 inline std::atomic<u64> g_async_submits_queued{0}, g_async_submits_done{0};
 /// bbport even presents: the draw scheduler flush (its timeline value) the recording thread holds
@@ -122,6 +124,12 @@ public:
     /// bbport: the queue for sparse binds (the graphics queue unless its family has none).
     vk::Queue GetSparseQueue() const {
         return sparse_queue;
+    }
+
+    /// bbport: the lock of the sparse queue: the side queue's when it is the same queue (a GPU
+    /// whose only sparse-binding family is the transfer family), else the graphics queue's.
+    std::mutex& GetSparseQueueMutex() const {
+        return sparse_queue == side_queue ? g_side_queue_mutex : g_graphics_queue_mutex;
     }
 
     /// bbport: a queue beside the graphics queue for read-backs: a transfer-only family's (copy
@@ -464,6 +472,18 @@ public:
         return properties.deviceType == vk::PhysicalDeviceType::eIntegratedGpu;
     }
 
+    /// bbport: this PC has an integrated GPU beside this device (hybrid graphics, or a desktop
+    /// whose processor graphics are on).
+    bool HasIntegratedSibling() const {
+        for (const vk::PhysicalDevice& other : physical_devices) {
+            if (other != physical_device &&
+                other.getProperties().deviceType == vk::PhysicalDeviceType::eIntegratedGpu) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// Returns the pipeline cache unique identifier
     const auto GetPipelineCacheUUID() const {
         return properties.pipelineCacheUUID;
@@ -535,6 +555,17 @@ public:
     }
 
     /// Returns the maximim viewport width.
+    /// fix/review-vram: the largest images the device can make (any format).
+    u32 GetMaxImageArrayLayers() const {
+        return properties.limits.maxImageArrayLayers;
+    }
+    u32 GetMaxImageDimension2D() const {
+        return properties.limits.maxImageDimension2D;
+    }
+    u32 GetMaxImageDimension3D() const {
+        return properties.limits.maxImageDimension3D;
+    }
+
     u32 GetMaxViewportWidth() const {
         return properties.limits.maxViewportDimensions[0];
     }
@@ -598,6 +629,11 @@ public:
         return image_view_min_lod;
     }
 
+    /// feature/low-vram (BB_VRAM_PRIORITY): vkSetDeviceMemoryPriorityEXT can be used.
+    bool HasPageableMemory() const {
+        return pageable_memory;
+    }
+
     /// Returns whether the device can report memory usage.
     bool CanReportMemoryUsage() const {
         return supports_memory_budget;
@@ -612,6 +648,12 @@ public:
 
     /// bbport: the driver's usage and current budget of the counted heaps in one query.
     void QueryMemory(u64& usage, u64& budget) const;
+
+    /// bbport: free space inside VMA's memory blocks on the counted heaps (block bytes less
+    /// allocation bytes, vmaGetHeapBudgets). The driver counts it as used, but no allocation holds
+    /// it: an image sub-allocated in a block gives its memory back to the driver only once the
+    /// whole block is empty, and new allocations fill these holes first.
+    [[nodiscard]] u64 VmaFreeBlockBytes() const;
 
     /// bbport: false when an allocation of `bytes` of device-local memory would go over the
     /// simulated card (BB_TEST_VRAM_MB, hard limit); always true otherwise.
@@ -739,6 +781,7 @@ private:
     bool compute_shader_derivatives{};
     bool mixed_float_dot_product{}; // bbport: VK_VALVE_shader_mixed_float_dot_product (FSR 4.1.1)
     bool supports_memory_budget{};
+    bool pageable_memory{}; ///< feature/low-vram: VK_EXT_memory_priority + VK_EXT_pageable_device_local_memory
     bool supports_block_texel_view{};
     u64 total_memory_budget{};
     std::vector<size_t> valid_heaps;

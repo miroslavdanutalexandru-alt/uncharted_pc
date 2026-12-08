@@ -157,11 +157,11 @@ EXTRA_TRANSLATIONS = {
         'Starts at the title screen without the Sony, Naughty Dog and Bluepoint logos and their music (they cannot be skipped with a button). All three games.':
         'Startet im Titelbildschirm ohne die Logos von Sony, Naughty Dog und Bluepoint und ihre Musik (sie lassen sich nicht per Taste überspringen). Alle drei Spiele.',
         'Unlock all chapters': 'Alle Kapitel freischalten',
-        'Every chapter in Chapter Select and the Brutal difficulty from the start, in all three games. Saves and progress are not changed; turned off, the menus show your own progress. By BilalReloaded.':
-        'Alle Kapitel in der Kapitelauswahl und der Schwierigkeitsgrad Brutal von Anfang an, in allen drei Spielen. Spielstände und Fortschritt bleiben unverändert; ausgeschaltet zeigen die Menüs deinen eigenen Fortschritt. Von BilalReloaded.',
+        'Every chapter in Chapter Select and the Brutal difficulty from the start, in all three games. Saves and progress are not changed; turned off, the menus show your own progress.':
+        'Alle Kapitel in der Kapitelauswahl und der Schwierigkeitsgrad Brutal von Anfang an, in allen drei Spielen. Spielstände und Fortschritt bleiben unverändert; ausgeschaltet zeigen die Menüs deinen eigenen Fortschritt.',
         'Unlock all rewards': 'Alle Belohnungen freischalten',
-        'Every reward in Bonuses (skins, weapons, render modes, art galleries, gameplay tweaks such as Slow Motion or Mirror World) and every story cutscene, in all three games; rewards that normally need the game finished first can be turned on right away. Nothing is written to the save: turned off, the menus show your own progress again. Treasures, medals and trophies are not touched. By BilalReloaded.':
-        'Alle Belohnungen unter Boni (Skins, Waffen, Grafikmodi, Kunstgalerien, Spielvarianten wie Zeitlupe oder Spiegelwelt) und alle Story-Zwischensequenzen, in allen drei Spielen; Belohnungen, die sonst erst nach dem Durchspielen gehen, lassen sich sofort einschalten. In den Spielstand wird nichts geschrieben: ausgeschaltet zeigen die Menüs wieder deinen eigenen Fortschritt. Schätze, Medaillen und Trophäen bleiben unberührt. Von BilalReloaded.',
+        'Every reward in Bonuses (skins, weapons, render modes, art galleries, gameplay tweaks such as Slow Motion or Mirror World) and every story cutscene, in all three games; rewards that normally need the game finished first can be turned on right away. Nothing is written to the save: turned off, the menus show your own progress again. Treasures, medals and trophies are not touched.':
+        'Alle Belohnungen unter Boni (Skins, Waffen, Grafikmodi, Kunstgalerien, Spielvarianten wie Zeitlupe oder Spiegelwelt) und alle Story-Zwischensequenzen, in allen drei Spielen; Belohnungen, die sonst erst nach dem Durchspielen gehen, lassen sich sofort einschalten. In den Spielstand wird nichts geschrieben: ausgeschaltet zeigen die Menüs wieder deinen eigenen Fortschritt. Schätze, Medaillen und Trophäen bleiben unberührt.',
         "Skip the friends' stats notice": 'Hinweis zu Freundesstatistiken überspringen',
         "Continue and New Game go straight into the game: the game gets a local player name instead of 'signed out' and does not stop on the notice that friends' stats are not available. Nothing goes online.":
         "Fortsetzen und Neues Spiel führen direkt ins Spiel: Das Spiel erhält einen lokalen Spielernamen statt 'abgemeldet' und hält nicht beim Hinweis an, dass Freundesstatistiken nicht verfügbar sind. Es wird nichts online übertragen.",
@@ -335,8 +335,8 @@ EXTRA_TRANSLATIONS = {
         'Frame pacing': 'Bildtaktung',
         'Balanced': 'Ausgewogen',
         'Smoothest (uses more GPU)': 'Am gleichmäßigsten (mehr GPU-Last)',
-        "Shows frames at even intervals for smoother motion. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the GPU busy and uses more power; best on desktop PCs.":
-            'Zeigt die Bilder in gleichmäßigen Abständen für flüssigere Bewegungen. Aus: wie bisher. Ausgewogen: etwas mehr GPU-Last. Am gleichmäßigsten: am flüssigsten, hält die GPU aber beschäftigt und braucht mehr Strom; am besten auf Desktop-PCs.',
+        "Shows frames at even intervals for smoother motion. For now only on NVIDIA RTX 50-series desktop cards: on other cards and on laptops it stays off. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the graphics card busy and uses more power; when the card cannot keep up, Balanced is used instead.":
+            "Zeigt die Bilder in gleichmäßigen Abständen für flüssigere Bewegung. Vorerst nur auf Desktop-Karten der NVIDIA RTX 50-Serie: auf anderen Karten und auf Laptops bleibt es aus. Aus: wie bisher. Ausgewogen: etwas mehr GPU-Last. Am flüssigsten: am flüssigsten, hält aber die Grafikkarte beschäftigt und braucht mehr Strom; wenn die Karte nicht mitkommt, wird stattdessen Ausgewogen verwendet.",
         "1920 × 1080 (the games' own)": '1920 × 1080 (Original der Spiele)',
         "1920 × 1080 (the game's own)": '1920 × 1080 (Original des Spiels)',
         'Automatic (native; 1920 × 1080 on cards with 6 GB or less)': 'Automatisch (nativ; 1920 × 1080 bei Karten mit 6 GB oder weniger)',
@@ -380,7 +380,7 @@ EXTRA_TRANSLATIONS = {
         'Keyboard and mouse keys': 'Tastatur- und Maustasten',
         'Xbox buttons': 'Xbox-Tasten',
         'Nintendo buttons (B A Y X)': 'Nintendo-Tasten (B A Y X)',
-        'Low latency': 'Niedrige Latenz',
+        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': 'Niedrige Latenz (NVIDIA Reflex / AMD Anti-Lag 2)',
         'Audio': 'Audio',
         'Speakers': 'Lautsprecher',
         'Automatic (the Windows speaker setup)': 'Automatisch (Windows-Lautsprechereinrichtung)',
@@ -388,7 +388,7 @@ EXTRA_TRANSLATIONS = {
         '5.1 surround': '5.1-Surround',
         '7.1 surround': '7.1-Surround',
         'What the games are told the speakers are, which sets the choices in their Audio Output menu (stereo, 5.1, 7.1). Automatic follows the Windows speaker configuration of the default playback device; set it to 5.1 or 7.1 when the games only offer stereo.': 'Was den Spielen als Lautsprecher gemeldet wird; davon hängt die Auswahl in ihrem Menü Audioausgabe ab (Stereo, 5.1, 7.1). Automatisch folgt der Windows-Lautsprecherkonfiguration des Standard-Wiedergabegeräts; stelle 5.1 oder 7.1 ein, wenn die Spiele nur Stereo anbieten.',
-        'On + boost (NVIDIA: GPU clocks stay up)': 'An + Boost (NVIDIA: GPU-Takt bleibt hoch)',
+        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'An + Boost (NVIDIA Reflex Boost: GPU-Takt bleibt hoch)',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.':
         'NVIDIA Reflex auf GeForce-Karten, AMD Anti-Lag 2 auf Radeon-Karten (mit aktuellem Treiber). Das Spiel liest den Controller erst, wenn die GPU für das nächste Bild bereit ist, so erscheinen Eingaben früher. Am meisten hilft es, wenn die GPU die Grenze ist; der FPS-Zähler zeigt es an, wenn es an ist.',
         "PlayStation buttons (the game's own)": 'PlayStation-Tasten (Original des Spiels)',
@@ -438,6 +438,7 @@ EXTRA_TRANSLATIONS = {
         'Bronze': 'Bronze',
         'Keep the controller working in the background': 'Controller auch im Hintergrund verwenden',
         'The game takes the controller also while another window is in front (the game on one screen, other programs on the other). The keyboard and mouse only work while the game window is in front.': 'Das Spiel nimmt den Controller auch an, während ein anderes Fenster im Vordergrund ist (das Spiel auf einem Bildschirm, andere Programme auf dem anderen). Tastatur und Maus funktionieren nur, solange das Spielfenster im Vordergrund ist.',
+        'In-game menu': 'Menü im Spiel',
         'Walk (hold with the movement keys)': 'Gehen (mit den Bewegungstasten halten)',
         'Walk speed': 'Gehgeschwindigkeit',
         'How far the walk key pushes the stick. Default is 65%; below about 55% the games do not move the character.': 'Wie weit die Gehtaste den Stick drückt. Standard ist 65 %; unter etwa 55 % bewegen die Spiele die Figur nicht.',
@@ -665,11 +666,11 @@ EXTRA_TRANSLATIONS = {
         'Starts at the title screen without the Sony, Naughty Dog and Bluepoint logos and their music (they cannot be skipped with a button). All three games.':
         'Parte dalla schermata del titolo senza i loghi di Sony, Naughty Dog e Bluepoint e la loro musica (non si possono saltare con un pulsante). In tutti e tre i giochi.',
         'Unlock all chapters': 'Sblocca tutti i capitoli',
-        'Every chapter in Chapter Select and the Brutal difficulty from the start, in all three games. Saves and progress are not changed; turned off, the menus show your own progress. By BilalReloaded.':
-        "Tutti i capitoli in Selezione capitolo e la difficoltà Brutale fin dall'inizio, in tutti e tre i giochi. Salvataggi e progressi non cambiano; se disattivato, i menu mostrano i tuoi progressi. Di BilalReloaded.",
+        'Every chapter in Chapter Select and the Brutal difficulty from the start, in all three games. Saves and progress are not changed; turned off, the menus show your own progress.':
+        "Tutti i capitoli in Selezione capitolo e la difficoltà Brutale fin dall'inizio, in tutti e tre i giochi. Salvataggi e progressi non cambiano; se disattivato, i menu mostrano i tuoi progressi.",
         'Unlock all rewards': 'Sblocca tutte le ricompense',
-        'Every reward in Bonuses (skins, weapons, render modes, art galleries, gameplay tweaks such as Slow Motion or Mirror World) and every story cutscene, in all three games; rewards that normally need the game finished first can be turned on right away. Nothing is written to the save: turned off, the menus show your own progress again. Treasures, medals and trophies are not touched. By BilalReloaded.':
-        'Tutte le ricompense in Bonus (skin, armi, modalità grafiche, gallerie, varianti di gioco come Rallentatore o Mondo specchio) e tutti i filmati della storia, in tutti e tre i giochi; le ricompense che di solito richiedono di finire il gioco si possono attivare subito. Nel salvataggio non viene scritto nulla: se disattivato, i menu mostrano di nuovo i tuoi progressi. Tesori, medaglie e trofei non vengono toccati. Di BilalReloaded.',
+        'Every reward in Bonuses (skins, weapons, render modes, art galleries, gameplay tweaks such as Slow Motion or Mirror World) and every story cutscene, in all three games; rewards that normally need the game finished first can be turned on right away. Nothing is written to the save: turned off, the menus show your own progress again. Treasures, medals and trophies are not touched.':
+        'Tutte le ricompense in Bonus (skin, armi, modalità grafiche, gallerie, varianti di gioco come Rallentatore o Mondo specchio) e tutti i filmati della storia, in tutti e tre i giochi; le ricompense che di solito richiedono di finire il gioco si possono attivare subito. Nel salvataggio non viene scritto nulla: se disattivato, i menu mostrano di nuovo i tuoi progressi. Tesori, medaglie e trofei non vengono toccati.',
         "Skip the friends' stats notice": "Salta l'avviso sulle statistiche degli amici",
         "Continue and New Game go straight into the game: the game gets a local player name instead of 'signed out' and does not stop on the notice that friends' stats are not available. Nothing goes online.":
         "Continua e Nuova partita entrano subito nel gioco: il gioco riceve un nome giocatore locale invece di 'disconnesso' e non si ferma sull'avviso che le statistiche degli amici non sono disponibili. Nulla viene inviato online.",
@@ -842,8 +843,8 @@ EXTRA_TRANSLATIONS = {
         'Frame pacing': 'Cadenza dei fotogrammi',
         'Balanced': 'Bilanciata',
         'Smoothest (uses more GPU)': 'La più fluida (usa più GPU)',
-        "Shows frames at even intervals for smoother motion. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the GPU busy and uses more power; best on desktop PCs.":
-            'Mostra i fotogrammi a intervalli regolari per un movimento più fluido. Disattivata: come prima. Bilanciata: un piccolo carico in più sulla GPU. La più fluida: la più fluida, ma tiene occupata la GPU e consuma più energia; ideale sui PC desktop.',
+        "Shows frames at even intervals for smoother motion. For now only on NVIDIA RTX 50-series desktop cards: on other cards and on laptops it stays off. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the graphics card busy and uses more power; when the card cannot keep up, Balanced is used instead.":
+            "Mostra i fotogrammi a intervalli regolari per un movimento più fluido. Per ora solo sulle schede desktop NVIDIA RTX serie 50: sulle altre schede e sui portatili resta disattivato. Disattivato: come prima. Bilanciato: un po' più di carico sulla GPU. Il più fluido: il più fluido, ma tiene occupata la scheda grafica e consuma di più; quando la scheda non regge, si usa Bilanciato.",
         "1920 × 1080 (the games' own)": '1920 × 1080 (originale dei giochi)',
         "1920 × 1080 (the game's own)": '1920 × 1080 (originale del gioco)',
         'Automatic (native; 1920 × 1080 on cards with 6 GB or less)': 'Automatica (nativa; 1920 × 1080 su schede con 6 GB o meno)',
@@ -887,7 +888,7 @@ EXTRA_TRANSLATIONS = {
         'Keyboard and mouse keys': 'Tasti di tastiera e mouse',
         'Xbox buttons': 'Pulsanti Xbox',
         'Nintendo buttons (B A Y X)': 'Pulsanti Nintendo (B A Y X)',
-        'Low latency': 'Bassa latenza',
+        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': 'Bassa latenza (NVIDIA Reflex / AMD Anti-Lag 2)',
         'Audio': 'Audio',
         'Speakers': 'Altoparlanti',
         'Automatic (the Windows speaker setup)': 'Automatico (configurazione altoparlanti di Windows)',
@@ -895,7 +896,7 @@ EXTRA_TRANSLATIONS = {
         '5.1 surround': 'Surround 5.1',
         '7.1 surround': 'Surround 7.1',
         'What the games are told the speakers are, which sets the choices in their Audio Output menu (stereo, 5.1, 7.1). Automatic follows the Windows speaker configuration of the default playback device; set it to 5.1 or 7.1 when the games only offer stereo.': 'Ciò che viene comunicato ai giochi sugli altoparlanti, da cui dipendono le scelte nel loro menu Uscita audio (stereo, 5.1, 7.1). Automatico segue la configurazione degli altoparlanti di Windows del dispositivo di riproduzione predefinito; imposta 5.1 o 7.1 se i giochi offrono solo lo stereo.',
-        'On + boost (NVIDIA: GPU clocks stay up)': 'Attivo + boost (NVIDIA: le frequenze della GPU restano alte)',
+        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'Attivo + boost (NVIDIA Reflex Boost: le frequenze della GPU restano alte)',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.':
         'NVIDIA Reflex sulle schede GeForce, AMD Anti-Lag 2 sulle schede Radeon (con un driver recente). Il gioco aspetta a leggere il controller finché la GPU non è pronta per il fotogramma successivo, così ciò che premi si vede prima. Aiuta di più quando il limite è la GPU; il contatore FPS lo mostra quando è attivo.',
         "PlayStation buttons (the game's own)": 'Pulsanti PlayStation (originali del gioco)',
@@ -945,6 +946,7 @@ EXTRA_TRANSLATIONS = {
         'Bronze': 'Bronzo',
         'Keep the controller working in the background': 'Il controller funziona anche in background',
         'The game takes the controller also while another window is in front (the game on one screen, other programs on the other). The keyboard and mouse only work while the game window is in front.': "Il gioco accetta il controller anche quando un'altra finestra è in primo piano (il gioco su uno schermo, altri programmi sull'altro). Tastiera e mouse funzionano solo quando la finestra del gioco è in primo piano.",
+        'In-game menu': 'Menu nel gioco',
         'Walk (hold with the movement keys)': 'Camminare (tenere premuto con i tasti di movimento)',
         'Walk speed': 'Velocità di camminata',
         'How far the walk key pushes the stick. Default is 65%; below about 55% the games do not move the character.': 'Quanto il tasto per camminare spinge la levetta. Il predefinito è 65%; sotto circa il 55% i giochi non muovono il personaggio.',
@@ -1172,11 +1174,11 @@ EXTRA_TRANSLATIONS = {
         'Starts at the title screen without the Sony, Naughty Dog and Bluepoint logos and their music (they cannot be skipped with a button). All three games.':
         'Sony、Naughty Dog、Bluepoint のロゴとその音楽(ボタンではスキップできません)を飛ばしてタイトル画面から始めます。3作品すべてに適用されます。',
         'Unlock all chapters': 'すべてのチャプターを解放',
-        'Every chapter in Chapter Select and the Brutal difficulty from the start, in all three games. Saves and progress are not changed; turned off, the menus show your own progress. By BilalReloaded.':
-        '3作品すべてで、最初からチャプターセレクトの全チャプターと難易度「BRUTAL」を選べます。セーブデータと進行状況は変更されません。オフにするとメニューには自分の進行状況が表示されます。作成: BilalReloaded。',
+        'Every chapter in Chapter Select and the Brutal difficulty from the start, in all three games. Saves and progress are not changed; turned off, the menus show your own progress.':
+        '3作品すべてで、最初からチャプターセレクトの全チャプターと難易度「BRUTAL」を選べます。セーブデータと進行状況は変更されません。オフにするとメニューには自分の進行状況が表示されます。',
         'Unlock all rewards': 'すべての報酬を解放',
-        'Every reward in Bonuses (skins, weapons, render modes, art galleries, gameplay tweaks such as Slow Motion or Mirror World) and every story cutscene, in all three games; rewards that normally need the game finished first can be turned on right away. Nothing is written to the save: turned off, the menus show your own progress again. Treasures, medals and trophies are not touched. By BilalReloaded.':
-        '3作品すべてで、ボーナスの全報酬（スキン、武器、描画モード、アートギャラリー、スローモーションやミラーワールドなどのゲーム調整）とストーリーのムービーをすべて解放します。通常はクリア後にしか有効にできない報酬もすぐに有効にできます。セーブデータには何も書き込まれません。オフにするとメニューには再び自分の進行状況が表示されます。お宝、メダル、トロフィーは変更されません。作成: BilalReloaded。',
+        'Every reward in Bonuses (skins, weapons, render modes, art galleries, gameplay tweaks such as Slow Motion or Mirror World) and every story cutscene, in all three games; rewards that normally need the game finished first can be turned on right away. Nothing is written to the save: turned off, the menus show your own progress again. Treasures, medals and trophies are not touched.':
+        '3作品すべてで、ボーナスの全報酬（スキン、武器、描画モード、アートギャラリー、スローモーションやミラーワールドなどのゲーム調整）とストーリーのムービーをすべて解放します。通常はクリア後にしか有効にできない報酬もすぐに有効にできます。セーブデータには何も書き込まれません。オフにするとメニューには再び自分の進行状況が表示されます。お宝、メダル、トロフィーは変更されません。',
         "Skip the friends' stats notice": 'フレンドの統計に関するお知らせをスキップ',
         "Continue and New Game go straight into the game: the game gets a local player name instead of 'signed out' and does not stop on the notice that friends' stats are not available. Nothing goes online.":
         '「つづきから」と「ニューゲーム」ですぐにゲームが始まります。ゲームには「サインアウト中」の代わりにローカルのプレイヤー名が渡され、フレンドの統計が利用できないというお知らせで止まりません。オンライン通信は行いません。',
@@ -1343,8 +1345,8 @@ EXTRA_TRANSLATIONS = {
         'Frame pacing': 'フレームペーシング',
         'Balanced': 'バランス',
         'Smoothest (uses more GPU)': '最もなめらか（GPU 負荷が増える）',
-        "Shows frames at even intervals for smoother motion. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the GPU busy and uses more power; best on desktop PCs.":
-            'フレームを等間隔で表示し、動きをなめらかにします。オフ：従来どおり。バランス：GPU 負荷がわずかに増えます。最もなめらか：最もなめらかですが、GPU が常に稼働し消費電力が増えます。デスクトップ PC 向け。',
+        "Shows frames at even intervals for smoother motion. For now only on NVIDIA RTX 50-series desktop cards: on other cards and on laptops it stays off. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the graphics card busy and uses more power; when the card cannot keep up, Balanced is used instead.":
+            "フレームを均等な間隔で表示し、動きを滑らかにします。現在は NVIDIA RTX 50 シリーズのデスクトップ向けカードのみ：その他のカードやノート PC ではオフのままです。オフ：従来どおり。バランス：GPU 負荷が少し増えます。最も滑らか：最も滑らかですが、グラフィックカードを常に動かし電力も多く使います。カードが追いつかない場合は代わりにバランスが使われます。",
         "1920 × 1080 (the games' own)": '1920 × 1080（ゲーム本来）',
         "1920 × 1080 (the game's own)": '1920 × 1080（ゲーム本来）',
         'Automatic (native; 1920 × 1080 on cards with 6 GB or less)': '自動（ネイティブ、6 GB 以下のグラフィックカードでは 1920 × 1080）',
@@ -1388,7 +1390,7 @@ EXTRA_TRANSLATIONS = {
         'Keyboard and mouse keys': 'キーボードとマウスのキー',
         'Xbox buttons': 'Xbox のボタン',
         'Nintendo buttons (B A Y X)': 'Nintendo のボタン（B A Y X）',
-        'Low latency': '低遅延',
+        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': '低遅延 (NVIDIA Reflex / AMD Anti-Lag 2)',
         'Audio': 'オーディオ',
         'Speakers': 'スピーカー',
         'Automatic (the Windows speaker setup)': '自動（Windowsのスピーカー設定）',
@@ -1396,7 +1398,7 @@ EXTRA_TRANSLATIONS = {
         '5.1 surround': '5.1サラウンド',
         '7.1 surround': '7.1サラウンド',
         'What the games are told the speakers are, which sets the choices in their Audio Output menu (stereo, 5.1, 7.1). Automatic follows the Windows speaker configuration of the default playback device; set it to 5.1 or 7.1 when the games only offer stereo.': 'ゲームに伝えるスピーカー構成です。ゲームのオーディオ出力メニューの選択肢（ステレオ、5.1、7.1）が決まります。自動は既定の再生デバイスのWindowsスピーカー設定に従います。ゲームがステレオしか選べない場合は5.1か7.1にしてください。',
-        'On + boost (NVIDIA: GPU clocks stay up)': 'オン + ブースト（NVIDIA: GPU クロックを高く維持）',
+        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'オン + ブースト（NVIDIA Reflex Boost: GPU クロックを高く維持）',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.':
         'GeForce では NVIDIA Reflex、Radeon では AMD Anti-Lag 2（新しいドライバーが必要）。GPU が次のフレームの準備を終えるまでゲームはコントローラーの読み取りを待つので、入力がより早く画面に反映されます。GPU がボトルネックのときに最も効果があります。オンのときは FPS カウンターに表示されます。',
         "PlayStation buttons (the game's own)": 'PlayStation のボタン（ゲーム本来）',
@@ -1446,6 +1448,7 @@ EXTRA_TRANSLATIONS = {
         'Bronze': 'ブロンズ',
         'Keep the controller working in the background': 'バックグラウンドでもコントローラーを使う',
         'The game takes the controller also while another window is in front (the game on one screen, other programs on the other). The keyboard and mouse only work while the game window is in front.': 'ほかのウィンドウが前面にあるときもゲームがコントローラーの入力を受け付けます（ゲームを一方の画面に、ほかのプログラムをもう一方の画面に表示する場合など）。キーボードとマウスはゲームのウィンドウが前面にあるときだけ使えます。',
+        'In-game menu': 'ゲーム内メニュー',
         'Walk (hold with the movement keys)': '歩く（移動キーと一緒に押し続ける）',
         'Walk speed': '歩く速さ',
         'How far the walk key pushes the stick. Default is 65%; below about 55% the games do not move the character.': '歩くキーでスティックをどこまで倒すか。既定は65%です。約55%未満ではキャラクターが動きません。',
@@ -1569,11 +1572,11 @@ EXTRA_TRANSLATIONS = {
         'Starts at the title screen without the Sony, Naughty Dog and Bluepoint logos and their music (they cannot be skipped with a button). All three games.':
         'Empieza en la pantalla de título sin los logotipos de Sony, Naughty Dog y Bluepoint ni su música (no se pueden saltar con un botón). En los tres juegos.',
         'Unlock all chapters': 'Desbloquear todos los capítulos',
-        'Every chapter in Chapter Select and the Brutal difficulty from the start, in all three games. Saves and progress are not changed; turned off, the menus show your own progress. By BilalReloaded.':
-        'Todos los capítulos en Selección de capítulo y la dificultad Brutal desde el principio, en los tres juegos. Las partidas y el progreso no cambian; al desactivarlo, los menús muestran tu propio progreso. Por BilalReloaded.',
+        'Every chapter in Chapter Select and the Brutal difficulty from the start, in all three games. Saves and progress are not changed; turned off, the menus show your own progress.':
+        'Todos los capítulos en Selección de capítulo y la dificultad Brutal desde el principio, en los tres juegos. Las partidas y el progreso no cambian; al desactivarlo, los menús muestran tu propio progreso.',
         'Unlock all rewards': 'Desbloquear todas las recompensas',
-        'Every reward in Bonuses (skins, weapons, render modes, art galleries, gameplay tweaks such as Slow Motion or Mirror World) and every story cutscene, in all three games; rewards that normally need the game finished first can be turned on right away. Nothing is written to the save: turned off, the menus show your own progress again. Treasures, medals and trophies are not touched. By BilalReloaded.':
-        'Todas las recompensas de Extras (aspectos, armas, modos de imagen, galerías de arte, ajustes de juego como Cámara lenta o Mundo espejo) y todas las cinemáticas de la historia, en los tres juegos; las recompensas que normalmente exigen terminar el juego se pueden activar enseguida. No se escribe nada en la partida guardada: al desactivarlo, los menús vuelven a mostrar tu propio progreso. Tesoros, medallas y trofeos no se tocan. Por BilalReloaded.',
+        'Every reward in Bonuses (skins, weapons, render modes, art galleries, gameplay tweaks such as Slow Motion or Mirror World) and every story cutscene, in all three games; rewards that normally need the game finished first can be turned on right away. Nothing is written to the save: turned off, the menus show your own progress again. Treasures, medals and trophies are not touched.':
+        'Todas las recompensas de Extras (aspectos, armas, modos de imagen, galerías de arte, ajustes de juego como Cámara lenta o Mundo espejo) y todas las cinemáticas de la historia, en los tres juegos; las recompensas que normalmente exigen terminar el juego se pueden activar enseguida. No se escribe nada en la partida guardada: al desactivarlo, los menús vuelven a mostrar tu propio progreso. Tesoros, medallas y trofeos no se tocan.',
         "Skip the friends' stats notice": 'Saltar el aviso de estadísticas de amigos',
         "Continue and New Game go straight into the game: the game gets a local player name instead of 'signed out' and does not stop on the notice that friends' stats are not available. Nothing goes online.":
         "Continuar y Nueva partida entran directamente en el juego: el juego recibe un nombre de jugador local en lugar de 'sesión cerrada' y no se detiene en el aviso de que las estadísticas de amigos no están disponibles. No se conecta nada a internet.",
@@ -1745,8 +1748,8 @@ EXTRA_TRANSLATIONS = {
         'Frame pacing': 'Ritmo de fotogramas',
         'Balanced': 'Equilibrado',
         'Smoothest (uses more GPU)': 'Lo más fluido (usa más GPU)',
-        "Shows frames at even intervals for smoother motion. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the GPU busy and uses more power; best on desktop PCs.":
-            'Muestra los fotogramas a intervalos regulares para un movimiento más fluido. Desactivado: como antes. Equilibrado: un poco más de carga en la GPU. Lo más fluido: lo más fluido, pero mantiene ocupada la GPU y consume más energía; ideal en PC de escritorio.',
+        "Shows frames at even intervals for smoother motion. For now only on NVIDIA RTX 50-series desktop cards: on other cards and on laptops it stays off. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the graphics card busy and uses more power; when the card cannot keep up, Balanced is used instead.":
+            "Muestra los cuadros a intervalos regulares para un movimiento más fluido. Por ahora solo en tarjetas de escritorio NVIDIA RTX serie 50: en otras tarjetas y en portátiles queda desactivado. Desactivado: como antes. Equilibrado: algo más de carga en la GPU. Lo más fluido: lo más fluido, pero mantiene ocupada la tarjeta gráfica y consume más energía; cuando la tarjeta no da abasto, se usa Equilibrado.",
         "1920 × 1080 (the games' own)": '1920 × 1080 (original de los juegos)',
         "1920 × 1080 (the game's own)": '1920 × 1080 (original del juego)',
         'Automatic (native; 1920 × 1080 on cards with 6 GB or less)': 'Automática (nativa; 1920 × 1080 en tarjetas con 6 GB o menos)',
@@ -1790,7 +1793,7 @@ EXTRA_TRANSLATIONS = {
         'Keyboard and mouse keys': 'Teclas de teclado y ratón',
         'Xbox buttons': 'Botones de Xbox',
         'Nintendo buttons (B A Y X)': 'Botones de Nintendo (B A Y X)',
-        'Low latency': 'Baja latencia',
+        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': 'Baja latencia (NVIDIA Reflex / AMD Anti-Lag 2)',
         'Audio': 'Audio',
         'Speakers': 'Altavoces',
         'Automatic (the Windows speaker setup)': 'Automático (configuración de altavoces de Windows)',
@@ -1798,7 +1801,7 @@ EXTRA_TRANSLATIONS = {
         '5.1 surround': 'Envolvente 5.1',
         '7.1 surround': 'Envolvente 7.1',
         'What the games are told the speakers are, which sets the choices in their Audio Output menu (stereo, 5.1, 7.1). Automatic follows the Windows speaker configuration of the default playback device; set it to 5.1 or 7.1 when the games only offer stereo.': 'Lo que se indica a los juegos sobre los altavoces, que define las opciones de su menú Salida de audio (estéreo, 5.1, 7.1). Automático sigue la configuración de altavoces de Windows del dispositivo de reproducción predeterminado; elige 5.1 o 7.1 si los juegos solo ofrecen estéreo.',
-        'On + boost (NVIDIA: GPU clocks stay up)': 'Activado + boost (NVIDIA: los relojes de la GPU se mantienen altos)',
+        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'Activado + boost (NVIDIA Reflex Boost: los relojes de la GPU se mantienen altos)',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.':
         'NVIDIA Reflex en tarjetas GeForce, AMD Anti-Lag 2 en tarjetas Radeon (con un controlador reciente). El juego espera a leer el mando hasta que la GPU está lista para el siguiente cuadro, así lo que pulsas se ve antes. Ayuda más cuando la GPU es el límite; el contador de FPS lo muestra cuando está activado.',
         "PlayStation buttons (the game's own)": 'Botones de PlayStation (originales del juego)',
@@ -1848,6 +1851,7 @@ EXTRA_TRANSLATIONS = {
         'Bronze': 'Bronce',
         'Keep the controller working in the background': 'El control sigue funcionando en segundo plano',
         'The game takes the controller also while another window is in front (the game on one screen, other programs on the other). The keyboard and mouse only work while the game window is in front.': 'El juego recibe el control también mientras otra ventana está delante (el juego en una pantalla y otros programas en la otra). El teclado y el ratón solo funcionan mientras la ventana del juego está delante.',
+        'In-game menu': 'Menú del juego',
         'Walk (hold with the movement keys)': 'Caminar (mantener con las teclas de movimiento)',
         'Walk speed': 'Velocidad al caminar',
         'How far the walk key pushes the stick. Default is 65%; below about 55% the games do not move the character.': 'Cuánto empuja el stick la tecla de caminar. El valor predeterminado es 65%; por debajo de un 55% los juegos no mueven al personaje.',
@@ -1971,11 +1975,11 @@ EXTRA_TRANSLATIONS = {
         'Starts at the title screen without the Sony, Naughty Dog and Bluepoint logos and their music (they cannot be skipped with a button). All three games.':
         'Começa na tela de título sem os logotipos da Sony, Naughty Dog e Bluepoint e sua música (eles não podem ser pulados com um botão). Nos três jogos.',
         'Unlock all chapters': 'Desbloquear todos os capítulos',
-        'Every chapter in Chapter Select and the Brutal difficulty from the start, in all three games. Saves and progress are not changed; turned off, the menus show your own progress. By BilalReloaded.':
-        'Todos os capítulos em Seleção de capítulo e a dificuldade Brutal desde o início, nos três jogos. Jogos salvos e progresso não são alterados; desativado, os menus mostram seu próprio progresso. Por BilalReloaded.',
+        'Every chapter in Chapter Select and the Brutal difficulty from the start, in all three games. Saves and progress are not changed; turned off, the menus show your own progress.':
+        'Todos os capítulos em Seleção de capítulo e a dificuldade Brutal desde o início, nos três jogos. Jogos salvos e progresso não são alterados; desativado, os menus mostram seu próprio progresso.',
         'Unlock all rewards': 'Desbloquear todas as recompensas',
-        'Every reward in Bonuses (skins, weapons, render modes, art galleries, gameplay tweaks such as Slow Motion or Mirror World) and every story cutscene, in all three games; rewards that normally need the game finished first can be turned on right away. Nothing is written to the save: turned off, the menus show your own progress again. Treasures, medals and trophies are not touched. By BilalReloaded.':
-        'Todas as recompensas em Bônus (visuais, armas, modos de imagem, galerias de arte, ajustes de jogo como Câmera lenta ou Mundo espelhado) e todas as cenas da história, nos três jogos; recompensas que normalmente exigem terminar o jogo podem ser ativadas na hora. Nada é gravado no jogo salvo: desativado, os menus voltam a mostrar seu próprio progresso. Tesouros, medalhas e troféus não são alterados. Por BilalReloaded.',
+        'Every reward in Bonuses (skins, weapons, render modes, art galleries, gameplay tweaks such as Slow Motion or Mirror World) and every story cutscene, in all three games; rewards that normally need the game finished first can be turned on right away. Nothing is written to the save: turned off, the menus show your own progress again. Treasures, medals and trophies are not touched.':
+        'Todas as recompensas em Bônus (visuais, armas, modos de imagem, galerias de arte, ajustes de jogo como Câmera lenta ou Mundo espelhado) e todas as cenas da história, nos três jogos; recompensas que normalmente exigem terminar o jogo podem ser ativadas na hora. Nada é gravado no jogo salvo: desativado, os menus voltam a mostrar seu próprio progresso. Tesouros, medalhas e troféus não são alterados.',
         "Skip the friends' stats notice": 'Pular o aviso de estatísticas de amigos',
         "Continue and New Game go straight into the game: the game gets a local player name instead of 'signed out' and does not stop on the notice that friends' stats are not available. Nothing goes online.":
         "Continuar e Novo jogo entram direto no jogo: o jogo recebe um nome de jogador local em vez de 'desconectado' e não para no aviso de que as estatísticas de amigos não estão disponíveis. Nada é enviado online.",
@@ -2148,8 +2152,8 @@ EXTRA_TRANSLATIONS = {
         'Frame pacing': 'Ritmo de quadros',
         'Balanced': 'Equilibrado',
         'Smoothest (uses more GPU)': 'Mais suave (usa mais GPU)',
-        "Shows frames at even intervals for smoother motion. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the GPU busy and uses more power; best on desktop PCs.":
-            'Mostra os quadros em intervalos regulares para um movimento mais suave. Desligado: como antes. Equilibrado: um pouco mais de carga na GPU. Mais suave: o mais suave, mas mantém a GPU ocupada e consome mais energia; ideal em PCs de mesa.',
+        "Shows frames at even intervals for smoother motion. For now only on NVIDIA RTX 50-series desktop cards: on other cards and on laptops it stays off. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the graphics card busy and uses more power; when the card cannot keep up, Balanced is used instead.":
+            "Mostra os quadros em intervalos regulares para um movimento mais fluido. Por enquanto só em placas de desktop NVIDIA RTX série 50: em outras placas e em notebooks fica desligado. Desligado: como antes. Equilibrado: um pouco mais de carga na GPU. O mais fluido: o mais fluido, mas mantém a placa de vídeo ocupada e consome mais energia; quando a placa não dá conta, usa-se Equilibrado.",
         "1920 × 1080 (the games' own)": '1920 × 1080 (original dos jogos)',
         "1920 × 1080 (the game's own)": '1920 × 1080 (original do jogo)',
         'Automatic (native; 1920 × 1080 on cards with 6 GB or less)': 'Automática (nativa; 1920 × 1080 em placas com 6 GB ou menos)',
@@ -2193,7 +2197,7 @@ EXTRA_TRANSLATIONS = {
         'Keyboard and mouse keys': 'Teclas de teclado e mouse',
         'Xbox buttons': 'Botões de Xbox',
         'Nintendo buttons (B A Y X)': 'Botões de Nintendo (B A Y X)',
-        'Low latency': 'Baixa latência',
+        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': 'Baixa latência (NVIDIA Reflex / AMD Anti-Lag 2)',
         'Audio': 'Áudio',
         'Speakers': 'Alto-falantes',
         'Automatic (the Windows speaker setup)': 'Automático (configuração de alto-falantes do Windows)',
@@ -2201,7 +2205,7 @@ EXTRA_TRANSLATIONS = {
         '5.1 surround': 'Surround 5.1',
         '7.1 surround': 'Surround 7.1',
         'What the games are told the speakers are, which sets the choices in their Audio Output menu (stereo, 5.1, 7.1). Automatic follows the Windows speaker configuration of the default playback device; set it to 5.1 or 7.1 when the games only offer stereo.': 'O que é informado aos jogos sobre os alto-falantes, que define as opções do menu Saída de áudio deles (estéreo, 5.1, 7.1). Automático segue a configuração de alto-falantes do Windows do dispositivo de reprodução padrão; escolha 5.1 ou 7.1 quando os jogos só oferecem estéreo.',
-        'On + boost (NVIDIA: GPU clocks stay up)': 'Ativado + boost (NVIDIA: os clocks da GPU ficam altos)',
+        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'Ativado + boost (NVIDIA Reflex Boost: os clocks da GPU ficam altos)',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.':
         'NVIDIA Reflex em placas GeForce, AMD Anti-Lag 2 em placas Radeon (com um driver recente). O jogo espera para ler o controle até a GPU estar pronta para o próximo quadro, então o que você aperta aparece antes. Ajuda mais quando a GPU é o limite; o contador de FPS mostra quando está ativado.',
         "PlayStation buttons (the game's own)": 'Botões de PlayStation (originais do jogo)',
@@ -2251,6 +2255,7 @@ EXTRA_TRANSLATIONS = {
         'Bronze': 'Bronze',
         'Keep the controller working in the background': 'O controle continua funcionando em segundo plano',
         'The game takes the controller also while another window is in front (the game on one screen, other programs on the other). The keyboard and mouse only work while the game window is in front.': 'O jogo recebe o controle mesmo quando outra janela está em primeiro plano (o jogo em uma tela, outros programas na outra). O teclado e o mouse só funcionam enquanto a janela do jogo está em primeiro plano.',
+        'In-game menu': 'Menu dentro do jogo',
         'Walk (hold with the movement keys)': 'Andar (segurar com as teclas de movimento)',
         'Walk speed': 'Velocidade ao andar',
         'How far the walk key pushes the stick. Default is 65%; below about 55% the games do not move the character.': 'Quanto a tecla de andar empurra o analógico. O padrão é 65%; abaixo de uns 55% os jogos não movem o personagem.',
@@ -2374,11 +2379,11 @@ EXTRA_TRANSLATIONS = {
         'Starts at the title screen without the Sony, Naughty Dog and Bluepoint logos and their music (they cannot be skipped with a button). All three games.':
         'Démarre à l’écran titre sans les logos Sony, Naughty Dog et Bluepoint ni leur musique (ils ne peuvent pas être passés avec un bouton). Pour les trois jeux.',
         'Unlock all chapters': 'Débloquer tous les chapitres',
-        'Every chapter in Chapter Select and the Brutal difficulty from the start, in all three games. Saves and progress are not changed; turned off, the menus show your own progress. By BilalReloaded.':
-        'Tous les chapitres dans Sélection du chapitre et la difficulté Brutal dès le départ, dans les trois jeux. Les sauvegardes et la progression ne sont pas modifiées ; une fois désactivé, les menus affichent votre propre progression. Par BilalReloaded.',
+        'Every chapter in Chapter Select and the Brutal difficulty from the start, in all three games. Saves and progress are not changed; turned off, the menus show your own progress.':
+        'Tous les chapitres dans Sélection du chapitre et la difficulté Brutal dès le départ, dans les trois jeux. Les sauvegardes et la progression ne sont pas modifiées ; une fois désactivé, les menus affichent votre propre progression.',
         'Unlock all rewards': 'Débloquer toutes les récompenses',
-        'Every reward in Bonuses (skins, weapons, render modes, art galleries, gameplay tweaks such as Slow Motion or Mirror World) and every story cutscene, in all three games; rewards that normally need the game finished first can be turned on right away. Nothing is written to the save: turned off, the menus show your own progress again. Treasures, medals and trophies are not touched. By BilalReloaded.':
-        "Toutes les récompenses des Bonus (tenues, armes, modes de rendu, galeries d'art, réglages de jeu comme Ralenti ou Monde miroir) et toutes les cinématiques de l'histoire, dans les trois jeux ; les récompenses qui demandent normalement d'avoir fini le jeu peuvent être activées tout de suite. Rien n'est écrit dans la sauvegarde : une fois désactivé, les menus affichent à nouveau votre propre progression. Trésors, médailles et trophées ne sont pas modifiés. Par BilalReloaded.",
+        'Every reward in Bonuses (skins, weapons, render modes, art galleries, gameplay tweaks such as Slow Motion or Mirror World) and every story cutscene, in all three games; rewards that normally need the game finished first can be turned on right away. Nothing is written to the save: turned off, the menus show your own progress again. Treasures, medals and trophies are not touched.':
+        "Toutes les récompenses des Bonus (tenues, armes, modes de rendu, galeries d'art, réglages de jeu comme Ralenti ou Monde miroir) et toutes les cinématiques de l'histoire, dans les trois jeux ; les récompenses qui demandent normalement d'avoir fini le jeu peuvent être activées tout de suite. Rien n'est écrit dans la sauvegarde : une fois désactivé, les menus affichent à nouveau votre propre progression. Trésors, médailles et trophées ne sont pas modifiés.",
         "Skip the friends' stats notice": 'Passer l’avis sur les statistiques des amis',
         "Continue and New Game go straight into the game: the game gets a local player name instead of 'signed out' and does not stop on the notice that friends' stats are not available. Nothing goes online.":
         "Continuer et Nouvelle partie lancent directement le jeu : le jeu reçoit un nom de joueur local au lieu de 'déconnecté' et ne s’arrête pas sur l’avis indiquant que les statistiques des amis ne sont pas disponibles. Rien n’est envoyé en ligne.",
@@ -2552,8 +2557,8 @@ EXTRA_TRANSLATIONS = {
         'Frame pacing': 'Cadence des images',
         'Balanced': 'Équilibrée',
         'Smoothest (uses more GPU)': 'La plus fluide (sollicite plus le GPU)',
-        "Shows frames at even intervals for smoother motion. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the GPU busy and uses more power; best on desktop PCs.":
-            'Affiche les images à intervalles réguliers pour un mouvement plus fluide. Désactivée : comme avant. Équilibrée : une petite charge GPU en plus. La plus fluide : la plus fluide, mais occupe le GPU en permanence et consomme plus ; idéale sur PC de bureau.',
+        "Shows frames at even intervals for smoother motion. For now only on NVIDIA RTX 50-series desktop cards: on other cards and on laptops it stays off. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the graphics card busy and uses more power; when the card cannot keep up, Balanced is used instead.":
+            "Affiche les images à intervalles réguliers pour un mouvement plus fluide. Pour l'instant uniquement sur les cartes de bureau NVIDIA RTX série 50 : sur les autres cartes et sur les portables, il reste désactivé. Désactivé : comme avant. Équilibré : un peu plus de charge GPU. Le plus fluide : le plus fluide, mais occupe la carte graphique en permanence et consomme plus ; quand la carte ne suit pas, Équilibré est utilisé à la place.",
         "1920 × 1080 (the games' own)": '1920 × 1080 (d’origine)',
         "1920 × 1080 (the game's own)": '1920 × 1080 (d’origine)',
         'Automatic (native; 1920 × 1080 on cards with 6 GB or less)': 'Automatique (native ; 1920 × 1080 sur les cartes de 6 Go ou moins)',
@@ -2597,7 +2602,7 @@ EXTRA_TRANSLATIONS = {
         'Keyboard and mouse keys': 'Touches du clavier et de la souris',
         'Xbox buttons': 'Boutons Xbox',
         'Nintendo buttons (B A Y X)': 'Boutons Nintendo (B A Y X)',
-        'Low latency': 'Faible latence',
+        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': 'Faible latence (NVIDIA Reflex / AMD Anti-Lag 2)',
         'Audio': 'Audio',
         'Speakers': 'Haut-parleurs',
         'Automatic (the Windows speaker setup)': 'Automatique (configuration des haut-parleurs de Windows)',
@@ -2605,7 +2610,7 @@ EXTRA_TRANSLATIONS = {
         '5.1 surround': 'Surround 5.1',
         '7.1 surround': 'Surround 7.1',
         'What the games are told the speakers are, which sets the choices in their Audio Output menu (stereo, 5.1, 7.1). Automatic follows the Windows speaker configuration of the default playback device; set it to 5.1 or 7.1 when the games only offer stereo.': 'Ce qui est indiqué aux jeux sur les haut-parleurs, ce qui fixe les choix de leur menu Sortie audio (stéréo, 5.1, 7.1). Automatique suit la configuration des haut-parleurs de Windows du périphérique de lecture par défaut ; choisis 5.1 ou 7.1 si les jeux ne proposent que la stéréo.',
-        'On + boost (NVIDIA: GPU clocks stay up)': 'Activé + boost (NVIDIA : les fréquences du GPU restent hautes)',
+        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'Activé + boost (NVIDIA Reflex Boost : les fréquences du GPU restent hautes)',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.':
         'NVIDIA Reflex sur les cartes GeForce, AMD Anti-Lag 2 sur les cartes Radeon (avec un pilote récent). Le jeu attend que le GPU soit prêt pour l’image suivante avant de lire la manette : ce que vous appuyez s’affiche plus tôt. Cela aide surtout quand le GPU est la limite ; le compteur de FPS l’indique quand il est activé.',
         "PlayStation buttons (the game's own)": 'Boutons PlayStation (d’origine)',
@@ -2655,6 +2660,7 @@ EXTRA_TRANSLATIONS = {
         'Bronze': 'Bronze',
         'Keep the controller working in the background': 'La manette fonctionne aussi en arrière-plan',
         'The game takes the controller also while another window is in front (the game on one screen, other programs on the other). The keyboard and mouse only work while the game window is in front.': "Le jeu reçoit la manette même quand une autre fenêtre est au premier plan (le jeu sur un écran, d'autres programmes sur l'autre). Le clavier et la souris ne fonctionnent que lorsque la fenêtre du jeu est au premier plan.",
+        'In-game menu': 'Menu en jeu',
         'Walk (hold with the movement keys)': 'Marcher (maintenir avec les touches de déplacement)',
         'Walk speed': 'Vitesse de marche',
         'How far the walk key pushes the stick. Default is 65%; below about 55% the games do not move the character.': 'Jusqu’où la touche de marche pousse le stick. Par défaut 65 % ; en dessous d’environ 55 %, les jeux ne déplacent pas le personnage.',
@@ -2879,7 +2885,7 @@ EXTRA_TRANSLATIONS = {
         'Mouse': 'Мышь',
         'Mouse sensitivity': 'Чувствительность мыши',
         'Unlock all rewards': 'Открыть все награды',
-        'Every reward in Bonuses (skins, weapons, render modes, art galleries, gameplay tweaks such as Slow Motion or Mirror World) and every story cutscene, in all three games; rewards that normally need the game finished first can be turned on right away. Nothing is written to the save: turned off, the menus show your own progress again. Treasures, medals and trophies are not touched. By BilalReloaded.': 'Все награды в разделе «Бонусы» (облики, оружие, режимы изображения, галереи, игровые настройки вроде замедленного движения или зеркального мира) и все сюжетные ролики во всех трёх играх; награды, для которых обычно нужно пройти игру, можно включить сразу. В сохранение ничего не записывается: если выключить, меню снова показывают ваш собственный прогресс. Сокровища, медали и трофеи не затрагиваются. Автор: BilalReloaded.',
+        'Every reward in Bonuses (skins, weapons, render modes, art galleries, gameplay tweaks such as Slow Motion or Mirror World) and every story cutscene, in all three games; rewards that normally need the game finished first can be turned on right away. Nothing is written to the save: turned off, the menus show your own progress again. Treasures, medals and trophies are not touched.': 'Все награды в разделе «Бонусы» (облики, оружие, режимы изображения, галереи, игровые настройки вроде замедленного движения или зеркального мира) и все сюжетные ролики во всех трёх играх; награды, для которых обычно нужно пройти игру, можно включить сразу. В сохранение ничего не записывается: если выключить, меню снова показывают ваш собственный прогресс. Сокровища, медали и трофеи не затрагиваются.',
         'Aiming sensitivity': 'Чувствительность при прицеливании',
         'Vertical sensitivity': 'Вертикальная чувствительность',
         'Times the mouse sensitivity while aiming (right mouse button or L2): 1.00 turns as fast as looking around, 0.50 half as fast for finer aim. The in-game menu (Insert) changes it while you play.': 'Множитель чувствительности мыши при прицеливании (правая кнопка мыши или L2): 1.00 — так же быстро, как при обзоре, 0.50 — вдвое медленнее для более точного прицеливания. Меню в игре (Insert) меняет его во время игры.',
@@ -3029,7 +3035,7 @@ EXTRA_TRANSLATIONS = {
         "Don't show this after updates": 'Не показывать после обновлений',
         'Driver default (K, DLSS 4)': 'По умолчанию драйвера (K, DLSS 4)',
         "Each game's shaders are built once for your graphics card, so play does not stutter when it meets a new one. It happens on the first start, or here ahead of time.": 'Шейдеры каждой игры один раз собираются под вашу видеокарту, чтобы игра не подтормаживала, встречая новый. Это происходит при первом запуске или заранее здесь.',
-        'Every chapter in Chapter Select and the Brutal difficulty from the start, in all three games. Saves and progress are not changed; turned off, the menus show your own progress. By BilalReloaded.': 'Все главы в «Выборе главы» и сложность «Жестокий» с самого начала, во всех трёх играх. Сохранения и прогресс не меняются; если выключить, меню показывают ваш собственный прогресс. Автор: BilalReloaded.',
+        'Every chapter in Chapter Select and the Brutal difficulty from the start, in all three games. Saves and progress are not changed; turned off, the menus show your own progress.': 'Все главы в «Выборе главы» и сложность «Жестокий» с самого начала, во всех трёх играх. Сохранения и прогресс не меняются; если выключить, меню показывают ваш собственный прогресс.',
         'Field of view': 'Поле зрения',
         'Fill wide screens (wider view)': 'Заполнять широкие экраны (шире обзор)',
         'Finishing…': 'Завершение…',
@@ -3040,7 +3046,7 @@ EXTRA_TRANSLATIONS = {
         'In the background the game starts at once but stutters until it is done.': 'В фоне игра запускается сразу, но подтормаживает, пока подготовка не закончится.',
         'In the background while playing': 'В фоне во время игры',
         'Keep the controller working in the background': 'Геймпад работает и в фоне',
-        'Low latency': 'Низкая задержка',
+        'Low latency (NVIDIA Reflex / AMD Anti-Lag 2)': 'Низкая задержка (NVIDIA Reflex / AMD Anti-Lag 2)',
         'NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). The game waits to read the controller until the GPU is ready for the next frame, so what you press shows sooner. It helps most when the GPU is the limit; the FPS counter shows it when it is on.': 'NVIDIA Reflex на картах GeForce, AMD Anti-Lag 2 на картах Radeon (с недавним драйвером). Игра читает геймпад, только когда видеокарта готова к следующему кадру, поэтому нажатия видны быстрее. Больше всего помогает, когда упор в видеокарту; счётчик FPS показывает, что функция включена.',
         'Native (the window, or the screen in fullscreen)': 'Родное (окно или экран в полноэкранном режиме)',
         'Nintendo buttons (B A Y X)': 'Кнопки Nintendo (B A Y X)',
@@ -3051,7 +3057,7 @@ EXTRA_TRANSLATIONS = {
         'Off only while aiming': 'Выключено только при прицеливании',
         'Official releases': 'Официальные выпуски',
         "On (the games' own)": 'Включено (как в играх)',
-        'On + boost (NVIDIA: GPU clocks stay up)': 'Включено + ускорение (NVIDIA: частоты видеокарты не снижаются)',
+        'On + boost (NVIDIA Reflex Boost: GPU clocks stay up)': 'Включено + ускорение (NVIDIA Reflex Boost: частоты видеокарты не снижаются)',
         'On a screen or window wider than 16:9 (21:9, 32:9) gameplay shows more at the sides and fills it. Menus, loading screens and cutscene videos stay 16:9; the in-game HUD is stretched for now. Always fill never switches to 16:9 (if the switching misfires for you): menus, loading screens and videos are then stretched.': 'На экране или в окне шире 16:9 (21:9, 32:9) игровой процесс показывает больше по бокам и заполняет его. Меню, экраны загрузки и видеоролики остаются 16:9; игровой интерфейс пока растянут. «Всегда заполнять» никогда не переключается на 16:9 (если переключение у вас срабатывает неверно): тогда меню, экраны загрузки и видео растягиваются.',
         'Original picture': 'Исходная картинка',
         "Other regions' releases of a known game version. The first start then reads all the game files (about 60 GB) once to find the shaders. This can take a very long time: leave it running, a progress bar shows how far it is.": 'Издания других регионов известной версии игры. Тогда первый запуск один раз прочитает все файлы игры (около 60 ГБ), чтобы найти шейдеры. Это может занять очень много времени: не прерывайте его, полоса прогресса показывает, сколько осталось.',
@@ -3095,8 +3101,8 @@ EXTRA_TRANSLATIONS = {
         'Frame pacing': 'Равномерность кадров',
         'Balanced': 'Сбалансированно',
         'Smoothest (uses more GPU)': 'Максимально плавно (больше нагрузка на GPU)',
-        "Shows frames at even intervals for smoother motion. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the GPU busy and uses more power; best on desktop PCs.":
-            'Показывает кадры через равные промежутки для более плавного движения. Выкл.: как раньше. Сбалансированно: небольшая дополнительная нагрузка на GPU. Максимально плавно: самое плавное, но GPU всё время занят и потребляет больше энергии; лучше для настольных ПК.',
+        "Shows frames at even intervals for smoother motion. For now only on NVIDIA RTX 50-series desktop cards: on other cards and on laptops it stays off. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the graphics card busy and uses more power; when the card cannot keep up, Balanced is used instead.":
+            "Показывает кадры через равные промежутки для более плавного движения. Пока только на настольных картах NVIDIA RTX 50-й серии: на других картах и на ноутбуках остаётся выключенным. Выкл.: как раньше. Сбалансированно: немного больше нагрузки на GPU. Максимально плавно: плавнее всего, но держит видеокарту занятой и потребляет больше энергии; если карта не справляется, используется Сбалансированно.",
         'Speed': 'Скорость',
         'Spin (smoothest camera)': 'Ожидание в цикле (самая плавная камера)',
         'Spinning keeps several CPU cores busy while the game waits for work. Sleeping saves them (best for 4-8 thread CPUs) and is just as smooth.': 'Ожидание в цикле занимает несколько ядер процессора, пока игра ждёт работы. Сон экономит их (лучше всего для процессоров с 4-8 потоками) и так же плавен.',
@@ -3122,6 +3128,7 @@ EXTRA_TRANSLATIONS = {
         'Version {}': 'Версия {}',
         'Very high': 'Очень высокая',
         'Default (per anti-aliasing)': 'По умолчанию (по сглаживанию)',
+        'In-game menu': 'Меню в игре',
         'Walk (hold with the movement keys)': 'Шаг (удерживать вместе с клавишами движения)',
         'Walk speed': 'Скорость шага',
         'When': 'Когда',
@@ -4530,3 +4537,500 @@ _BUILD_ROWS = {
 for _english, _row in _BUILD_ROWS.items():
     for _code, _text in _row.items():
         EXTRA_TRANSLATIONS.setdefault(_code, {})[_english] = _text
+
+
+# Added with the in-game menu rework: the FSR 4 download rows, Camera up and down, the Xbox button style and the
+# Uncharted 2/3 quality switches (the in-game menu shows the same English texts: gpu/shim/overlay_i18n.py).
+_ADDED = {
+    'es': {
+        'AMD FSR 4 files':
+            'Archivos de AMD FSR 4',
+        'Download FSR 4 files':
+            'Descargar archivos de FSR 4',
+        'Installed':
+            'Instalado',
+        'Not installed':
+            'No instalado',
+        'Downloaded; the faster passes are not built yet':
+            'Descargado; las pasadas más rápidas aún no se han creado',
+        '{} of {} files missing':
+            'Faltan {} de {} archivos',
+        'Downloading…':
+            'Descargando…',
+        'Downloading… {} of {}':
+            'Descargando… {} de {}',
+        'Building the faster passes… {} of {}':
+            'Creando las pasadas más rápidas… {} de {}',
+        'FSR 4 download failed: {}':
+            'La descarga de FSR 4 falló: {}',
+        'spirv-cross.exe and glslangValidator.exe are missing from the bin folder':
+            'Faltan spirv-cross.exe y glslangValidator.exe en la carpeta bin',
+        "FSR 4 is not included with the port. The button downloads the FSR 4 files published by FireBurn/Q2RTX on GitHub (about 33 MB) into the fsr4_shaders folder, then builds the port's faster versions of two of their passes on this PC. The files come from that third party, not from this port, and AMD has not licensed them for this use: download them only if you are fine with that. Nothing is downloaded unless you press the button.":
+            'FSR 4 no se incluye con el port. El botón descarga los archivos de FSR 4 publicados por FireBurn/Q2RTX en GitHub (unos 33 MB) en la carpeta fsr4_shaders y luego crea en este PC las versiones más rápidas del port de dos de sus pasadas. Los archivos vienen de ese tercero, no de este port, y AMD no los ha licenciado para este uso: descárgalos solo si estás de acuerdo con eso. No se descarga nada hasta que pulses el botón.',
+        'Camera up and down':
+            'Cámara arriba y abajo',
+        'Full resolution textures':
+            'Texturas a resolución completa',
+        'Hi-res lamp and flashlight shadows':
+            'Sombras de alta resolución de lámparas y linterna',
+        'Sun shadows':
+            'Sombras del sol',
+        "PS4 (the game's own)":
+            'PS4 (original del juego)',
+        'High draws the sun’s shadows at twice the resolution in each direction (four maps of 4096 x 4096 instead of 2048 x 2048) and puts more of that detail close to the camera: finer, steadier shadows nearby, most visible at 1440p and above. Uses about 100 MB more video memory and some graphics card time; stays off on cards with little video memory.':
+            'Alta dibuja las sombras del sol al doble de resolución en cada dirección (cuatro mapas de 4096 x 4096 en vez de 2048 x 2048) y pone más de ese detalle cerca de la cámara: sombras más finas y estables de cerca, sobre todo a 1440p o más. Usa unos 100 MB más de memoria de vídeo y algo de tiempo de la tarjeta gráfica; se queda desactivada en tarjetas con poca memoria de vídeo.',
+        'Sun shadow edges':
+            'Bordes de las sombras del sol',
+        "Sharp (the game's own)":
+            'Nítidos (original del juego)',
+        'Normal':
+            'Normales',
+        'Soft':
+            'Suaves',
+        'Soft gives the sun’s shadows wider, softer edges, like sunlight through leaves; Sharp is the games’ own. Soft costs a little graphics card time. Game version 1.02 only.':
+            'Suaves da a las sombras del sol bordes más anchos y suaves, como la luz del sol entre las hojas; Nítidos es el de los juegos. Suaves cuesta algo de tiempo de la tarjeta gráfica. Solo versión 1.02 del juego.',
+        'Xbox button style':
+            'Estilo de los botones de Xbox',
+        'Hand-drawn (coloured halos)':
+            'Dibujado a mano (halos de colores)',
+        'Dark buttons (coloured letters)':
+            'Botones oscuros (letras de colores)',
+        'Uncharted 2 and 3: every texture at its full size from the start, as the developers’ debug switch does, instead of the smaller versions the games stream in first: trees, leaves and far buildings stay sharp. Uses more video memory; about 1% slower.':
+            'Uncharted 2 y 3: todas las texturas a su tamaño completo desde el principio, como hace el interruptor de depuración de los desarrolladores, en vez de las versiones más pequeñas que los juegos cargan primero: árboles, hojas y edificios lejanos se mantienen nítidos. Usa más memoria de vídeo; un 1% más lento aproximadamente.',
+        'Uncharted 2 and 3: a bigger shadow map for lamps and the flashlight, sharper shadow edges (the developers’ debug switch).':
+            'Uncharted 2 y 3: un mapa de sombras más grande para lámparas y la linterna, bordes de sombra más nítidos (el interruptor de depuración de los desarrolladores).',
+        "How the Xbox buttons look: hand-drawn pictures with coloured halos, or dark buttons with coloured letters and a softer glow. Takes effect at the next start.":
+            'Cómo se ven los botones de Xbox: las imágenes dibujadas a mano con halos de colores, o los botones oscuros con letras de colores y un brillo más suave. Se aplica en el próximo inicio.',
+        'Times the up and down speed of the normal camera only (not while aiming). That camera moves up and down along the game’s own arc, as with the right stick, which is slower than turning sideways; 2 to 4 brings it close. The in-game menu (Insert) changes it while you play.':
+            'Multiplica la velocidad vertical de la cámara normal solamente (no al apuntar). Esa cámara sube y baja siguiendo el arco propio del juego, como con el stick derecho, que es más lento que girar hacia los lados; de 2 a 4 se acerca. El menú del juego (Insert) lo cambia mientras juegas.',
+    },
+    'pt': {
+        'AMD FSR 4 files':
+            'Arquivos do AMD FSR 4',
+        'Download FSR 4 files':
+            'Baixar arquivos do FSR 4',
+        'Installed':
+            'Instalado',
+        'Not installed':
+            'Não instalado',
+        'Downloaded; the faster passes are not built yet':
+            'Baixado; as passagens mais rápidas ainda não foram criadas',
+        '{} of {} files missing':
+            'Faltam {} de {} arquivos',
+        'Downloading…':
+            'Baixando…',
+        'Downloading… {} of {}':
+            'Baixando… {} de {}',
+        'Building the faster passes… {} of {}':
+            'Criando as passagens mais rápidas… {} de {}',
+        'FSR 4 download failed: {}':
+            'O download do FSR 4 falhou: {}',
+        'spirv-cross.exe and glslangValidator.exe are missing from the bin folder':
+            'spirv-cross.exe e glslangValidator.exe não estão na pasta bin',
+        "FSR 4 is not included with the port. The button downloads the FSR 4 files published by FireBurn/Q2RTX on GitHub (about 33 MB) into the fsr4_shaders folder, then builds the port's faster versions of two of their passes on this PC. The files come from that third party, not from this port, and AMD has not licensed them for this use: download them only if you are fine with that. Nothing is downloaded unless you press the button.":
+            'O FSR 4 não vem com o port. O botão baixa os arquivos do FSR 4 publicados por FireBurn/Q2RTX no GitHub (cerca de 33 MB) para a pasta fsr4_shaders e depois cria neste PC as versões mais rápidas do port de duas das passagens deles. Os arquivos vêm desse terceiro, não deste port, e a AMD não os licenciou para este uso: baixe-os só se estiver de acordo. Nada é baixado até você apertar o botão.',
+        'Camera up and down':
+            'Câmera para cima e para baixo',
+        'Full resolution textures':
+            'Texturas em resolução total',
+        'Hi-res lamp and flashlight shadows':
+            'Sombras em alta resolução de lâmpadas e lanterna',
+        'Sun shadows':
+            'Sombras do sol',
+        "PS4 (the game's own)":
+            'PS4 (original do jogo)',
+        'High draws the sun’s shadows at twice the resolution in each direction (four maps of 4096 x 4096 instead of 2048 x 2048) and puts more of that detail close to the camera: finer, steadier shadows nearby, most visible at 1440p and above. Uses about 100 MB more video memory and some graphics card time; stays off on cards with little video memory.':
+            'Alta desenha as sombras do sol com o dobro da resolução em cada direção (quatro mapas de 4096 x 4096 em vez de 2048 x 2048) e põe mais desse detalhe perto da câmera: sombras mais finas e estáveis de perto, sobretudo em 1440p ou mais. Usa cerca de 100 MB a mais de memória de vídeo e algum tempo da placa de vídeo; fica desligada em placas com pouca memória de vídeo.',
+        'Sun shadow edges':
+            'Bordas das sombras do sol',
+        "Sharp (the game's own)":
+            'Nítidas (original do jogo)',
+        'Normal':
+            'Normais',
+        'Soft':
+            'Suaves',
+        'Soft gives the sun’s shadows wider, softer edges, like sunlight through leaves; Sharp is the games’ own. Soft costs a little graphics card time. Game version 1.02 only.':
+            'Suaves dá às sombras do sol bordas mais largas e suaves, como a luz do sol entre as folhas; Nítidas é o dos jogos. Suaves custa um pouco de tempo da placa de vídeo. Só na versão 1.02 do jogo.',
+        'Xbox button style':
+            'Estilo dos botões do Xbox',
+        'Hand-drawn (coloured halos)':
+            'Desenhado à mão (halos coloridos)',
+        'Dark buttons (coloured letters)':
+            'Botões escuros (letras coloridas)',
+        'Uncharted 2 and 3: every texture at its full size from the start, as the developers’ debug switch does, instead of the smaller versions the games stream in first: trees, leaves and far buildings stay sharp. Uses more video memory; about 1% slower.':
+            'Uncharted 2 e 3: todas as texturas no tamanho total desde o início, como faz a chave de depuração dos desenvolvedores, em vez das versões menores que os jogos carregam primeiro: árvores, folhas e prédios distantes ficam nítidos. Usa mais memória de vídeo; cerca de 1% mais lento.',
+        'Uncharted 2 and 3: a bigger shadow map for lamps and the flashlight, sharper shadow edges (the developers’ debug switch).':
+            'Uncharted 2 e 3: um mapa de sombras maior para lâmpadas e lanterna, bordas de sombra mais nítidas (a chave de depuração dos desenvolvedores).',
+        "How the Xbox buttons look: hand-drawn pictures with coloured halos, or dark buttons with coloured letters and a softer glow. Takes effect at the next start.":
+            'A aparência dos botões do Xbox: as imagens desenhadas à mão com halos coloridos, ou os botões escuros com letras coloridas e um brilho mais suave. Vale a partir da próxima inicialização.',
+        'Times the up and down speed of the normal camera only (not while aiming). That camera moves up and down along the game’s own arc, as with the right stick, which is slower than turning sideways; 2 to 4 brings it close. The in-game menu (Insert) changes it while you play.':
+            'Multiplica a velocidade vertical apenas da câmera normal (não ao mirar). Essa câmera sobe e desce seguindo o arco do próprio jogo, como com o analógico direito, o que é mais lento do que girar para os lados; de 2 a 4 chega perto. O menu do jogo (Insert) altera isso enquanto você joga.',
+    },
+    'fr': {
+        'AMD FSR 4 files':
+            'Fichiers AMD FSR 4',
+        'Download FSR 4 files':
+            'Télécharger les fichiers FSR 4',
+        'Installed':
+            'Installé',
+        'Not installed':
+            'Non installé',
+        'Downloaded; the faster passes are not built yet':
+            'Téléchargé ; les passes plus rapides ne sont pas encore construites',
+        '{} of {} files missing':
+            '{} fichiers sur {} manquent',
+        'Downloading…':
+            'Téléchargement…',
+        'Downloading… {} of {}':
+            'Téléchargement… {} sur {}',
+        'Building the faster passes… {} of {}':
+            'Construction des passes plus rapides… {} sur {}',
+        'FSR 4 download failed: {}':
+            'Échec du téléchargement de FSR 4 : {}',
+        'spirv-cross.exe and glslangValidator.exe are missing from the bin folder':
+            'spirv-cross.exe et glslangValidator.exe manquent dans le dossier bin',
+        "FSR 4 is not included with the port. The button downloads the FSR 4 files published by FireBurn/Q2RTX on GitHub (about 33 MB) into the fsr4_shaders folder, then builds the port's faster versions of two of their passes on this PC. The files come from that third party, not from this port, and AMD has not licensed them for this use: download them only if you are fine with that. Nothing is downloaded unless you press the button.":
+            'FSR 4 n’est pas fourni avec le portage. Le bouton télécharge les fichiers FSR 4 publiés par FireBurn/Q2RTX sur GitHub (environ 33 Mo) dans le dossier fsr4_shaders, puis construit sur ce PC les versions plus rapides du portage de deux de leurs passes. Les fichiers viennent de ce tiers, pas de ce portage, et AMD ne les a pas autorisés pour cet usage : ne les téléchargez que si cela vous convient. Rien n’est téléchargé tant que vous n’appuyez pas sur le bouton.',
+        'Camera up and down':
+            'Caméra haut et bas',
+        'Full resolution textures':
+            'Textures en pleine résolution',
+        'Hi-res lamp and flashlight shadows':
+            'Ombres haute résolution des lampes et de la lampe torche',
+        'Sun shadows':
+            'Ombres du soleil',
+        "PS4 (the game's own)":
+            'PS4 (d’origine)',
+        'High draws the sun’s shadows at twice the resolution in each direction (four maps of 4096 x 4096 instead of 2048 x 2048) and puts more of that detail close to the camera: finer, steadier shadows nearby, most visible at 1440p and above. Uses about 100 MB more video memory and some graphics card time; stays off on cards with little video memory.':
+            'Élevées dessine les ombres du soleil avec deux fois plus de résolution dans chaque direction (quatre cartes de 4096 x 4096 au lieu de 2048 x 2048) et place davantage de ce détail près de la caméra : des ombres plus fines et plus stables de près, surtout en 1440p et au-delà. Utilise environ 100 Mo de mémoire vidéo en plus et un peu de temps de la carte graphique ; reste désactivé sur les cartes avec peu de mémoire vidéo.',
+        'Sun shadow edges':
+            'Bords des ombres du soleil',
+        "Sharp (the game's own)":
+            'Nets (d’origine)',
+        'Normal':
+            'Normaux',
+        'Soft':
+            'Doux',
+        'Soft gives the sun’s shadows wider, softer edges, like sunlight through leaves; Sharp is the games’ own. Soft costs a little graphics card time. Game version 1.02 only.':
+            'Douces donne aux ombres du soleil des bords plus larges et plus doux, comme la lumière du soleil à travers les feuilles ; Nettes est celui des jeux. Douces coûte un peu de temps de la carte graphique. Version 1.02 du jeu uniquement.',
+        'Xbox button style':
+            'Style des boutons Xbox',
+        'Hand-drawn (coloured halos)':
+            'Dessiné à la main (halos colorés)',
+        'Dark buttons (coloured letters)':
+            'Boutons sombres (lettres colorées)',
+        'Uncharted 2 and 3: every texture at its full size from the start, as the developers’ debug switch does, instead of the smaller versions the games stream in first: trees, leaves and far buildings stay sharp. Uses more video memory; about 1% slower.':
+            'Uncharted 2 et 3 : toutes les textures à leur taille maximale dès le départ, comme le fait l’option de débogage des développeurs, au lieu des versions plus petites que les jeux chargent d’abord : arbres, feuillages et bâtiments lointains restent nets. Utilise plus de mémoire vidéo ; environ 1 % plus lent.',
+        'Uncharted 2 and 3: a bigger shadow map for lamps and the flashlight, sharper shadow edges (the developers’ debug switch).':
+            'Uncharted 2 et 3 : une carte d’ombres plus grande pour les lampes et la lampe torche, des bords d’ombre plus nets (l’option de débogage des développeurs).',
+        "How the Xbox buttons look: hand-drawn pictures with coloured halos, or dark buttons with coloured letters and a softer glow. Takes effect at the next start.":
+            'L’aspect des boutons Xbox : les images dessinées à la main avec des halos colorés, ou les boutons sombres avec des lettres colorées et une lueur plus douce. Pris en compte au prochain démarrage.',
+        'Times the up and down speed of the normal camera only (not while aiming). That camera moves up and down along the game’s own arc, as with the right stick, which is slower than turning sideways; 2 to 4 brings it close. The in-game menu (Insert) changes it while you play.':
+            'Multiplie la vitesse verticale de la caméra normale uniquement (pas en visant). Cette caméra monte et descend selon l’arc propre au jeu, comme avec le stick droit, ce qui est plus lent que de tourner sur le côté ; de 2 à 4 s’en rapproche. Le menu du jeu (Insert) le modifie pendant que vous jouez.',
+    },
+    'de': {
+        'AMD FSR 4 files':
+            'AMD-FSR-4-Dateien',
+        'Download FSR 4 files':
+            'FSR-4-Dateien herunterladen',
+        'Installed':
+            'Installiert',
+        'Not installed':
+            'Nicht installiert',
+        'Downloaded; the faster passes are not built yet':
+            'Heruntergeladen; die schnelleren Durchläufe sind noch nicht erstellt',
+        '{} of {} files missing':
+            'Es fehlen {} von {} Dateien',
+        'Downloading…':
+            'Wird heruntergeladen…',
+        'Downloading… {} of {}':
+            'Wird heruntergeladen… {} von {}',
+        'Building the faster passes… {} of {}':
+            'Die schnelleren Durchläufe werden erstellt… {} von {}',
+        'FSR 4 download failed: {}':
+            'FSR-4-Download fehlgeschlagen: {}',
+        'spirv-cross.exe and glslangValidator.exe are missing from the bin folder':
+            'spirv-cross.exe und glslangValidator.exe fehlen im Ordner bin',
+        "FSR 4 is not included with the port. The button downloads the FSR 4 files published by FireBurn/Q2RTX on GitHub (about 33 MB) into the fsr4_shaders folder, then builds the port's faster versions of two of their passes on this PC. The files come from that third party, not from this port, and AMD has not licensed them for this use: download them only if you are fine with that. Nothing is downloaded unless you press the button.":
+            'FSR 4 ist nicht im Port enthalten. Die Schaltfläche lädt die von FireBurn/Q2RTX auf GitHub veröffentlichten FSR-4-Dateien (etwa 33 MB) in den Ordner fsr4_shaders herunter und erstellt dann auf diesem PC die schnelleren Versionen des Ports für zwei ihrer Durchläufe. Die Dateien stammen von diesem Dritten, nicht von diesem Port, und AMD hat sie für diese Verwendung nicht lizenziert: Lade sie nur herunter, wenn du damit einverstanden bist. Es wird nichts heruntergeladen, bis du die Schaltfläche drückst.',
+        'Camera up and down':
+            'Kamera hoch und runter',
+        'Full resolution textures':
+            'Texturen in voller Auflösung',
+        'Hi-res lamp and flashlight shadows':
+            'Hochauflösende Schatten von Lampen und Taschenlampe',
+        'Sun shadows':
+            'Sonnenschatten',
+        "PS4 (the game's own)":
+            'PS4 (Original des Spiels)',
+        'High draws the sun’s shadows at twice the resolution in each direction (four maps of 4096 x 4096 instead of 2048 x 2048) and puts more of that detail close to the camera: finer, steadier shadows nearby, most visible at 1440p and above. Uses about 100 MB more video memory and some graphics card time; stays off on cards with little video memory.':
+            'Hoch zeichnet die Sonnenschatten mit doppelter Auflösung in jeder Richtung (vier Karten mit 4096 x 4096 statt 2048 x 2048) und legt mehr dieser Details nah an die Kamera: feinere, ruhigere Schatten in der Nähe, am deutlichsten ab 1440p. Braucht etwa 100 MB mehr Videospeicher und etwas Grafikkartenzeit; bleibt auf Karten mit wenig Videospeicher aus.',
+        'Sun shadow edges':
+            'Kanten der Sonnenschatten',
+        "Sharp (the game's own)":
+            'Scharf (Original des Spiels)',
+        'Normal':
+            'Normal',
+        'Soft':
+            'Weich',
+        'Soft gives the sun’s shadows wider, softer edges, like sunlight through leaves; Sharp is the games’ own. Soft costs a little graphics card time. Game version 1.02 only.':
+            'Weich gibt den Sonnenschatten breitere, weichere Kanten, wie Sonnenlicht durch Blätter; Scharf ist die der Spiele. Weich kostet etwas Grafikkartenzeit. Nur Spielversion 1.02.',
+        'Xbox button style':
+            'Stil der Xbox-Tasten',
+        'Hand-drawn (coloured halos)':
+            'Handgezeichnet (farbige Lichthöfe)',
+        'Dark buttons (coloured letters)':
+            'Dunkle Tasten (farbige Buchstaben)',
+        'Uncharted 2 and 3: every texture at its full size from the start, as the developers’ debug switch does, instead of the smaller versions the games stream in first: trees, leaves and far buildings stay sharp. Uses more video memory; about 1% slower.':
+            'Uncharted 2 und 3: jede Textur von Anfang an in voller Größe, wie es der Debug-Schalter der Entwickler tut, statt der kleineren Versionen, die die Spiele zuerst nachladen: Bäume, Blätter und ferne Gebäude bleiben scharf. Braucht mehr Videospeicher; etwa 1 % langsamer.',
+        'Uncharted 2 and 3: a bigger shadow map for lamps and the flashlight, sharper shadow edges (the developers’ debug switch).':
+            'Uncharted 2 und 3: eine größere Shadow-Map für Lampen und die Taschenlampe, schärfere Schattenkanten (der Debug-Schalter der Entwickler).',
+        "How the Xbox buttons look: hand-drawn pictures with coloured halos, or dark buttons with coloured letters and a softer glow. Takes effect at the next start.":
+            'Wie die Xbox-Tasten aussehen: die handgezeichneten Bilder mit farbigen Lichthöfen oder die dunklen Tasten mit farbigen Buchstaben und weicherem Glühen. Gilt ab dem nächsten Start.',
+        'Times the up and down speed of the normal camera only (not while aiming). That camera moves up and down along the game’s own arc, as with the right stick, which is slower than turning sideways; 2 to 4 brings it close. The in-game menu (Insert) changes it while you play.':
+            'Faktor für die Auf-und-ab-Geschwindigkeit nur der normalen Kamera (nicht beim Zielen). Diese Kamera bewegt sich entlang des eigenen Bogens des Spiels auf und ab, wie mit dem rechten Stick, und damit langsamer als seitliches Drehen; 2 bis 4 kommt dem nahe. Das Spielmenü (Insert) ändert den Wert, während du spielst.',
+    },
+    'it': {
+        'AMD FSR 4 files':
+            'File di AMD FSR 4',
+        'Download FSR 4 files':
+            'Scarica i file di FSR 4',
+        'Installed':
+            'Installato',
+        'Not installed':
+            'Non installato',
+        'Downloaded; the faster passes are not built yet':
+            'Scaricato; i passaggi più veloci non sono ancora stati creati',
+        '{} of {} files missing':
+            'Mancano {} file su {}',
+        'Downloading…':
+            'Download in corso…',
+        'Downloading… {} of {}':
+            'Download in corso… {} di {}',
+        'Building the faster passes… {} of {}':
+            'Creazione dei passaggi più veloci… {} di {}',
+        'FSR 4 download failed: {}':
+            'Download di FSR 4 non riuscito: {}',
+        'spirv-cross.exe and glslangValidator.exe are missing from the bin folder':
+            'spirv-cross.exe e glslangValidator.exe mancano nella cartella bin',
+        "FSR 4 is not included with the port. The button downloads the FSR 4 files published by FireBurn/Q2RTX on GitHub (about 33 MB) into the fsr4_shaders folder, then builds the port's faster versions of two of their passes on this PC. The files come from that third party, not from this port, and AMD has not licensed them for this use: download them only if you are fine with that. Nothing is downloaded unless you press the button.":
+            'FSR 4 non è incluso nel port. Il pulsante scarica i file di FSR 4 pubblicati da FireBurn/Q2RTX su GitHub (circa 33 MB) nella cartella fsr4_shaders, poi crea su questo PC le versioni più veloci del port di due dei loro passaggi. I file provengono da quella terza parte, non da questo port, e AMD non li ha concessi in licenza per questo uso: scaricali solo se per te va bene. Non viene scaricato nulla finché non premi il pulsante.',
+        'Camera up and down':
+            'Telecamera su e giù',
+        'Full resolution textures':
+            'Texture a piena risoluzione',
+        'Hi-res lamp and flashlight shadows':
+            'Ombre ad alta risoluzione di lampade e torcia',
+        'Sun shadows':
+            'Ombre del sole',
+        "PS4 (the game's own)":
+            'PS4 (originale del gioco)',
+        'High draws the sun’s shadows at twice the resolution in each direction (four maps of 4096 x 4096 instead of 2048 x 2048) and puts more of that detail close to the camera: finer, steadier shadows nearby, most visible at 1440p and above. Uses about 100 MB more video memory and some graphics card time; stays off on cards with little video memory.':
+            'Alta disegna le ombre del sole al doppio della risoluzione in ogni direzione (quattro mappe da 4096 x 4096 invece di 2048 x 2048) e mette più di quel dettaglio vicino alla telecamera: ombre più fini e stabili da vicino, soprattutto a 1440p e oltre. Usa circa 100 MB di memoria video in più e un po’ di tempo della scheda grafica; resta disattivata sulle schede con poca memoria video.',
+        'Sun shadow edges':
+            'Bordi delle ombre del sole',
+        "Sharp (the game's own)":
+            'Nitidi (originale del gioco)',
+        'Normal':
+            'Normali',
+        'Soft':
+            'Morbidi',
+        'Soft gives the sun’s shadows wider, softer edges, like sunlight through leaves; Sharp is the games’ own. Soft costs a little graphics card time. Game version 1.02 only.':
+            'Morbidi dà alle ombre del sole bordi più larghi e morbidi, come la luce del sole tra le foglie; Netti è quello dei giochi. Morbidi costa un po’ di tempo della scheda grafica. Solo versione 1.02 del gioco.',
+        'Xbox button style':
+            'Stile dei pulsanti Xbox',
+        'Hand-drawn (coloured halos)':
+            'Disegnato a mano (aloni colorati)',
+        'Dark buttons (coloured letters)':
+            'Pulsanti scuri (lettere colorate)',
+        'Uncharted 2 and 3: every texture at its full size from the start, as the developers’ debug switch does, instead of the smaller versions the games stream in first: trees, leaves and far buildings stay sharp. Uses more video memory; about 1% slower.':
+            'Uncharted 2 e 3: ogni texture a dimensione piena fin dall’inizio, come fa l’interruttore di debug degli sviluppatori, invece delle versioni più piccole che i giochi caricano per prime: alberi, foglie ed edifici lontani restano nitidi. Usa più memoria video; circa l’1% più lento.',
+        'Uncharted 2 and 3: a bigger shadow map for lamps and the flashlight, sharper shadow edges (the developers’ debug switch).':
+            'Uncharted 2 e 3: una shadow map più grande per lampade e torcia, bordi delle ombre più nitidi (l’interruttore di debug degli sviluppatori).',
+        "How the Xbox buttons look: hand-drawn pictures with coloured halos, or dark buttons with coloured letters and a softer glow. Takes effect at the next start.":
+            'L’aspetto dei pulsanti Xbox: le immagini disegnate a mano con aloni colorati, oppure i pulsanti scuri con lettere colorate e un bagliore più morbido. Ha effetto al prossimo avvio.',
+        'Times the up and down speed of the normal camera only (not while aiming). That camera moves up and down along the game’s own arc, as with the right stick, which is slower than turning sideways; 2 to 4 brings it close. The in-game menu (Insert) changes it while you play.':
+            'Moltiplica la velocità verso l’alto e verso il basso della sola telecamera normale (non durante la mira). Questa telecamera si muove in verticale lungo l’arco del gioco, come con lo stick destro, ed è più lenta della rotazione laterale; da 2 a 4 si avvicina. Il menu di gioco (Insert) lo modifica mentre giochi.',
+    },
+    'ja': {
+        'AMD FSR 4 files':
+            'AMD FSR 4 のファイル',
+        'Download FSR 4 files':
+            'FSR 4 のファイルをダウンロード',
+        'Installed':
+            'インストール済み',
+        'Not installed':
+            '未インストール',
+        'Downloaded; the faster passes are not built yet':
+            'ダウンロード済み。高速版のパスはまだ作成されていません',
+        '{} of {} files missing':
+            '{} / {} 個のファイルが不足',
+        'Downloading…':
+            'ダウンロード中…',
+        'Downloading… {} of {}':
+            'ダウンロード中… {} / {}',
+        'Building the faster passes… {} of {}':
+            '高速版のパスを作成中… {} / {}',
+        'FSR 4 download failed: {}':
+            'FSR 4 のダウンロードに失敗しました: {}',
+        'spirv-cross.exe and glslangValidator.exe are missing from the bin folder':
+            'spirv-cross.exe と glslangValidator.exe が bin フォルダーにありません',
+        "FSR 4 is not included with the port. The button downloads the FSR 4 files published by FireBurn/Q2RTX on GitHub (about 33 MB) into the fsr4_shaders folder, then builds the port's faster versions of two of their passes on this PC. The files come from that third party, not from this port, and AMD has not licensed them for this use: download them only if you are fine with that. Nothing is downloaded unless you press the button.":
+            'FSR 4 はこのポートには含まれていません。このボタンは、FireBurn/Q2RTX が GitHub で公開している FSR 4 のファイル（約 33 MB）を fsr4_shaders フォルダーにダウンロードし、そのうち 2 つのパスについて、このポート独自の高速版をこの PC 上で作成します。ファイルは第三者のもので、このポートのものではなく、AMD はこの用途でのライセンスを許諾していません。それでよい場合にのみダウンロードしてください。ボタンを押すまで何もダウンロードされません。',
+        'Camera up and down':
+            'カメラの上下',
+        'Full resolution textures':
+            'フル解像度テクスチャ',
+        'Hi-res lamp and flashlight shadows':
+            '高解像度のランプとライトの影',
+        'Sun shadows':
+            '日光の影',
+        "PS4 (the game's own)":
+            'PS4（ゲーム本来）',
+        'High draws the sun’s shadows at twice the resolution in each direction (four maps of 4096 x 4096 instead of 2048 x 2048) and puts more of that detail close to the camera: finer, steadier shadows nearby, most visible at 1440p and above. Uses about 100 MB more video memory and some graphics card time; stays off on cards with little video memory.':
+            '「高」は日光の影を縦横それぞれ 2 倍の解像度で描き（2048 x 2048 ではなく 4096 x 4096 のマップ 4 枚）、その細かさをカメラの近くに多く割り当てます。近くの影がより細かく安定し、1440p 以上で特に目立ちます。ビデオメモリを約 100 MB 多く使い、グラフィックカードの時間も少し使います。ビデオメモリの少ないカードではオフのままです。',
+        'Sun shadow edges':
+            '日光の影の輪郭',
+        "Sharp (the game's own)":
+            'シャープ（ゲーム本来）',
+        'Normal':
+            '標準',
+        'Soft':
+            'ソフト',
+        'Soft gives the sun’s shadows wider, softer edges, like sunlight through leaves; Sharp is the games’ own. Soft costs a little graphics card time. Game version 1.02 only.':
+            '「ソフト」は日光の影の縁を広く柔らかくします。「シャープ」はゲーム本来のものです。「ソフト」はグラフィックカードの時間を少し使います。ゲームのバージョン 1.02 のみ。',
+        'Xbox button style':
+            'Xbox ボタンのスタイル',
+        'Hand-drawn (coloured halos)':
+            '手描き（色付きの光彩）',
+        'Dark buttons (coloured letters)':
+            'ダークなボタン（色付きの文字）',
+        'Uncharted 2 and 3: every texture at its full size from the start, as the developers’ debug switch does, instead of the smaller versions the games stream in first: trees, leaves and far buildings stay sharp. Uses more video memory; about 1% slower.':
+            'Uncharted 2 と 3: 開発者のデバッグスイッチと同じく、最初から全テクスチャを最大サイズで読み込みます（通常はゲームが先に小さい版を読み込みます）。木、葉、遠くの建物もくっきり保たれます。ビデオメモリを多く使い、約1％遅くなります。',
+        'Uncharted 2 and 3: a bigger shadow map for lamps and the flashlight, sharper shadow edges (the developers’ debug switch).':
+            'Uncharted 2 と 3: ランプとライトの影のシャドウマップを大きくし、影の輪郭をくっきりさせます（開発者のデバッグスイッチ）。',
+        "How the Xbox buttons look: hand-drawn pictures with coloured halos, or dark buttons with coloured letters and a softer glow. Takes effect at the next start.":
+            'Xbox ボタンの見た目です。手描き画像（色付きの光彩）か、ダークなボタン（色付きの文字とやわらかい光）から選びます。次回の起動から反映されます。',
+        'Times the up and down speed of the normal camera only (not while aiming). That camera moves up and down along the game’s own arc, as with the right stick, which is slower than turning sideways; 2 to 4 brings it close. The in-game menu (Insert) changes it while you play.':
+            '通常のカメラ（照準中を除く）の上下方向の速度の倍率です。このカメラはゲーム本来の弧に沿って上下に動き、右スティックの操作と同じで横回転より遅くなります。2〜4 で近づきます。 ゲーム内メニュー（Insert）でプレイ中に変更できます。',
+    },
+    'ru': {
+        'AMD FSR 4 files':
+            'Файлы AMD FSR 4',
+        'Download FSR 4 files':
+            'Скачать файлы FSR 4',
+        'Installed':
+            'Установлено',
+        'Not installed':
+            'Не установлено',
+        'Downloaded; the faster passes are not built yet':
+            'Скачано; ускоренные проходы ещё не собраны',
+        '{} of {} files missing':
+            'Не хватает файлов: {} из {}',
+        'Downloading…':
+            'Загрузка…',
+        'Downloading… {} of {}':
+            'Загрузка… {} из {}',
+        'Building the faster passes… {} of {}':
+            'Сборка ускоренных проходов… {} из {}',
+        'FSR 4 download failed: {}':
+            'Не удалось скачать FSR 4: {}',
+        'spirv-cross.exe and glslangValidator.exe are missing from the bin folder':
+            'В папке bin отсутствуют spirv-cross.exe и glslangValidator.exe',
+        "FSR 4 is not included with the port. The button downloads the FSR 4 files published by FireBurn/Q2RTX on GitHub (about 33 MB) into the fsr4_shaders folder, then builds the port's faster versions of two of their passes on this PC. The files come from that third party, not from this port, and AMD has not licensed them for this use: download them only if you are fine with that. Nothing is downloaded unless you press the button.":
+            'FSR 4 не входит в состав порта. Кнопка скачивает файлы FSR 4, опубликованные FireBurn/Q2RTX на GitHub (около 33 МБ), в папку fsr4_shaders, а затем собирает на этом ПК ускоренные версии двух их проходов, подготовленные портом. Файлы принадлежат третьей стороне, а не этому порту, и AMD не лицензировала их для такого использования: скачивайте их, только если вас это устраивает. Пока вы не нажмёте кнопку, ничего не скачивается.',
+        'Camera up and down':
+            'Камера вверх и вниз',
+        'Full resolution textures':
+            'Текстуры в полном разрешении',
+        'Hi-res lamp and flashlight shadows':
+            'Тени ламп и фонаря в высоком разрешении',
+        'Sun shadows':
+            'Тени от солнца',
+        "PS4 (the game's own)":
+            'PS4 (как в игре)',
+        'High draws the sun’s shadows at twice the resolution in each direction (four maps of 4096 x 4096 instead of 2048 x 2048) and puts more of that detail close to the camera: finer, steadier shadows nearby, most visible at 1440p and above. Uses about 100 MB more video memory and some graphics card time; stays off on cards with little video memory.':
+            'Высокие рисуют тени от солнца с удвоенным разрешением по каждой оси (четыре карты 4096 x 4096 вместо 2048 x 2048) и отдают больше этой детализации ближе к камере: более тонкие и стабильные тени вблизи, особенно заметно от 1440p. Требует около 100 МБ видеопамяти дополнительно и немного времени видеокарты; на картах с малым объёмом видеопамяти остаётся выключенным.',
+        'Sun shadow edges':
+            'Края теней от солнца',
+        "Sharp (the game's own)":
+            'Чёткие (как в игре)',
+        'Normal':
+            'Обычные',
+        'Soft':
+            'Мягкие',
+        'Soft gives the sun’s shadows wider, softer edges, like sunlight through leaves; Sharp is the games’ own. Soft costs a little graphics card time. Game version 1.02 only.':
+            'Мягкие делают края теней от солнца шире и мягче, как солнечный свет сквозь листья; Чёткие — как в самих играх. Мягкие требуют немного времени видеокарты. Только версия игры 1.02.',
+        'Xbox button style':
+            'Стиль кнопок Xbox',
+        'Hand-drawn (coloured halos)':
+            'Нарисованные вручную (цветные ореолы)',
+        'Dark buttons (coloured letters)':
+            'Тёмные кнопки (цветные буквы)',
+        'Uncharted 2 and 3: every texture at its full size from the start, as the developers’ debug switch does, instead of the smaller versions the games stream in first: trees, leaves and far buildings stay sharp. Uses more video memory; about 1% slower.':
+            'Uncharted 2 и 3: все текстуры сразу в полном размере, как это делает отладочный переключатель разработчиков, вместо уменьшенных версий, которые игры подгружают сначала: деревья, листва и дальние здания остаются чёткими. Использует больше видеопамяти; примерно на 1% медленнее.',
+        'Uncharted 2 and 3: a bigger shadow map for lamps and the flashlight, sharper shadow edges (the developers’ debug switch).':
+            'Uncharted 2 и 3: карта теней побольше для ламп и фонаря, чёткие края теней (отладочный переключатель разработчиков).',
+        "How the Xbox buttons look: hand-drawn pictures with coloured halos, or dark buttons with coloured letters and a softer glow. Takes effect at the next start.":
+            'Как выглядят кнопки Xbox: нарисованные вручную картинки с цветными ореолами или тёмные кнопки с цветными буквами и более мягким свечением. Вступает в силу при следующем запуске.',
+        'Times the up and down speed of the normal camera only (not while aiming). That camera moves up and down along the game’s own arc, as with the right stick, which is slower than turning sideways; 2 to 4 brings it close. The in-game menu (Insert) changes it while you play.':
+            'Умножает скорость вверх-вниз только обычной камеры (не при прицеливании). Эта камера движется вверх и вниз по собственной дуге игры, как при правом стике, что медленнее поворота в стороны; значения от 2 до 4 приближают её. Меню в игре (Insert) меняет это значение во время игры.',
+    },
+}
+for _code, _texts in _ADDED.items():
+    EXTRA_TRANSLATIONS[_code].update(_texts)
+
+
+# Fullscreen resolution (2026-11-27; the in-game menu shows the same English texts).
+_FULLSCREEN_DESC = ("Fullscreen is borderless at your desktop's resolution. A lower one makes the whole picture (menus "
+                    'and HUD too) at that size and scales it to the screen, keeping its shape: no display mode change, '
+                    'so Alt+Enter and Alt+Tab stay instant. Desktop: the screen itself.')
+_FULLSCREEN = {
+    'es': {'Picture: {}': 'Imagen: {}', 'screen {} (scaled)': 'pantalla {} (escalada)',
+           'Fullscreen resolution': 'Resolución de pantalla completa',
+           "Desktop (the screen's own resolution)": 'Escritorio (la resolución de la pantalla)',
+           _FULLSCREEN_DESC: 'La pantalla completa es sin bordes a la resolución de tu escritorio. Una menor crea toda '
+           'la imagen (menús y HUD incluidos) a ese tamaño y la escala a la pantalla, manteniendo su forma: sin cambio '
+           'de modo de pantalla, así que Alt+Enter y Alt+Tab siguen siendo instantáneos. Escritorio: la propia '
+           'pantalla.'},
+    'pt': {'Picture: {}': 'Imagem: {}', 'screen {} (scaled)': 'tela {} (escalada)',
+           'Fullscreen resolution': 'Resolução de tela cheia',
+           "Desktop (the screen's own resolution)": 'Área de trabalho (a resolução da tela)',
+           _FULLSCREEN_DESC: 'A tela cheia é sem bordas na resolução da sua área de trabalho. Uma menor cria a imagem '
+           'inteira (menus e HUD também) nesse tamanho e a escala para a tela, mantendo a forma: sem troca de modo de '
+           'vídeo, então Alt+Enter e Alt+Tab continuam instantâneos. Área de trabalho: a própria tela.'},
+    'fr': {'Picture: {}': 'Image : {}', 'screen {} (scaled)': "écran {} (mis à l'échelle)",
+           'Fullscreen resolution': 'Résolution plein écran',
+           "Desktop (the screen's own resolution)": "Bureau (la résolution de l'écran)",
+           _FULLSCREEN_DESC: "Le plein écran est sans bordure à la résolution de votre bureau. Une résolution plus "
+           "basse crée toute l'image (menus et HUD compris) à cette taille et la met à l'échelle de l'écran en gardant "
+           "ses proportions : aucun changement de mode d'affichage, Alt+Entrée et Alt+Tab restent instantanés. "
+           "Bureau : l'écran lui-même."},
+    'de': {'Picture: {}': 'Bild: {}', 'screen {} (scaled)': 'Bildschirm {} (skaliert)',
+           'Fullscreen resolution': 'Vollbildauflösung',
+           "Desktop (the screen's own resolution)": 'Desktop (die Auflösung des Bildschirms)',
+           _FULLSCREEN_DESC: 'Der Vollbildmodus ist randlos in der Auflösung deines Desktops. Eine niedrigere erzeugt '
+           'das ganze Bild (auch Menüs und HUD) in dieser Größe und skaliert es auf den Bildschirm, mit gleichem '
+           'Seitenverhältnis: kein Wechsel des Anzeigemodus, Alt+Enter und Alt+Tab bleiben sofort. Desktop: der '
+           'Bildschirm selbst.'},
+    'it': {'Picture: {}': 'Immagine: {}', 'screen {} (scaled)': 'schermo {} (scalata)',
+           'Fullscreen resolution': 'Risoluzione a schermo intero',
+           "Desktop (the screen's own resolution)": 'Desktop (la risoluzione dello schermo)',
+           _FULLSCREEN_DESC: "Lo schermo intero è senza bordi alla risoluzione del desktop. Una più bassa crea "
+           "l'intera immagine (anche menu e HUD) a quella dimensione e la scala sullo schermo, mantenendone la forma: "
+           'nessun cambio di modalità video, quindi Alt+Invio e Alt+Tab restano istantanei. Desktop: lo schermo stesso.'},
+    'ja': {'Picture: {}': '画像：{}', 'screen {} (scaled)': '画面 {}（拡大）',
+           'Fullscreen resolution': 'フルスクリーン解像度',
+           "Desktop (the screen's own resolution)": 'デスクトップ（画面本来の解像度）',
+           _FULLSCREEN_DESC: 'フルスクリーンはデスクトップの解像度のボーダーレスです。低い解像度を選ぶと、メニューや HUD '
+           'を含む画面全体をその大きさで作り、縦横比を保って画面に拡大します。表示モードは切り替わらないため、'
+           'Alt+Enter と Alt+Tab はすぐに切り替わります。デスクトップ：画面そのもの。'},
+    'ru': {'Picture: {}': 'Изображение: {}', 'screen {} (scaled)': 'экран {} (масштабировано)',
+           'Fullscreen resolution': 'Разрешение полноэкранного режима',
+           "Desktop (the screen's own resolution)": 'Рабочий стол (разрешение экрана)',
+           _FULLSCREEN_DESC: 'Полноэкранный режим — без рамки, в разрешении рабочего стола. Более низкое разрешение '
+           'создаёт всё изображение (меню и HUD тоже) в этом размере и масштабирует его на экран с сохранением '
+           'пропорций: режим экрана не меняется, поэтому Alt+Enter и Alt+Tab срабатывают сразу. Рабочий стол: сам экран.'},
+}
+for _code, _texts in _FULLSCREEN.items():
+    EXTRA_TRANSLATIONS[_code].update(_texts)

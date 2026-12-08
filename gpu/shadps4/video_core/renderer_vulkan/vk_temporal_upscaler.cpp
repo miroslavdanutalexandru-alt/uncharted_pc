@@ -20,8 +20,11 @@
 
 #include <vk_mem_alloc.h>
 
+#include "bbport_sizes.h"
 #include "bbport_hdr.h"
+#include "bbport_live.h"
 #include "bbport_settings.h"
+#include "bbport_upscaler_order.h"
 #include "bbport_thumbnail.h"
 #include "bbport_saves.h"
 #include "bbport_threads.h"
@@ -47,7 +50,13 @@
 #include "video_core/renderer_vulkan/vk_low_latency.h"
 #include "video_core/texture_cache/texture_cache.h"
 
+// bbport: the crash report's recent events (shim/bbport_crash_events.cpp)
+extern "C" void bb_crash_event(const char* what, unsigned long long a, unsigned long long b);
+
 namespace Vulkan {
+
+// BB_GPU_CHECKPOINTS: our own passes between checkpoints, so a GPU crash report names them.
+void BbGpuCheckpoint(vk::CommandBuffer cmd, const char* kind, u32 a, u32 b); // vk_rasterizer.cpp
 extern std::atomic<long long> g_fade_cut_ns; // below (FadeReset)
 extern "C" float* runtime_projection_jitter_slot; // runtime_ultrawide.c (prototype), or null
 // The phase advanced on the game side (runtime_ultrawide.c): the cycle's table, its length, the frame clock; the
@@ -397,8 +406,9 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
     if (const char* res = std::getenv("BB_RENDER_RES")) {
         u32 w = 0, h = 0;
         if (std::sscanf(res, "%ux%u", &w, &h) == 2 && w && h) {
-            render_width = w & ~15u; // as runtime_patch_resolution rounds it
-            render_height = h & ~7u;
+            bb_game_size(&w, &h); // as runtime_patch_resolution patches it (bbport_sizes.h)
+            render_width = w;
+            render_height = h;
         }
     }
     // bbport (DLSS rework 3): Native at a patched size (render = output) upscales before the
@@ -407,7 +417,18 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
     if (scaled_session) {
         const char* env = std::getenv("BB_NATIVE_BEFORE_POST");
         const bool wanted = !(env && env[0] == '0');
-        early_native = wanted && render_width == target_width && render_height == target_height;
+        // Render = output as the game is patched: both sizes rounded (bb_render_scaled, the rule bb-probe's split and
+        // the scene size use; review 2026-11-27b window_scaling W1). At 1366x768 the game is 1360x768 for a render
+        // size of 1366x768 as well: compared with the raw output that was 'scaled' here while bb-probe had made the
+        // game output-size with a smaller scene, so nothing upscaled that scene. The game's size is then the
+        // upscaler's output too (the presenter scales its frames to the window, as for every native size).
+        early_native = wanted && bb_render_scaled(render_width, render_height, target_width, target_height) == 0;
+        if (early_native && (target_width != render_width || target_height != render_height)) {
+            std::printf("Upscaler: output %ux%u is the game's %ux%u\n", target_width, target_height, render_width,
+                        render_height);
+            target_width = render_width;
+            target_height = render_height;
+        }
         std::printf("Upscaler: native before post-processing %s (BB_NATIVE_BEFORE_POST; render "
                     "%ux%u, output %ux%u)\n",
                     early_native ? "on" : wanted ? "not used (scaled)" : "off", render_width,
@@ -419,8 +440,12 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
             u32 w = 0, h = 0;
             if (std::sscanf(scene, "%ux%u", &w, &h) == 2 && w >= 64 && h >= 64 && w <= render_width &&
                 h <= render_height && (w < render_width || h < render_height)) {
-                early_scene_width = w & ~1u; // half-size passes halve it exactly
-                early_scene_height = h & ~1u;
+                // as the game's own scene targets are made (runtime_scenesize.c), one rounding (review 2026-11-27b
+                // window_scaling M4: the DLSS feature made ahead had the other size); even, so half-size passes
+                // halve it exactly
+                bb_game_size(&w, &h);
+                early_scene_width = w;
+                early_scene_height = h;
                 std::printf("Upscaler: scaled before post-processing: scene %ux%u in a %ux%u game "
                             "(BB_SCALED_BEFORE_POST)\n", early_scene_width, early_scene_height,
                             render_width, render_height);
@@ -468,7 +493,68 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
     }
 }
 
+// bbport: the DLSS feature made ahead of the scene. Creating it (NVIDIA NGX: the DLSS model's CUDA kernels loaded and
+// JIT-compiled) took 0.2 s, and in some starts 10 s, inline on the recording thread at the first scene frame: the game's
+// frame job then waited for that frame's GPU end of pipe (2 s at a time) and the picture held (2026-11-27 runs t4, u2h-u2o:
+// a start straight into play took 15 s instead of 5). Here it is made on a thread of its own, behind the menus or the
+// start's cover, with its own command pool; the submission takes the graphics queue's lock. RecordDlss joins the thread
+// first and uses the feature when it is the one wanted (else makes its own, as before).
+void TemporalUpscaler::StartDlssPrecreate(u32 w, u32 h, u32 ow, u32 oh) {
+    dlss_precreate_started = true;
+    Dlss* dlss = Dlss::Get();
+    if (!dlss || !dlss->Available() || !w || !h || !ow || !oh || std::getenv("BB_NO_PRECREATE")) {
+        return;
+    }
+    const Dlss::FeatureDesc desc{w, h, ow, oh, Dlss::QualityForScale(float(ow) / float(w)), true,
+                                 BbLive::Render().dlss_model};
+    dlss_precreate_thread = std::jthread([this, desc] {
+        Common::SetCurrentThreadName("bb:DlssCreate");
+        const auto start = std::chrono::steady_clock::now();
+        const vk::Device device = instance.GetDevice();
+        const auto pool = device.createCommandPoolUnique(
+            {.flags = vk::CommandPoolCreateFlagBits::eTransient,
+             .queueFamilyIndex = instance.GetGraphicsQueueFamilyIndex()});
+        if (pool.result != vk::Result::eSuccess) {
+            return;
+        }
+        const auto buffers = device.allocateCommandBuffers(
+            {.commandPool = *pool.value, .level = vk::CommandBufferLevel::ePrimary, .commandBufferCount = 1});
+        if (buffers.result != vk::Result::eSuccess || buffers.value.empty()) {
+            return;
+        }
+        const vk::CommandBuffer cmd = buffers.value[0];
+        (void)cmd.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        const u64 usage_before = instance.GetDeviceMemoryUsage(); // fix/memfoot
+        const bool ok = Dlss::Get()->CreateFeature(cmd, desc);
+        std::printf("DLSS: feature made ahead (%ux%u -> %ux%u): driver usage %+lld MiB\n",
+                    desc.input_width, desc.input_height, desc.output_width, desc.output_height,
+                    (static_cast<long long>(instance.GetDeviceMemoryUsage()) -
+                     static_cast<long long>(usage_before)) / (1 << 20));
+        (void)cmd.end();
+        if (ok) {
+            const auto fence = device.createFenceUnique({});
+            if (fence.result == vk::Result::eSuccess) {
+                const vk::SubmitInfo submit{.commandBufferCount = 1, .pCommandBuffers = &cmd};
+                vk::Result r;
+                {
+                    std::scoped_lock lock{g_graphics_queue_mutex};
+                    r = instance.GetGraphicsQueue().submit(1, &submit, *fence.value);
+                }
+                if (r == vk::Result::eSuccess) {
+                    (void)device.waitForFences(*fence.value, VK_TRUE, UINT64_MAX);
+                }
+            }
+        }
+        std::printf("DLSS: feature %ux%u -> %ux%u made ahead of the scene in %.1f ms%s\n", desc.input_width,
+                    desc.input_height, desc.output_width, desc.output_height,
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
+                    ok ? "" : " (failed: made at the first scene frame instead)");
+        std::fflush(stdout);
+    });
+}
+
 TemporalUpscaler::~TemporalUpscaler() {
+    dlss_precreate_thread = {}; // joins
     precreate_thread = {}; // joins
     if (precreated.context) {
         ffxVkPortableUpscaleContextDestroy(precreated.context);
@@ -588,6 +674,80 @@ u32 TemporalUpscaler::SceneHeight() const {
            : Scaled() || early_native ? render_height : scene_targets.Size().height;
 }
 
+bool TemporalUpscaler::BeforePostWanted(int upscaler) const {
+    if (!scaled_session) {
+        return true; // the game's own size, not patched: always the scene (Run)
+    }
+    // Quality .. Performance: the game is patched to the render size (after) or to the output size with a smaller
+    // scene (before), by bb-probe at start.
+    if (early_scene_width != 0 || render_width != target_width || render_height != target_height) {
+        return bb_scaled_before_post(BbSettings::UpscalerName(upscaler)) != 0;
+    }
+    // Native (render = output): before the post-processing (DLSS rework 3) unless BB_NATIVE_BEFORE_POST=0;
+    // Uncharted 1 only with BB_NATIVE_BEFORE_POST=1 (rework 3d).
+    const char* env = std::getenv("BB_NATIVE_BEFORE_POST");
+    if (env && env[0] == '0') {
+        return false;
+    }
+    if (runtime_uncharted_game == 1) {
+        // FSR quality (2026-11-22): BB_FSR_U1_NATIVE_BEFORE_POST=1 lets FSR 3.1 / FSR 4 at Native in Uncharted 1 take
+        // the scene before the post-processing. Off by default (softer and less steady there, as DLSS).
+        const char* fsr_env = std::getenv("BB_FSR_U1_NATIVE_BEFORE_POST");
+        const bool fsr = upscaler == BbSettings::UpscalerFsr3 || BbSettings::IsFsr4(upscaler);
+        return (env && env[0] == '1') || (fsr && fsr_env && fsr_env[0] == '1' && !(env && env[0]));
+    }
+    return true;
+}
+
+void TemporalUpscaler::PublishOrder(int upscaler) {
+    // Which path a frame takes is fixed by the session: Run (the scene, before the post-processing) without a
+    // patched size and with early_native, RunScaledVelocity (the finished frame) otherwise.
+    const bool before = !scaled_session || early_native;
+    const int order = before ? BbSettings::OrderBeforePost : BbSettings::OrderAfterPost;
+    auto& settings = BbSettings::Get();
+    // The rule's inputs besides the environment: the session's order and the game (known a little after the start).
+    // Worked out again only when one changes: this runs for every draw into the display buffer.
+    if (const int key = order | runtime_uncharted_game << 8; key != order_key) {
+        order_key = key;
+        unsigned live = 1u << BbSettings::UpscalerOff;
+        for (int u = BbSettings::UpscalerOff + 1; u < BbSettings::UpscalerCount; ++u) {
+            if (BeforePostWanted(u) == before) {
+                live |= 1u << u;
+            }
+        }
+        settings.upscaler_live_mask.store(live, std::memory_order_relaxed);
+        settings.upscaler_order.store(order, std::memory_order_relaxed);
+    }
+    if (logged_order == order && logged_upscaler == upscaler) {
+        return;
+    }
+    const unsigned live = settings.upscaler_live_mask.load(std::memory_order_relaxed);
+    char from[48] = "start";
+    if (logged_upscaler >= 0 && logged_upscaler != upscaler) {
+        std::snprintf(from, sizeof(from), "live switch from %s", BbSettings::UpscalerName(logged_upscaler));
+    } else if (logged_upscaler >= 0) {
+        std::snprintf(from, sizeof(from), "order changed");
+    }
+    if (upscaler == BbSettings::UpscalerOff) {
+        std::printf("Upscaler order: off, no upscaler runs; the session upscales %s [%s]\n",
+                    BbSettings::UpscalerOrderName(order), from);
+    } else if (live >> upscaler & 1u) {
+        std::printf("Upscaler order: %s takes the picture %s, its own order [%s]\n",
+                    BbSettings::UpscalerName(upscaler), BbSettings::UpscalerOrderName(order), from);
+    } else {
+        // Not from the menus (SelectUpscaler keeps such a choice for the next start): a provider that failed and
+        // fell back, or a start whose BB_UPSCALER was not the upscaler that came up.
+        std::printf("Upscaler order: %s takes the picture %s, NOT its own order (a start with it upscales %s): "
+                    "the game's size was patched at start for another upscaler [%s]\n",
+                    BbSettings::UpscalerName(upscaler), BbSettings::UpscalerOrderName(order),
+                    BbSettings::UpscalerOrderName(before ? BbSettings::OrderAfterPost
+                                                         : BbSettings::OrderBeforePost), from);
+    }
+    std::fflush(stdout);
+    logged_order = order;
+    logged_upscaler = upscaler;
+}
+
 void TemporalUpscaler::TakeUpscalerChoice() {
     // bbport: the choice (the overlay, BB_PRESET_FILE) changes at any moment; the upscaler in use changes here only,
     // and never between a frame's velocity pass (BeforeDisplayPass: EnsureResources for the upscaler of that moment)
@@ -632,7 +792,7 @@ bool TemporalUpscaler::OnFrameStart() {
                 BbSettings::Get().output_res.store(output);
             }
             if (fields == 3 && provider >= 0 && provider < BbSettings::UpscalerCount) {
-                BbSettings::Get().upscaler.store(provider);
+                BbSettings::SelectUpscaler(provider); // as the menu: live, or kept for the next start
             }
             std::fclose(f);
         }
@@ -644,22 +804,8 @@ bool TemporalUpscaler::OnFrameStart() {
     // known once its code is patched, after this object is made: checked here, once.
     if (static bool checked = false; !checked && runtime_uncharted_game != 0) {
         checked = true;
-        const char* env = std::getenv("BB_NATIVE_BEFORE_POST");
-        // FSR quality (2026-11-22): BB_FSR_U1_NATIVE_BEFORE_POST=1 lets FSR 3.1 / FSR 4 started in Uncharted 1
-        // at Native take the scene before the post-processing. Off by default: the U1 jungle still view measured
-        // softer and less steady before the post (FSR 3.1 edge 271 vs 279, temporal std p99 5.8 vs 4.7; FSR 4
-        // p99 8.5 vs 5.2), as DLSS did. The scaled modes take the scene before the post in U1 too (fix 1).
-        const int start_upscaler = BbSettings::Get().startup_upscaler;
-        const bool fsr_start =
-            start_upscaler == BbSettings::UpscalerFsr3 || BbSettings::IsFsr4(start_upscaler);
-        const char* fsr_env = std::getenv("BB_FSR_U1_NATIVE_BEFORE_POST");
-        const bool fsr_before = fsr_start && fsr_env && fsr_env[0] == '1' && !(env && env[0]);
-        if (runtime_uncharted_game == 1 && early_native && !EarlyScaled() && fsr_before) {
-            std::printf("Upscaler: Uncharted 1: native before post-processing on for FSR "
-                        "(BB_FSR_U1_NATIVE_BEFORE_POST=0: on the finished frame)\n");
-        }
-        if (runtime_uncharted_game == 1 && early_native && !EarlyScaled() && !fsr_before &&
-            !(env && env[0] == '1')) {
+        if (runtime_uncharted_game == 1 && early_native && !EarlyScaled() &&
+            !BeforePostWanted(BbSettings::Get().startup_upscaler)) {
             early_native = false;
             reset = true;
             std::printf("Upscaler: Uncharted 1: native before post-processing not used (softer there); "
@@ -720,6 +866,7 @@ bool TemporalUpscaler::OnFrameStart() {
     }
     const bool changed = output_changed || applied_preset != preset || active != last_active ||
                          jitter_on != last_jitter || applied_upscaler != upscaler;
+    PublishOrder(upscaler);
     // Dynamic scene resolution scaling (live preset switching) works on all GPUs.
     // On GPUs without D32S8 blit support, UI depth is cleared instead of copied from scene.
     if (!scaled_session) {
@@ -733,6 +880,12 @@ bool TemporalUpscaler::OnFrameStart() {
             StartContextPrecreate(render_width, render_height, render_width, render_height, true,
                                   upscaler == BbSettings::UpscalerFsr3);
         }
+    }
+    // The DLSS feature for the scene ahead of it (before the post-processing, HDR input: RecordDlss's first call).
+    if (!dlss_precreate_started && enabled && scaled_session && early_native && UseDlss()) {
+        const bool scaled = early_scene_width && early_scene_height;
+        StartDlssPrecreate(scaled ? early_scene_width : render_width, scaled ? early_scene_height : render_height,
+                           render_width, render_height);
     }
     // DLSS rework 12: the scene's stand-ins at the wanted size while the upscaler is on.
     if (EarlyScaled()) {
@@ -1119,6 +1272,7 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     FfxVkPortableMemoryUsage usage{};
     usage.structSize = sizeof(usage);
     ffxVkPortableUpscaleContextGetMemoryUsage(context, &usage);
+    bb_crash_event("FSR 3.1 context made, output %llux%llu", ow, oh);
     std::printf("Upscaler: FSR 3 context %ux%u -> %ux%u (%s), %.1f MB, %.1f ms on the GPU thread "
                 "(wait for the GPU %.1f, context %.1f, pipelines %.1f%s)\n",
                 w, h, ow, oh, hdr ? "HDR scene color" : "tonemapped frame",
@@ -1880,6 +2034,7 @@ void TemporalUpscaler::Run() {
         create_info.flags = FFX_VK_PORTABLE_CONTEXT_HDR_COLOR_INPUT | FFX_VK_PORTABLE_CONTEXT_AUTO_EXPOSURE;
         create_info.maxRenderSize = {w, h};
         create_info.maxOutputSize = {ow, oh};
+        BbGpuCheckpoint(cmdbuf, "fsr3 upscale", ow, oh);
         if (const u64 issues = ffxVkPortableValidateUpscaleDispatchInfo(&create_info, &info)) {
             static bool printed = false;
             if (!printed) {
@@ -1894,6 +2049,7 @@ void TemporalUpscaler::Run() {
         } else {
             dispatched = true;
         }
+        BbGpuCheckpoint(cmdbuf, "fsr3 upscale done", ow, oh);
     }
     if (dispatched) {
         // Diagnosis (BB_DUMP_TRIGGER): this path's inputs and output, and the jitter the upscaler was told.
@@ -2993,6 +3149,7 @@ bool TemporalUpscaler::DispatchToUi(vk::CommandBuffer cmdbuf, const VideoCore::I
     create_info.maxRenderSize = {w, h};
     create_info.maxOutputSize = {ow, oh};
     bool ok = false;
+    BbGpuCheckpoint(cmdbuf, "fsr3 scaled upscale", ow, oh);
     if (const u64 issues = ffxVkPortableValidateUpscaleDispatchInfo(&create_info, &info)) {
         PrintIssues("scaled dispatch", issues);
         failed = true;
@@ -3000,6 +3157,7 @@ bool TemporalUpscaler::DispatchToUi(vk::CommandBuffer cmdbuf, const VideoCore::I
         std::printf("Upscaler: FSR 3 scaled dispatch failed\n");
         failed = true;
     } else {
+        BbGpuCheckpoint(cmdbuf, "fsr3 scaled upscale done", ow, oh);
         ok = true;
         reset = false;
         dispatched_last_frame = true;
@@ -4239,6 +4397,7 @@ bool TemporalUpscaler::RecordFsr4(vk::CommandBuffer cmdbuf, Fsr4Upscaler::Image 
         .sharpen = settings.sharpen,
         .reset = reset,
         .auto_exposure = settings.fsr4_auto_exposure,
+        .fsr411 = upscaler_in_use == BbSettings::UpscalerFsr411,
     });
     // The menu shows the reason; it outlives this frame (FSR 4 keeps its last message).
     static std::string shown;
@@ -4491,13 +4650,26 @@ bool TemporalUpscaler::RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource
                                   const Dlss::Resource& depth, u32 w, u32 h, u32 ow, u32 oh,
                                   float frame_ms, bool hdr) {
     Dlss* dlss = Dlss::Get();
-    const Dlss::FeatureDesc desc{w, h, ow, oh, Dlss::QualityForScale(float(ow) / float(w)), hdr};
+    // (the model: the frame's value, BbLive; a new one makes a new feature below, as a new size does)
+    const Dlss::FeatureDesc desc{w, h, ow, oh, Dlss::QualityForScale(float(ow) / float(w)), hdr,
+                                 BbLive::Render().dlss_model};
     bool ok = true;
+    if (dlss_precreate_thread.joinable()) {
+        dlss_precreate_thread = {}; // joins: a feature still being made ahead is waited for
+        if (!dlss->HasFeature(desc)) {
+            std::printf("DLSS: the feature made ahead is not the one wanted (%ux%u -> %ux%u): made again\n", w, h, ow, oh);
+        }
+    }
     if (!dlss->HasFeature(desc)) {
         // The previous feature may still be in use by submitted work; `cmdbuf` stays open.
         scheduler.WaitSubmitted();
+        const u64 usage_before = instance.GetDeviceMemoryUsage(); // fix/memfoot
         dlss->ReleaseFeature();
         ok = dlss->CreateFeature(cmdbuf, desc);
+        std::printf("DLSS: feature made (%ux%u -> %ux%u): driver usage %+lld MiB (the old one released)\n",
+                    w, h, ow, oh,
+                    (static_cast<long long>(instance.GetDeviceMemoryUsage()) -
+                     static_cast<long long>(usage_before)) / (1 << 20));
         reset = true;
     }
     if (ok) {

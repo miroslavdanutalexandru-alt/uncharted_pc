@@ -33,6 +33,9 @@ int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
  * code (TerminateProcess; ExitProcess could hang in libsrt's detach, and exit()'s destructors
  * waited for the GPU). Every exit of the game and every STOP go through it. */
 __attribute__((noreturn)) void runtime_quit(int code);
+/* Windows: waits (at most 2 s) until the console output written so far has reached its destination
+ * (probe.c's output writer thread); call before ending the process without runtime_quit. */
+void runtime_output_flush(void);
 /* Fault handler: a fault inside a partial remap in progress waits for it; returns 1 to retry. */
 int runtime_memory_wait_carve(uintptr_t address);
 const char *runtime_import_name(const char *name);
@@ -68,6 +71,10 @@ int runtime_file_mount(const char *guest, const char *host);
 void runtime_file_unmount(const char *guest);
 int runtime_file_translate(const char *guest, char *out, size_t size);
 int runtime_file_replace(const char *source, const char *target);
+/* runtime_file_replace, tried again for about two seconds while another program holds the target. */
+int runtime_file_replace_retried(const char *source, const char *target);
+/* A save file's complete new copy that could not replace it yet (put in place at the next mount of its folder). */
+#define RUNTIME_FILE_PENDING ".bbpending"
 int64_t runtime_file_open(const char *path, int flags, int mode);
 int64_t runtime_file_close(int fd);
 int64_t runtime_file_read(int fd, void *buffer, uint64_t size);
@@ -89,6 +96,7 @@ void *runtime_image_map(size_t size, int prot);
  * (zeroed, read/write/execute). NULL elsewhere or once it is used up. */
 void runtime_near_image_reserve(const unsigned char *image, uint64_t size);
 void *runtime_near_image_alloc(size_t size);
+int runtime_near_image_owns(uintptr_t address);
 /* The loaded game's image (guest offset 0), or 0 before it is mapped. */
 uintptr_t runtime_image_base(void);
 /* Its size in bytes (0 before it is mapped). */
@@ -99,18 +107,24 @@ int runtime_image_ready(void);
 int runtime_code_swap16(void *at, uint16_t expect, uint16_t value);
 /* Developer mode's debug text: 1 shown, 0 hidden, -1 no developer mode (runtime_pad.c). */
 int runtime_dev_text_shown(void);
+/* Shows or hides it (the in-game menu, runtime_cheats.c; F7 toggles it). 0 done or already so, -1 no developer mode. */
+int runtime_dev_text_set(int shown);
 /* Windows: reserves the PS4 user address range as a placeholder (no-op elsewhere). */
 void runtime_memory_reserve(void);
 uintptr_t runtime_ajm_resolve(const char *name);
 void runtime_ajm_report(void);
 uintptr_t runtime_audio_resolve(const char *name);
 void runtime_audio_report(void);
+int runtime_audio_side_begin(void);
+void runtime_audio_side_end(void);
 uintptr_t runtime_pad_resolve(const char *name);
 void runtime_pad_report(void);
 int runtime_pad_tool(int test, int strength);
 uintptr_t runtime_rtc_resolve(const char *name);
 const char *runtime_file_user_dir(void);
 void runtime_savedata_configure(const char *title);
+/* 1 for a title id as the PS4 has them (CUSA02343), the only form param.sfo gives a folder name (runtime_savedata.c). */
+int runtime_title_id_shape(const char *t);
 uintptr_t runtime_savedata_resolve(const char *name);
 /* Trophies (runtime_trophy.c): the folder run.py prepared for the running game (scripts/trophies.py). */
 void runtime_trophy_configure(const char *dir);
@@ -119,6 +133,7 @@ void runtime_savedata_report(void);
 /* Waits up to timeout_ms for a save in progress: 0 none, 1 it finished, -1 timed out. */
 int runtime_savedata_wait_idle(unsigned timeout_ms);
 int runtime_savedata_mounted(void);
+void runtime_savedata_finish_for_exit(void);
 /* "Quit" in the games' main menus (runtime_exit_menu.c). */
 void __attribute__((ms_abi)) runtime_exit_menu_u1_eu_add(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
                                                          const uint64_t *regs);
@@ -168,9 +183,19 @@ void __attribute__((ms_abi)) runtime_checkpoint_frame_u2_eu(uint64_t rdi, uint64
                                                            const uint64_t *regs);
 void __attribute__((ms_abi)) runtime_checkpoint_frame_u2_us(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
                                                            const uint64_t *regs);
-/* runtime_onehit.c: Uncharted 2 Npc::ComputeArmorDamage (One Hit Kills; BB_ONEHIT_LOG=1 prints each attack). */
+/* runtime_onehit.c: Uncharted 2 damage after Npc::ComputeArmorDamage's armour step (One Hit Kills; BB_ONEHIT_LOG=1
+ * prints each attack); runtime_u2_npc_damage notes the attack at the function's start (1.02). */
 void __attribute__((ms_abi)) runtime_u2_npc_damage(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
                                                           const uint64_t *regs);
+void __attribute__((ms_abi)) runtime_u2_armor_damage_100(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                         const uint64_t *regs);
+void __attribute__((ms_abi)) runtime_u2_armor_damage_102(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                         const uint64_t *regs);
+/* runtime_onehit.c: Uncharted 3 damage after Npc::ComputeArmorDamage's armour step (One Hit Kills vs body armour). */
+void __attribute__((ms_abi)) runtime_u3_armor_damage_102(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                         const uint64_t *regs);
+void __attribute__((ms_abi)) runtime_u3_armor_damage_100(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                         const uint64_t *regs);
 void __attribute__((ms_abi)) runtime_u1_jetski_skill(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
                                                      const uint64_t *regs);
 void __attribute__((ms_abi)) runtime_u1_respond_to_attack(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
@@ -237,6 +262,12 @@ void runtime_guest_callbacks_verified(const uint8_t *verified, size_t count);
  * hooks, pair2 and patch are called by runtime_patch_resolution, frame once per game frame. */
 void runtime_scenesize_prepare(unsigned char *image, uint64_t size);
 const RuntimeGuestCallback *runtime_scenesize_callbacks(size_t *count);
+/* The sun shadow cascades at the fit's start (runtime_sunshadow.c: BB_SUN_SHADOW_CASCADES=four|tight, BB_SUN_SHADOW_LOG). */
+void runtime_sunshadow_prepare(unsigned char *image, uint64_t size);
+const RuntimeGuestCallback *runtime_sunshadow_callbacks(size_t *count);
+/* U1's visibility bits guard (runtime_u1visguard.c, BB_U1_VIS_GUARD=0: off): a bits pointer that is not game memory is
+ * read as none (the 0x339ed2 job fault). */
+const RuntimeGuestCallback *runtime_u1visguard_callbacks(size_t *count);
 int runtime_scenesize_pair2(unsigned *width, unsigned *height);
 void runtime_scenesize_patch(uint8_t *code, uint64_t size);
 void runtime_scenesize_frame(void);
@@ -245,6 +276,8 @@ float *runtime_callback_xmm(const uint64_t *regs, int x);
 /* BB_PAD_TIMING=1 (diagnosis): blocking waits noted per thread (name, start, duration); the pad
  * read prints the ones since the last read. runtime_wait_begin returns 0 when off. */
 double runtime_wait_begin(void);
+/* runtime_wait_begin without its freeze point (a wait that holds a guest lock at its start: the cond waits). */
+double runtime_wait_timer(void);
 /* BB_LATENCY_TRACE=1: this thread's waits by kind since the last call (seconds), taken and reset; returns the count. */
 int runtime_frame_waits_take(const char **what, double *seconds, int max);
 void runtime_wait_end(const char *what, double start);
@@ -257,6 +290,10 @@ static inline void runtime_freeze_point(void) {
     if (__builtin_expect(runtime_freeze_flag, 0)) runtime_freeze_wait();
 }
 void runtime_freeze_guest(int on);
+/* runtime_thread.c: the freeze's reasons (bits, runtime_freeze_reason) and how often the game ran again after one. */
+void runtime_freeze_reason(unsigned reason,int on,const char *why);
+unsigned runtime_freeze_reasons(void);
+unsigned runtime_freeze_resume_count(void);
 void runtime_wait_print(double now);
 void runtime_wait_caller(uint64_t caller, uint64_t arg);
 #endif

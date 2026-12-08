@@ -63,6 +63,17 @@ void SetObjectName(vk::Device device, const HandleType& handle, const char* form
     SetObjectName(device, handle, debug_name);
 }
 
+// bbport: a Vulkan call that reports the device lost goes to DeviceLost (vk_semaphore.cpp: the
+// driver's fault description and, with BB_GPU_CHECKPOINTS=1, the passes in flight), not to the
+// assertion below, which printed only the result. g_crash_device: set once the device is made.
+[[noreturn]] void DeviceLost(vk::Device device);
+extern VkDevice g_crash_device;
+inline void CheckDeviceLost(vk::Result r) {
+    if (r == vk::Result::eErrorDeviceLost && g_crash_device) {
+        DeviceLost(vk::Device{g_crash_device});
+    }
+}
+
 template <StringLiteral msg = "">
 static void Check(vk::Result r) {
     // bbport: a lost device is a GPU crash, not a port bug. Report the driver's fault info, the

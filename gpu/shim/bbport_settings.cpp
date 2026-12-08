@@ -1,15 +1,27 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_settings.h"
 
+#include "bbport_live.h"
+
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <map>
 #include <string>
+#include <thread>
 #include <string_view>
+#include <utility>
+#include <vector>
 #ifdef _WIN32
+#include <io.h>
 #include <windows.h>
 #include <dxgi1_6.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace BbSettings {
@@ -107,6 +119,57 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.reactive_max = Clamp(f, 0.0f, 1.0f);
     } else if (key == "debug_view") {
         v.debug_view = std::clamp(i, 0, DebugViewCount - 1);
+    } else if (key == "perf_display") {
+        v.show_fps = value == "fps" || value == "full";
+        v.show_fps_graph = value == "full";
+    } else if (key.rfind("perf_show_", 0) == 0) {
+        for (unsigned bit = 0; bit < std::size(PerfShowNames); ++bit) {
+            if (key.compare(10, std::string::npos, PerfShowNames[bit]) == 0) {
+                if (i != 0) {
+                    v.perf_show.fetch_or(1u << bit);
+                } else {
+                    v.perf_show.fetch_and(~(1u << bit));
+                }
+            }
+        }
+    } else if (key == "perf_look") {
+        v.perf_look = value == "uncharted" ? PerfLookUncharted : value == "minimal" ? PerfLookMinimal : PerfLookClassic;
+    } else if (key == "perf_tint") {
+        v.perf_sepia = value == "sepia";
+    } else if (key == "perf_size") {
+        v.perf_size = Clamp(f, 70.0f, 160.0f) / 100.0f;
+    } else if (key == "perf_opacity") {
+        v.perf_opacity = Clamp(f, 0.0f, 100.0f) / 100.0f;
+    } else if (key == "perf_graph_height") {
+        v.perf_graph_height = Clamp(f, 50.0f, 250.0f) / 100.0f;
+    } else if (key == "perf_graph_frames") {
+        v.perf_graph_frames = std::clamp(i, 30, PerfGraphFramesMax);
+    } else if (key == "journal_look") {
+        v.journal_look = value == "a" ? 0 : value == "b" ? 1 : 2;
+    } else if (key == "body_font") {
+        // (no option of the menu: the faces are compared through BB_BODY_FONT and the menu script's `bodyfont`)
+        static constexpr const char* fonts[] = {"auto", "source", "fira", "garamond", "crimson", "bundled"};
+        static constexpr const char* long_names[] = {"auto", "source_sans", "fira_sans", "eb_garamond", "crimson_pro",
+                                                     "bundled"};
+        v.body_font = 0;
+        for (int font = 0; font < 6; ++font) {
+            if (value == fonts[font] || value == long_names[font]) {
+                v.body_font = font;
+            }
+        }
+    } else if (key == "menu_style") {
+        v.menu_style = value == "classic" ? 0 : value == "uncharted" ? 1 : 2;
+    } else if (key == "menu_sounds") {
+        v.menu_sounds = Clamp(f, 0.0f, 100.0f) / 100.0f;
+    } else if (key == "menu_size") {
+        v.menu_size = Clamp(f, 70.0f, 160.0f) / 100.0f;
+    } else if (key == "perf_corner") {
+        static constexpr const char* corners[] = {"top_left", "top_right", "bottom_left", "bottom_right"};
+        for (int c = 0; c < 4; ++c) {
+            if (value == corners[c]) {
+                v.perf_corner = c;
+            }
+        }
     } else if (key == "show_fps") {
         v.show_fps = i != 0;
     } else if (key == "gyro_aim") {
@@ -129,6 +192,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.live_resolution = value == "auto" ? -1 : std::clamp(i, 0, 1);
     } else if (key == "hdr_paper_white") {
         v.hdr_paper_white = Clamp(f, 80.0f, 500.0f);
+    } else if (key == "hdr_ui_nits") {
+        v.hdr_ui_nits = Clamp(f, 60.0f, 400.0f);
     } else if (key == "hdr_peak_nits") {
         if (value == "auto") {
             const float nits = DisplayPeakNits();
@@ -195,23 +260,19 @@ Values& Get() {
     return values;
 }
 
+// The keys Load took from an environment variable (env_keys): Snapshot leaves them out, so the file keeps its own.
+static std::vector<std::string> environment_keys;
+
 void Load() {
     auto& v = Get();
     for (int e = 0; e < EffectCount; ++e) {
         v.effects[e] = Effects[e].default_on;
     }
-    if (FILE* file = std::fopen(Path(), "r")) {
-        char line[256];
-        while (std::fgets(line, sizeof(line), file)) {
-            std::string text{line};
-            text.erase(text.find_last_not_of(" \t\r\n") + 1);
-            const auto eq = text.find('=');
-            if (text.empty() || text[0] == '#' || eq == std::string::npos) {
-                continue;
-            }
-            Set(v, text.substr(0, eq), text.substr(eq + 1));
-        }
-        std::fclose(file);
+    const auto pairs = ReadFile();
+    for (const auto& [key, value] : pairs) {
+        Set(v, key, value);
+    }
+    if (!pairs.empty()) {
         std::printf("Settings: %s\n", Path());
     }
     // Environment overrides (scripts, A/B tests).
@@ -240,10 +301,15 @@ void Load() {
         {"BB_HDR_SCENE_MODE", "hdr_scene_mode"},  {"BB_HDR_KNEE", "hdr_knee"},
         {"BB_HDR_SPLIT", "hdr_split"},
         {"BB_HDR_STRENGTH", "hdr_strength"},      {"BB_HDR_HUD_VIVID", "hdr_hud_vivid"},
+        // the performance display (test runs): BB_PERF_DISPLAY=off|fps|full, BB_PERF_CORNER=top_left|...|bottom_right
+        {"BB_PERF_DISPLAY", "perf_display"},      {"BB_PERF_CORNER", "perf_corner"},
+        // the menu's text font, for comparing the faces: BB_BODY_FONT=source|fira|garamond|crimson|bundled|auto
+        {"BB_BODY_FONT", "body_font"},
     };
     for (const auto& [env, key] : env_keys) {
         if (const char* value = std::getenv(env)) {
             Set(v, key, value);
+            environment_keys.emplace_back(key);
         }
     }
     // The launcher's Fullscreen switch decides at start (BB_FULLSCREEN, always set by the launchers):
@@ -258,6 +324,7 @@ void Load() {
         }
     }
     v.startup_preset = v.preset;
+    Remember(Snapshot());   // (the game's own values at the start, for WriteFile)
     v.startup_upscaler = v.upscaler;
     v.startup_object_motion = v.object_motion;
     v.startup_character_motion = v.character_motion;
@@ -341,59 +408,247 @@ bool ResolutionNeedsRestart() {
          (v.upscaler == UpscalerTaa) != (v.startup_upscaler == UpscalerTaa));
 }
 
-void Save() {
-    const auto& v = Get();
-    FILE* file = std::fopen(Path(), "w");
+namespace {
+
+/// The file's lines, of any length, without their line ends; false without a file.
+// The file's lines. Missing: there is no file (an empty store). Unreadable: there is one, but it could not be read for
+// half a second (the launcher replacing it, an antivirus or backup tool holding it): never taken for an empty one,
+// which a write would then fill with only the game's keys.
+enum class Read { Ok, Missing, Unreadable };
+Read ReadLines(std::vector<std::string>& lines) {
+    for (int attempt = 0;; ++attempt) {
+        lines.clear();
+        errno = 0;
+        std::FILE* file = std::fopen(Path(), "rb");
+        if (!file && errno == ENOENT) {
+            return Read::Missing;
+        }
+        if (file) {
+            std::string text;
+            char buffer[4096];
+            size_t n;
+            while ((n = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+                text.append(buffer, n);
+            }
+            const bool failed = std::ferror(file) != 0;
+            std::fclose(file);
+            if (!failed) {
+                for (size_t start = 0; start < text.size();) {
+                    size_t end = text.find('\n', start);
+                    if (end == std::string::npos) {
+                        end = text.size();
+                    }
+                    std::string line = text.substr(start, end - start);
+                    line.erase(line.find_last_not_of('\r') + 1);
+                    lines.push_back(std::move(line));
+                    start = end + 1;
+                }
+                return Read::Ok;
+            }
+        }
+        if (attempt >= 10) {
+            std::printf("Settings: %s could not be read\n", Path());
+            return Read::Unreadable;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
+std::string Trim(const std::string& text) {
+    const auto first = text.find_first_not_of(" \t");
+    return first == std::string::npos ? std::string{} : text.substr(first, text.find_last_not_of(" \t") - first + 1);
+}
+
+/// A `key=value` line as the launcher reads it (Options.cs ReadIni): key and value trimmed, a '#' line a comment.
+bool ParseLine(const std::string& line, std::string& key, std::string& value) {
+    const auto eq = line.find('=');
+    if (eq == std::string::npos || Trim(line).rfind('#', 0) == 0) {
+        return false;
+    }
+    key = Trim(line.substr(0, eq));
+    value = Trim(line.substr(eq + 1));
+    return true;
+}
+
+} // namespace
+
+std::vector<std::pair<std::string, std::string>> ReadFile() {
+    std::vector<std::pair<std::string, std::string>> pairs;
+    std::vector<std::string> lines;
+    ReadLines(lines);
+    std::string key, value;
+    for (const std::string& line : lines) {
+        if (ParseLine(line, key, value)) {
+            pairs.emplace_back(key, value);
+        }
+    }
+    return pairs;
+}
+
+namespace {
+// The game's own value of each key as it last took it in or wrote it (Remember, WriteFile): a key the game has not
+// changed since then is not written over a value another program (the launcher, while the game runs) put in the
+// file meanwhile.
+std::map<std::string, std::string> known;
+} // namespace
+
+void Remember(const std::vector<std::pair<std::string, std::string>>& pairs) {
+    for (const auto& [key, value] : pairs) {
+        known[key] = value;
+    }
+}
+
+bool WriteWhole(const std::string& path, const std::string& text) {
+    const std::string temporary = path + ".tmp";
+    std::FILE* file = std::fopen(temporary.c_str(), "wb");
     if (!file) {
-        std::printf("Settings: cannot write %s\n", Path());
-        return;
+        return false;
     }
-    char sharpness[16];
-    if (v.sharpness_auto) {
-        std::snprintf(sharpness, sizeof(sharpness), "auto");
-    } else {
-        std::snprintf(sharpness, sizeof(sharpness), "%.2f", v.sharpness.load());
+    bool ok = std::fwrite(text.data(), 1, text.size(), file) == text.size() && std::fflush(file) == 0;
+    // On the disk before the rename: a power cut leaves the old file or the new one, never an empty one.
+#ifdef _WIN32
+    ok = ok && _commit(_fileno(file)) == 0;
+#else
+    ok = ok && fsync(fileno(file)) == 0;
+#endif
+    ok = std::fclose(file) == 0 && ok;
+    // A reader holding the file without delete sharing (an antivirus, a backup tool) for a moment: tried again.
+    bool moved = false;
+    for (int attempt = 0; ok && !moved && attempt <= 20; ++attempt) {
+        if (attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+#ifdef _WIN32
+        moved = MoveFileExA(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+        moved = std::rename(temporary.c_str(), path.c_str()) == 0;
+#endif
     }
-    std::fprintf(file,
-                 "# bbport settings (in-game menu: Insert / L3+R3)\n"
-                 "upscaler=%s\npreset=%d\nsharpen=%d\nsharpness=%s\njitter=%d\n"
-                 "reactive_mask=%d\nobject_motion=%d\ncharacter_motion=%d\nreactive_scale=%.2f\nreactive_threshold=%.2f\n"
-                 "reactive_max=%.2f\n"
-                 "debug_view=%d\nshow_fps=%d\nshow_fps_graph=%d\ngyro_aim=%d\nfsr4_auto_exposure=%d\nfsr4_invert_jitter=%d\n"
-                 "display_mode=%s\n",
-                 UpscalerName(v.upscaler), v.preset.load(), int(v.sharpen.load()),
-                 sharpness, int(v.jitter.load()), int(v.reactive.load()),
-                 int(v.object_motion.load()), int(v.character_motion.load()),
-                 v.reactive_scale.load(), v.reactive_threshold.load(), v.reactive_max.load(),
-                 v.debug_view.load(), int(v.show_fps.load()), int(v.show_fps_graph.load()),
-                 int(v.gyro_aim.load()),
-                 int(v.fsr4_auto_exposure.load()), int(v.fsr4_invert_jitter.load()),
-                 DisplayModeName(v.display_mode));
+    if (!moved) {
+        std::remove(temporary.c_str());
+    }
+    return moved;
+}
+
+bool Apply(const std::string& key, const std::string& value) {
+    // The options taken over at a frame boundary (bbport_live.h); false: this session cannot take the value over.
+    if (BbLive::Handles(key)) {
+        return BbLive::Request(key, value);
+    }
+    Set(Get(), key, value);
+    return true;
+}
+
+std::vector<std::pair<std::string, std::string>> Snapshot() {
+    const auto& v = Get();
+    std::vector<std::pair<std::string, std::string>> pairs;
+    // (the keys a variable set at start are left out, below: a test's or a script's values are not the player's)
+    const auto flag = [&](const char* key, bool value) { pairs.emplace_back(key, value ? "1" : "0"); };
+    const auto whole = [&](const char* key, int value) { pairs.emplace_back(key, std::to_string(value)); };
+    const auto real = [&](const char* key, float value, const char* format = "%.2f") {
+        char text[32];
+        std::snprintf(text, sizeof(text), format, value);
+        pairs.emplace_back(key, text);
+    };
+    pairs.emplace_back("upscaler", UpscalerName(NextStartUpscaler()));
+    whole("preset", v.preset);
+    flag("sharpen", v.sharpen);
+    if (v.sharpness_auto) pairs.emplace_back("sharpness", "auto"); else real("sharpness", v.sharpness);
+    flag("jitter", v.jitter);
+    flag("reactive_mask", v.reactive);
+    flag("object_motion", v.object_motion);
+    flag("character_motion", v.character_motion);
+    real("reactive_scale", v.reactive_scale);
+    real("reactive_threshold", v.reactive_threshold);
+    real("reactive_max", v.reactive_max);
+    whole("debug_view", v.debug_view);
+    flag("show_fps", v.show_fps);
+    flag("show_fps_graph", v.show_fps_graph);
+    flag("gyro_aim", v.gyro_aim); // bbport
+    pairs.emplace_back("display_mode", DisplayModeName(v.display_mode)); // bbport
+    flag("fsr4_auto_exposure", v.fsr4_auto_exposure);
+    flag("fsr4_invert_jitter", v.fsr4_invert_jitter);
     // Read by patches.py at start.
     for (int e = 0; e < EffectCount; ++e) {
-        std::fprintf(file, "%s=%d\n", Effects[e].key, int(v.effects[e].load()));
+        flag(Effects[e].key, v.effects[e]);
     }
-    std::fprintf(file, "model_lod=%d\noutput_res=%dx%d\n", v.model_lod.load(),
-                 OutputWidths[v.output_res], OutputHeights[v.output_res]);
-    std::fprintf(file, "frame_gen=%s\nframe_gen_multiplier=%d\n", FrameGenName(v.frame_gen),
-                 v.frame_gen_multiplier.load());
+    whole("model_lod", v.model_lod);
+    pairs.emplace_back("output_res", std::to_string(OutputWidths[v.output_res]) + "x" +
+                                         std::to_string(OutputHeights[v.output_res]));
+    pairs.emplace_back("frame_gen", FrameGenName(v.frame_gen));
+    whole("frame_gen_multiplier", v.frame_gen_multiplier);
     // Read by run.sh at start.
-    std::fprintf(file, "live_resolution=%s\n", v.live_resolution < 0 ? "auto"
-                                                  : v.live_resolution ? "1" : "0");
-    std::fprintf(file,
-                 "hdr_paper_white=%.0f\nhdr_peak_nits=%.0f\nhdr_exposure=%.2f\nhdr_saturation=%.2f\n"
-                 "hdr_highlight_saturation=%.2f\nhdr_contrast=%.2f\nhdr_chrominance=%.2f\n"
-                 "hdr_blowout=%.2f\nhdr_hue_correction=%.2f\nhdr_per_channel=%d\nhdr_sdr_gamma=%.2f\n"
-                 "hdr_sdr_saturation=%.2f\nhdr_highlight_start=%.2f\nhdr_gamut_expansion=%.2f\n",
-                 v.hdr_paper_white.load(), v.hdr_peak_nits.load(), v.hdr_exposure.load(),
-                 v.hdr_saturation.load(), v.hdr_highlight_saturation.load(), v.hdr_contrast.load(),
-                 v.hdr_chrominance.load(), v.hdr_blowout.load(), v.hdr_hue_correction.load(),
-                 int(v.hdr_per_channel.load()), v.hdr_sdr_gamma.load(), v.hdr_sdr_saturation.load(),
-                 v.hdr_highlight_start.load(), v.hdr_gamut_expansion.load());
-    std::fprintf(file, "hdr_scene_mode=%d\nhdr_knee=%.2f\nhdr_strength=%.2f\nhdr_hud_vivid=%d\n",
-                 v.hdr_scene_mode.load(), v.hdr_knee.load(), v.hdr_strength.load(),
-                 int(v.hdr_hud_vivid.load()));
-    std::fclose(file);
+    pairs.emplace_back("live_resolution", v.live_resolution < 0 ? "auto" : v.live_resolution ? "1" : "0");
+    real("hdr_paper_white", v.hdr_paper_white, "%.0f");
+    real("hdr_peak_nits", v.hdr_peak_nits, "%.0f");
+    real("hdr_exposure", v.hdr_exposure);
+    real("hdr_saturation", v.hdr_saturation);
+    real("hdr_highlight_saturation", v.hdr_highlight_saturation);
+    real("hdr_contrast", v.hdr_contrast);
+    real("hdr_chrominance", v.hdr_chrominance);
+    real("hdr_blowout", v.hdr_blowout);
+    real("hdr_hue_correction", v.hdr_hue_correction);
+    flag("hdr_per_channel", v.hdr_per_channel);
+    real("hdr_sdr_gamma", v.hdr_sdr_gamma);
+    real("hdr_sdr_saturation", v.hdr_sdr_saturation);
+    real("hdr_highlight_start", v.hdr_highlight_start);
+    real("hdr_gamut_expansion", v.hdr_gamut_expansion);
+    whole("hdr_scene_mode", v.hdr_scene_mode);
+    real("hdr_knee", v.hdr_knee);
+    real("hdr_strength", v.hdr_strength);
+    flag("hdr_hud_vivid", v.hdr_hud_vivid);
+    std::erase_if(pairs, [](const auto& pair) {
+        return std::find(environment_keys.begin(), environment_keys.end(), pair.first) != environment_keys.end();
+    });
+    return pairs;
+}
+
+bool WriteFile(const std::vector<std::pair<std::string, std::string>>& pairs) {
+    // The file's other lines stay as they are (comments, keys of the launcher this build does not know).
+    std::vector<std::string> lines;
+    const Read read = ReadLines(lines);
+    if (read == Read::Unreadable) {
+        std::printf("Settings: %s not written (it could not be read)\n", Path());
+        return false;
+    }
+    if (read == Read::Missing) {
+        lines.emplace_back("# Uncharted PC settings (the launcher and the in-game menu, Insert or L3+R3)");
+    }
+    std::vector<bool> written(pairs.size(), false);
+    std::string key, value;
+    for (std::string& line : lines) {
+        if (!ParseLine(line, key, value)) {
+            continue;
+        }
+        for (size_t i = 0; i < pairs.size(); ++i) {
+            if (pairs[i].first != key) {
+                continue;
+            }
+            written[i] = true;
+            // Not changed by the game since it last took it in or wrote it, and changed in the file meanwhile (the
+            // launcher, while the game runs): the file's value stays.
+            const auto was = known.find(key);
+            if (was == known.end() || was->second != pairs[i].second || value == pairs[i].second) {
+                line = key + "=" + pairs[i].second;
+            }
+        }
+    }
+    for (size_t i = 0; i < pairs.size(); ++i) {
+        if (!written[i]) {
+            lines.push_back(pairs[i].first + "=" + pairs[i].second);
+        }
+    }
+    // Through a temporary file and a rename: a crash mid-write leaves the old file.
+    std::string text;
+    for (const std::string& line : lines) {
+        text += line + "\n";
+    }
+    if (!WriteWhole(Path(), text)) {
+        std::printf("Settings: cannot write %s\n", Path());
+        return false;
+    }
+    Remember(pairs);
+    return true;
 }
 
 void ResetHdr() {
@@ -520,6 +775,55 @@ float AutoSharpness(int upscaler) {
         return env && env[0] ? Clamp(float(std::atof(env)), 0.0f, 2.0f) : 0.2f;
     }();
     return upscaler == UpscalerFsr3 ? fsr3 : IsFsr4(upscaler) ? fsr4 : 0.2f;
+}
+
+int UpscalerOrderNow() {
+    return Get().upscaler_order.load(std::memory_order_relaxed);
+}
+
+bool UpscalerSwitchLive(int upscaler) {
+    if (upscaler < 0 || upscaler >= UpscalerCount) {
+        return false;
+    }
+    return upscaler == UpscalerOff || (Get().upscaler_live_mask.load(std::memory_order_relaxed) >> upscaler & 1u);
+}
+
+bool SelectUpscaler(int upscaler) {
+    auto& v = Get();
+    if (upscaler < 0 || upscaler >= UpscalerCount) {
+        return false;
+    }
+    if (UpscalerSwitchLive(upscaler)) {
+        const int pending = v.pending_upscaler.exchange(-1);
+        if (pending >= 0) {
+            std::printf("Upscaler: %s chosen, live: the choice of %s for the next start is dropped\n",
+                        UpscalerName(upscaler), UpscalerName(pending));
+        }
+        v.upscaler = upscaler;
+        return true;
+    }
+    if (v.pending_upscaler.exchange(upscaler) != upscaler) {
+        const int order = UpscalerOrderNow();
+        std::printf("Upscaler: %s chosen: applies after a restart (it takes the picture %s; this session was "
+                    "started for %s, which upscales %s: the game's size is patched at start). %s stays in use\n",
+                    UpscalerName(upscaler),
+                    UpscalerOrderName(order == OrderBeforePost ? OrderAfterPost : OrderBeforePost),
+                    UpscalerName(v.startup_upscaler), UpscalerOrderName(order), UpscalerName(v.upscaler));
+        std::fflush(stdout);
+    }
+    return false;
+}
+
+int NextStartUpscaler() {
+    const auto& v = Get();
+    const int pending = v.pending_upscaler.load();
+    return pending >= 0 ? pending : v.upscaler.load();
+}
+
+const char* UpscalerOrderName(int order) {
+    return order == OrderBeforePost  ? "before the post-processing"
+           : order == OrderAfterPost ? "after the post-processing (the finished frame)"
+                                     : "in an order not known yet";
 }
 
 const char* FrameGenName(int frame_gen) {

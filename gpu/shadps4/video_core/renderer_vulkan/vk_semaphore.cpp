@@ -1,8 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 #include <iterator>
 #include <limits>
 #include <vector>
@@ -11,9 +14,12 @@
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
 #include "common/assert.h"
+#include "core/libraries/videoout/game_frame.h"
 #ifdef _WIN32
 // windows.h would clash with WAIT_TIMEOUT below.
 extern "C" __declspec(dllimport) int __stdcall TerminateProcess(void* process, unsigned int code);
+extern "C" void runtime_output_flush(void); // src/probe.c
+extern "C" void runtime_crash_dump_now(void); // src/probe.c: user/crash.dmp, every thread's stack
 extern "C" __declspec(dllimport) void* __stdcall GetCurrentProcess();
 #endif
 
@@ -32,6 +38,10 @@ extern bool g_device_fault_ext;
 namespace VideoCore {
 void DumpBuffersNear(u64 address);
 }
+void BbCrashEventsPrint(); // shim/bbport_crash_events.cpp
+namespace BbGpuShaders {
+void Print(); // shim/bbport_gpu_shaders.cpp: the shaders in the unfinished work
+}
 namespace Vulkan {
 
 // bbport: the device a GPU crash report is read from, registered by Instance::CreateDevice.
@@ -46,11 +56,40 @@ void SetDeviceLostDevice(vk::Device device) {
     DeviceLost(g_device_lost_device);
 }
 
+// bbport: a device-lost report is being written (DeviceLost); other threads that see the loss,
+// and assertions (assert_fail_impl), wait for it instead of ending the game first.
+std::atomic<bool> g_device_lost_reporting{false};
+thread_local bool device_lost_reporter = false;
+
+void WaitForDeviceLostReport() {
+    if (!g_device_lost_reporting.load() || device_lost_reporter) {
+        return;
+    }
+    // The reporter ends the game when done; 20 s at most (a report that hangs does not hang the
+    // game for ever).
+    for (int i = 0; i < 200; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    std::fflush(stdout);
+#ifdef _WIN32
+    runtime_output_flush();
+#endif
+}
+
 // bbport: the GPU crashed (device lost). The driver's description of the fault is printed and
 // the game ends: every later GPU wait would fail the same way (it used to wait forever).
 // Also called where a submission or present reports the loss (vk_semaphore.h).
 [[noreturn]] void DeviceLost(vk::Device device) {
-    std::printf("GPU crash: the graphics device was lost\n");
+    // Every thread with GPU work sees the loss: the first one reports and ends the game, the
+    // others wait for that (their reports would interleave with it).
+    if (g_device_lost_reporting.exchange(true)) {
+        WaitForDeviceLostReport();
+        std::_Exit(5); // (the report never finished: end without it)
+    }
+    device_lost_reporter = true;
+    char game_frame[96];
+    std::printf("GPU crash: the graphics device was lost (%s)\n",
+                Libraries::VideoOut::GameFrameText(game_frame, sizeof(game_frame), true));
     if (device && g_device_fault_ext && VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceFaultInfoEXT) {
         const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceFaultInfoEXT;
         VkDeviceFaultCountsEXT counts{.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
@@ -96,6 +135,8 @@ void SetDeviceLostDevice(vk::Device device) {
     if (g_gpu_checkpoint_report) {
         g_gpu_checkpoint_report();
     }
+    BbCrashEventsPrint();
+    BbGpuShaders::Print();
     if (g_gpu_crash_context) {
         g_gpu_crash_context();
     }
@@ -104,7 +145,12 @@ void SetDeviceLostDevice(vk::Device device) {
     }
     std::fflush(stdout);
 #ifdef _WIN32
+    // The CPU side at the loss (which thread submitted or waited where): a dump like a fault's, for the
+    // report zip. After the report, so a dump that fails or times out (15 s) costs nothing of it.
+    runtime_crash_dump_now();
+    std::fflush(stdout);
     // bbport: no DLL detach code (ExitProcess could hang in libsrt's; see runtime_quit).
+    runtime_output_flush();
     TerminateProcess(GetCurrentProcess(), 5);
 #endif
     std::_Exit(5);
@@ -176,10 +222,23 @@ void Semaphore::Wait(u64 tick) {
             DeviceLost(instance.GetDevice());
         }
         if (!reported && g_gpu_stall_report) {
-            std::printf("GPU stall: waiting 5 s for tick %llu of timeline %p\n",
+            char game_frame[96];
+            std::printf("GPU stall: waiting 5 s for tick %llu of timeline %p (%s)\n",
                         static_cast<unsigned long long>(tick),
-                        reinterpret_cast<void*>(static_cast<VkSemaphore>(Handle())));
+                        reinterpret_cast<void*>(static_cast<VkSemaphore>(Handle())),
+                        Libraries::VideoOut::GameFrameText(game_frame, sizeof(game_frame), true));
             g_gpu_stall_report();
+#ifndef _WIN32
+            // bbport (BB_GPU_CHECKPOINTS=1): the draws the GPU last reached, on a stall too.
+            // NVIDIA on Linux hangs the channel after a shader MMU fault (Xid 13, then 109)
+            // without ever reporting the device lost, so DeviceLost's report never comes.
+            // (Not on Windows: there a hang ends in a device lost (TDR), whose report has them,
+            // and Vulkan allows reading checkpoints only from a lost device.)
+            if (g_gpu_checkpoint_report) {
+                g_gpu_checkpoint_report();
+                std::fflush(stdout);
+            }
+#endif
         }
         reported = true;
     }

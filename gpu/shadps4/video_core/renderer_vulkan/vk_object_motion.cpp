@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 #include <vk_mem_alloc.h>
 #include <xxhash.h>
@@ -18,6 +19,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_vram.h"
 
 namespace Vulkan {
 
@@ -301,9 +303,19 @@ ObjectMotion::ObjectMotion(const Instance& instance_, Scheduler& scheduler_)
     }
     void* mapped = nullptr;
     u64 params_address = 0, positions_address = 0;
+    // feature/low-vram (BB_LEAN_MOTION, on; =0: the full buffer always): the position history (2 x 4 Mi vertices of
+    // 16 bytes, 128 MiB of video memory) is written and read only for draws ObjectMotion::PrepareDraw gave a parameter,
+    // which only character motion vectors do (Shader::MotionVectors::characters, fixed before this). Without them
+    // every motion draw has parameter 0, whose entry (zeroed below) holds no vertices: its shader branches around
+    // both accesses (EmitVertexMotion). The buffer is then a small one; its address stays non-zero, as the pipelines'
+    // motion selection needs (motion_possible), and reaches the shaders as a push constant (MotionPushData), so their
+    // code is the same.
+    lean_positions = !Shader::MotionVectors::characters && Vram::OnUnlessZero("BB_LEAN_MOTION");
+    const vk::DeviceSize positions_size =
+        lean_positions ? vk::DeviceSize(64) << 10 : vk::DeviceSize(1 + 2 * PositionsPerFrame) * 16;
     if (!CreateBuffer(instance, vk::DeviceSize(1 + FrameSlots * ParamsPerFrame) * 32, true,
                       params_buffer, params_allocation, &mapped, params_address) ||
-        !CreateBuffer(instance, vk::DeviceSize(1 + 2 * PositionsPerFrame) * 16, false,
+        !CreateBuffer(instance, positions_size, false,
                       positions_buffer, positions_allocation, nullptr, positions_address)) {
         std::printf("Object motion: buffer creation failed, off\n");
         return;
@@ -324,8 +336,11 @@ ObjectMotion::ObjectMotion(const Instance& instance_, Scheduler& scheduler_)
     }
     // (The motion shaders embed these addresses: a twin the driver keeps from an earlier start is found again only
     // when they are the same.)
-    std::printf("Object motion: on (%u vertices per frame; buffers at %llx, %llx)\n", PositionsPerFrame,
-                (unsigned long long)params_address, (unsigned long long)positions_address);
+    std::printf("Object motion: on (%u vertices per frame; buffers at %llx, %llx)%s\n", PositionsPerFrame,
+                (unsigned long long)params_address, (unsigned long long)positions_address,
+                lean_positions ? "; no position history: character motion vectors are off (128 MiB of video "
+                                 "memory saved; BB_LEAN_MOTION=0: kept)"
+                               : "");
 }
 
 ObjectMotion::~ObjectMotion() {
@@ -343,7 +358,9 @@ void ObjectMotion::OnFrameStart() {
     if (!enabled) {
         return;
     }
-    FlushPairing();
+    // (Released before the scheduler calls below: a submission there runs FlushPairing.)
+    std::unique_lock pairing_lk{pairing_mutex};
+    FlushPairingLocked();
     if (BbStats::enabled && (frame % 600) == 0 && history.stats.draws) {
         const auto& s = history.stats;
         std::printf("Object motion: %llu draws, %llu stored, %llu with history, %llu unmatched, "
@@ -436,13 +453,15 @@ void ObjectMotion::OnFrameStart() {
         index_ranges.Trim(frame);
     }
     const u32 slot = u32(frame % FrameSlots);
-    // Do not overwrite host parameters still referenced by queued GPU work.
-    if (params_ticks[slot]) {
-        scheduler.Wait(params_ticks[slot]);
-        params_ticks[slot] = 0;
-    }
     params_used = 0;
     check_params_used = 0;
+    const u64 slot_tick = std::exchange(params_ticks[slot], 0);
+    pairing_lk.unlock();
+    // Do not overwrite host parameters still referenced by queued GPU work. (Nothing is deferred here: a
+    // submission's FlushPairing has nothing to write.)
+    if (slot_tick) {
+        scheduler.Wait(slot_tick);
+    }
     written = false;
     scheduler.EndRendering();
     // Last frame's stores must be visible to this frame's loads. Also finish old reads
@@ -460,7 +479,12 @@ void ObjectMotion::OnFrameStart() {
 
 u32 ObjectMotion::PrepareDraw(const DrawInfo& draw) {
     last_load = false;
-    if (!enabled || BbToggle::Disabled(1u << 29) || params_used >= ParamsPerFrame) {
+    // (lean_positions: no history buffer to store into; only character motion vectors come here, and they are off)
+    if (!enabled || lean_positions || BbToggle::Disabled(1u << 29)) {
+        return 0;
+    }
+    std::scoped_lock lk{pairing_mutex};
+    if (params_used >= ParamsPerFrame) {
         return 0;
     }
     ++(draw.placement ? placed : unplaced);
@@ -477,7 +501,7 @@ u32 ObjectMotion::PrepareDraw(const DrawInfo& draw) {
     }
     if (!stored.allocation.store) {
         // No room left for its positions this frame: it gets a parameter only with a load, which the pairing gives.
-        FlushPairing();
+        FlushPairingLocked();
         auto allocation = stored.allocation;
         history.Pair(draw, allocation);
         const u32 index = allocation.load ? NextParam() : 0;
@@ -488,17 +512,21 @@ u32 ObjectMotion::PrepareDraw(const DrawInfo& draw) {
         }
         return index;
     }
-    // A store: the draw has a parameter whatever the pairing finds (FlushPairing).
+    // A store: the draw has a parameter whatever the pairing finds (FlushPairing). It is written now with no load,
+    // and FlushPairing adds the load: a submission of this draw that FlushPairing has not seen yet (another thread
+    // submitting while this one records: code review 2026-11-27 #1) reads this draw's own store, never an old
+    // parameter of another draw from four frames before.
     const u32 index = NextParam();
+    WriteParam(index, stored.allocation);
     deferred.push_back({draw, stored.allocation.store, index, 0});
     // BB_TWIN_USAGE_LOG asks after each draw whether it had history (LastDrawHadHistory): paired at once then.
     if (TwinUsageLogOn()) {
-        FlushPairing();
+        FlushPairingLocked(deferred.size() - 1);
     }
     return index;
 }
 
-void ObjectMotion::FlushPairing() {
+void ObjectMotion::FlushPairingLocked(size_t own) {
     if (deferred.empty()) {
         return;
     }
@@ -517,13 +545,13 @@ void ObjectMotion::FlushPairing() {
         auto allocation = allocation_of(d);
         if (history.PairExact(d.draw, allocation, i)) {
             d.load = allocation.load;
-            WriteParam(d.index, allocation);
+            WriteLoad(d.index, d.load);
         }
     }
     history.PairRest([&](u32 i, u32 load) {
         auto& d = deferred[i];
         d.load = load;
-        WriteParam(d.index, allocation_of(d));
+        WriteLoad(d.index, d.load);
     });
     if (history_check) {
         for (const auto& d : deferred) {
@@ -534,7 +562,9 @@ void ObjectMotion::FlushPairing() {
         MotionCost::Add(MotionCost::BFlushDraws, deferred.size());
         MotionCost::Add(MotionCost::BFlushCycles, __rdtsc() - start);
     }
-    last_load = deferred.back().load != 0;
+    if (own < deferred.size()) {
+        last_load = deferred[own].load != 0;
+    }
     deferred.clear();
 }
 
@@ -556,6 +586,15 @@ void ObjectMotion::WriteParam(u32 index, const Motion::History::Allocation& allo
     param[5] = allocation.first_instance;
     param[6] = allocation.instances;
     param[7] = 0;
+}
+
+void ObjectMotion::WriteLoad(u32 index, u32 load) {
+    if (!load) {
+        return; // as WriteParam left it
+    }
+    u32* param = params_mapped + index * 8;
+    param[1] = load;
+    param[3] = Shader::MotionVectors::FlagStore | Shader::MotionVectors::FlagLoad;
 }
 
 void ObjectMotion::CheckAllocation(const DrawInfo& draw, const Motion::History::Allocation& allocation, u32 index) {
@@ -581,7 +620,17 @@ void ObjectMotion::EnsureImage(u32 width, u32 height) {
     }
     const auto device = instance.GetDevice();
     if (image) {
+        static u32 lines = 0;
+        if (lines < 16) {
+            ++lines;
+            std::printf("Object motion: motion image %ux%u -> %ux%u (frame %llu)\n", image_width, image_height, width,
+                        height, (unsigned long long)frame);
+        }
         scheduler.Finish();
+    } else {
+        // fix/memfoot: whether the image exists at all (it is port-only video memory).
+        std::printf("Object motion: motion image made at %ux%u (%u MiB, RGBA32F; frame %llu)\n", width, height,
+                    static_cast<u32>((u64{width} * height * 16) >> 20), (unsigned long long)frame);
     }
     view.reset();
     image_layout = vk::ImageLayout::eUndefined;
@@ -611,6 +660,14 @@ void ObjectMotion::EnsureImage(u32 width, u32 height) {
 
 void ObjectMotion::Attach(RenderState& state, u32 width, u32 height) {
     constexpr u32 slot = Shader::MotionVectors::Output;
+    // With the character vectors the image only grows (review 2026-11-27 #4): a motion pass of another size in the
+    // frame (a reduced stand-in pass and a full one, Uncharted's aligned larger targets) draws into its top left,
+    // which the compose pass accepts (PrepareRead). Recreating it for each size cost a full wait for the GPU on
+    // the recording thread and cleared the vectors the frame's earlier passes had written.
+    if (Shader::MotionVectors::characters && image) {
+        width = std::max(width, image_width);
+        height = std::max(height, image_height);
+    }
     EnsureImage(width, height);
     auto& attachment = state.color_attachments[slot];
     attachment = {};

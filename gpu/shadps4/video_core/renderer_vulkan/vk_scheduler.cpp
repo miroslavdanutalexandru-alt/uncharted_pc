@@ -21,13 +21,16 @@
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/landing_gate.h"
 #include "bbport_toggles.h"
+#include "video_core/renderer_vulkan/vk_vram.h"
 #include "bbport_trace.h"
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/thread.h"
+#include "core/libraries/videoout/game_frame.h"
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_low_latency.h"
+#include "video_core/renderer_vulkan/vk_present_release.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_draw_pipe.h"
 #include "bbport_threads.h"
@@ -35,6 +38,10 @@
 #include "video_core/renderer_vulkan/vk_object_motion.h"
 
 #include <chrono>
+
+namespace BbGpuShaders { // shim/bbport_gpu_shaders.cpp
+void Submitted(std::uint64_t tick, const std::atomic<std::uint64_t>* gpu_tick);
+} // namespace BbGpuShaders
 
 namespace Vulkan {
 
@@ -102,6 +109,14 @@ struct GpuBusy {
 
 std::mutex Scheduler::submit_mutex;
 
+vk::Result Scheduler::WaitDeviceIdle(vk::Device device) {
+    // The same order as everywhere else: the submit lock first, then a queue's own (no thread
+    // holds two queue locks at once).
+    std::scoped_lock submit_lock{submit_mutex};
+    std::scoped_lock queue_locks{g_graphics_queue_mutex, g_release_queue_mutex, g_side_queue_mutex};
+    return device.waitIdle();
+}
+
 extern void (*g_gpu_stall_report)();
 extern "C" void (*bbgpu_thread_stack_dump)(const char* reason); // bbgpu.cpp
 bool (*g_draw_pipe_busy)() = nullptr;
@@ -127,13 +142,15 @@ std::vector<std::pair<const Scheduler*, const Instance*>> g_schedulers;
 
 void Scheduler::ReportStall() {
     std::scoped_lock lk{g_recent_mutex};
+    char game_frame[96];
+    Libraries::VideoOut::GameFrameText(game_frame, sizeof(game_frame), true);
     for (const auto& [scheduler, inst] : g_schedulers) {
         const VkSemaphore timeline = scheduler->work_semaphore.Handle();
         const auto [result, value] = inst->GetDevice().getSemaphoreCounterValue(timeline);
-        std::printf("GPU stall: scheduler %p timeline %p: GPU reached %llu, next tick %llu\n",
+        std::printf("GPU stall: scheduler %p timeline %p: GPU reached %llu, next tick %llu (%s)\n",
                     static_cast<const void*>(scheduler), static_cast<void*>(timeline),
                     static_cast<unsigned long long>(value),
-                    static_cast<unsigned long long>(scheduler->work_semaphore.CurrentTick()));
+                    static_cast<unsigned long long>(scheduler->work_semaphore.CurrentTick()), game_frame);
         scheduler->ReportBreadcrumbs();
     }
     const u64 count = std::min<u64>(g_recent_count, g_recent.size());
@@ -146,7 +163,7 @@ void Scheduler::ReportStall() {
             std::printf(" %p=%llu", static_cast<void*>(r.wait_semaphore[w]),
                         static_cast<unsigned long long>(r.wait_value[w]));
         }
-        std::printf("\n");
+        std::printf(" (%s)\n", game_frame);
     }
     std::fflush(stdout);
     // bbport: a tick nobody submits means the port's threads wait for each other: their stacks
@@ -157,7 +174,8 @@ void Scheduler::ReportStall() {
 }
 
 Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
-    : instance{instance}, work_semaphore{instance}, command_pool{instance, &work_semaphore} {
+    : instance{instance}, work_semaphore{instance}, command_pool{instance, &work_semaphore},
+      gpu_timer{instance} {
     {
         std::scoped_lock lk{g_recent_mutex};
         g_schedulers.emplace_back(this, &instance);
@@ -201,12 +219,19 @@ void Scheduler::CreateBreadcrumbBuffer() {
     const auto requirements = device.getBufferMemoryRequirements(buffer);
     const auto properties = instance.GetPhysicalDevice().getMemoryProperties();
     const auto wanted = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    // System RAM first (BilalReloaded's 0.8.4): with resizable BAR the first host-visible type is video memory, and
+    // after the reset that follows a lost device it read 0 ("every checkpoint before 0 finished", RTX 5080). The
+    // counter must outlive the GPU's reset; video memory only when there is no host-visible system memory.
     u32 type = ~0u;
-    for (u32 i = 0; i < properties.memoryTypeCount; ++i) {
-        if ((requirements.memoryTypeBits & (1u << i)) &&
-            (properties.memoryTypes[i].propertyFlags & wanted) == wanted) {
-            type = i;
-            break;
+    for (int pass = 0; pass < 2 && type == ~0u; ++pass) {
+        for (u32 i = 0; i < properties.memoryTypeCount; ++i) {
+            const auto flags = properties.memoryTypes[i].propertyFlags;
+            const bool device_local = bool(flags & vk::MemoryPropertyFlagBits::eDeviceLocal);
+            if ((requirements.memoryTypeBits & (1u << i)) && (flags & wanted) == wanted &&
+                (pass == 1 || !device_local)) {
+                type = i;
+                break;
+            }
         }
     }
     if (type == ~0u) {
@@ -794,6 +819,11 @@ bool Scheduler::SegmentsEnabled() const {
     return busy && busy->owner == this;
 }
 
+u32 Scheduler::SegmentLabel() const {
+    auto* busy = GpuBusy::Get(instance);
+    return busy ? busy->last_label : 0;
+}
+
 void Scheduler::MarkSegment(u32 label) {
     auto* busy = GpuBusy::Get(instance);
     if (!busy || busy->owner != this) {
@@ -823,6 +853,7 @@ void Scheduler::AllocateWorkerCommandBuffers(bool invalidate_dynamic) {
 
     current_cmdbuf = command_pool.Commit();
     Check(current_cmdbuf.begin(begin_info));
+    gpu_timer.Begin(current_cmdbuf); // bbport: the performance display's GPU time (full mode only)
     if (auto* busy = GpuBusy::Get(instance); busy && busy->owner == this) {
         const u32 slot = u32(busy->next++ % GpuBusy::Slots);
         current_cmdbuf.resetQueryPool(busy->pool, slot * 2, 2);
@@ -849,6 +880,7 @@ void Scheduler::AllocateWorkerCommandBuffers(bool invalidate_dynamic) {
 }
 
 void Scheduler::SubmitOnRecorder(u64 signal_value) {
+    gpu_timer.End(current_cmdbuf, signal_value);
     Check(current_cmdbuf.end());
     const vk::Semaphore timeline = work_semaphore.Handle();
     const vk::TimelineSemaphoreSubmitInfo timeline_si = {
@@ -872,14 +904,19 @@ void Scheduler::SubmitOnRecorder(u64 signal_value) {
     vk::Result submit_result;
     {
         std::scoped_lock queue_lk{g_graphics_queue_mutex};
+        const Vram::SpanTimer submit_timer{Vram::queue_submits, Vram::queue_submit_ns,
+                                           Vram::queue_submit_max_ns};
         submit_result = instance.GetGraphicsQueue().submit(submit_info, nullptr);
     }
     if (submit_result == vk::Result::eErrorDeviceLost) {
-        std::printf("Device lost during submit\n");
+        char game_frame[96];
+        std::printf("Device lost during submit (%s)\n",
+                    Libraries::VideoOut::GameFrameText(game_frame, sizeof(game_frame)));
         DeviceLost(instance.GetDevice());
     }
     g_async_submits_done.fetch_add(1, std::memory_order_release);
     work_semaphore.Refresh();
+    gpu_timer.Collect(work_semaphore);
     AllocateWorkerCommandBuffers(false);
 }
 
@@ -946,6 +983,10 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     }
 #endif
     const u64 signal_value = work_semaphore.NextTick();
+    if (on_submit) {
+        // bbport: the draw scheduler's work since the last submission goes out as this tick (device-lost report)
+        BbGpuShaders::Submitted(signal_value, work_semaphore.KnownGpuTickAddress());
+    }
 
 #if TRACY_GPU_ENABLED
     auto* profiler_ctx = instance.GetProfilerContext();
@@ -1019,6 +1060,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         current_cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, busy->pool,
                                       u32(busy->open) * 2 + 1);
     }
+    gpu_timer.End(current_cmdbuf, signal_value);
     Check(current_cmdbuf.end());
 
     const vk::Semaphore timeline = work_semaphore.Handle();
@@ -1065,14 +1107,19 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     vk::Result submit_result;
     {
         std::scoped_lock queue_lk{g_graphics_queue_mutex};
+        const Vram::SpanTimer submit_timer{Vram::queue_submits, Vram::queue_submit_ns,
+                                           Vram::queue_submit_max_ns};
         submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
     }
     if (submit_result == vk::Result::eErrorDeviceLost) {
-        std::printf("Device lost during submit\n");
+        char game_frame[96];
+        std::printf("Device lost during submit (%s)\n",
+                    Libraries::VideoOut::GameFrameText(game_frame, sizeof(game_frame)));
         DeviceLost(instance.GetDevice());
     }
 
     work_semaphore.Refresh();
+    gpu_timer.Collect(work_semaphore);
     if (busy_timed) {
         busy->pending.push_back({u32(busy->open), signal_value, std::chrono::steady_clock::now()});
         busy->open = -1;

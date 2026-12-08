@@ -225,6 +225,71 @@ class SwitchFileTests(unittest.TestCase):
             result = LAUNCHER.switch_version(self.install, source, '0.3.6.65', 0)
         return result, started, shown, log.read_text() if log.exists() else ''
 
+    def update(self, package, **patches):
+        """install_update from the downloaded release in package (the installer's PORT_DIR), no wait or window."""
+        started, shown = [], []
+        windll = type('Windll', (), {'user32': type('User32', (), {
+            'MessageBoxW': staticmethod(lambda _w, text, _t, _f: shown.append(text))})})
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(LAUNCHER, 'wait_for_process', lambda _pid: None))
+            stack.enter_context(patch.object(LAUNCHER.ctypes, 'windll', windll, create=True))
+            stack.enter_context(patch.object(LAUNCHER, 'SWITCH_LOG', self.temp / 'switch.log'))
+            stack.enter_context(patch.object(LAUNCHER.subprocess, 'Popen', lambda args, **_k: started.append(args)))
+            stack.enter_context(patch.object(LAUNCHER.webbrowser, 'open', lambda _url: None))
+            stack.enter_context(patch.object(LAUNCHER, 'PORT_DIR', package))
+            for name, value in patches.items():
+                stack.enter_context(patch.object(LAUNCHER, name, value))
+            result = LAUNCHER.install_update(self.install, 0)
+        return result, started, shown
+
+    def test_an_update_installs_by_renames_and_keeps_the_old_release(self):
+        (self.install / 'release.txt').write_text('v0.3.6.65')
+        (self.install / 'bin' / 'only_in_065.dll').write_text('old')
+        package = make_release(self.temp / 'update' / 'new', '0.3.6.66')
+        (package / 'release.txt').write_text('v0.3.6.66')
+        downloaded = tree(package)
+        result, started, shown = self.update(package)
+        self.assertEqual((result, shown), (0, []))
+        self.assertEqual(started, [[str(self.install / 'Uncharted.exe')]])
+        now = tree(self.install)
+        self.assertEqual({k: v for k, v in now.items() if k.split('/')[0] in LAUNCHER.PROGRAM_FILES}, downloaded)
+        self.assertNotIn('bin/only_in_065.dll', now)  # no file of the old release left among the new one
+        self.assertEqual({k: v for k, v in now.items() if k.split('/')[0] in LAUNCHER.SWITCH_KEEP
+                          and not k.startswith('versions/')}, self.player_files)
+        kept = self.install / 'versions' / '0.3.6.65'
+        self.assertTrue(LAUNCHER.whole_release(kept))
+        self.assertEqual((kept / 'bin' / 'only_in_065.dll').read_text(), 'old')
+        self.assertEqual(tree(package), downloaded)  # the installer's own folder: copied, never moved
+
+    def test_an_update_over_a_file_in_use_leaves_the_old_release_whole(self):
+        original = tree(self.install)
+        package = make_release(self.temp / 'update' / 'new', '0.3.6.66')
+        real_rename = os.rename
+
+        def held_dll(src, dst):
+            if Path(src).name == 'bin' and Path(src).parent == self.install:
+                raise PermissionError('bb-probe.exe is running')
+            return real_rename(src, dst)
+        with patch.object(LAUNCHER.os, 'rename', held_dll), patch.object(LAUNCHER.time, 'sleep', lambda _s: None):
+            result, started, shown = self.update(package)
+        self.assertEqual(result, 1)
+        self.assertEqual({k: v for k, v in tree(self.install).items() if not k.startswith('versions/')}, original)
+        self.assertEqual(len(shown), 1)
+        self.assertIn('bb-probe.exe is running', shown[0])
+        self.assertEqual(started, [[str(self.install / 'Uncharted.exe')]])   # the old launcher opens again
+        self.assertFalse((self.install / 'versions' / LAUNCHER.INCOMING_DIR).exists())
+
+    def test_no_update_or_switch_while_a_game_of_the_installation_runs(self):
+        original = tree(self.install)
+        package = make_release(self.temp / 'update' / 'new', '0.3.6.66')
+        held = lambda role, _folder=None: role == 'game'  # noqa: E731
+        result, started, shown = self.update(package, held=held)
+        self.assertEqual((result, len(shown), len(started)), (1, 1, 1))
+        self.assertEqual(tree(self.install), original)
+        result, started, shown, _log = self.switch(make_release(self.temp / 'download', '0.3.6.64'), held=held)
+        self.assertEqual((result, len(shown), len(started)), (1, 1, 1))
+        self.assertEqual(tree(self.install), original)
+
     def test_a_failed_prune_after_the_switch_still_restarts_and_succeeds(self):
         old = make_release(self.temp / 'download', '0.3.6.64')
 
@@ -347,6 +412,59 @@ class SwitchFileTests(unittest.TestCase):
         self.assertFalse((self.install / 'user' / 'stray.txt').exists())
 
 
+class StuckSwitchTests(unittest.TestCase):
+    """A version change the C# launcher could not undo (its journal stays in versions/): no switch, prune or Remove
+    backups touches versions/ until it is undone."""
+    def setUp(self):
+        self.temp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.temp, True)
+        self.install = make_release(self.temp / 'install', '0.3.6.65')
+        self.backup = make_release(self.install / 'versions' / '0.3.6.64', '0.3.6.64')
+        (self.install / 'versions' / LAUNCHER.SWITCH_JOURNAL).write_text('{}')
+
+    def test_nothing_switches_or_deletes_while_stuck(self):
+        before = tree(self.install)
+        other = make_release(self.temp / 'other', '0.3.6.63')
+        with patch.object(LAUNCHER, 'PORT_DIR', self.install):
+            self.assertTrue(LAUNCHER.switch_stuck())
+            with self.assertRaises(OSError):
+                LAUNCHER.switch_files(self.install, other, self.install / 'versions' / '0.3.6.65')
+            with self.assertRaises(OSError):
+                LAUNCHER.remove_backups(self.install / 'versions')
+            LAUNCHER.prune_backups(self.install / 'versions', keep=0)
+        self.assertEqual(tree(self.install), before)
+
+    def test_the_source_is_never_the_backup(self):
+        (self.install / 'versions' / LAUNCHER.SWITCH_JOURNAL).unlink()
+        before = tree(self.backup)
+        with self.assertRaises(OSError):
+            LAUNCHER.switch_files(self.install, self.backup, self.backup)
+        self.assertEqual(tree(self.backup), before)
+
+
+class InstanceTests(unittest.TestCase):
+    """The roles on one installation (the C# launcher's Logic/Instances, the same names)."""
+    def test_names_as_the_csharp_launcher_makes_them(self):
+        # (launcher-cs/Tests TestInstanceNamesMatchThePythonLaunchers prints the same name)
+        self.assertEqual(LAUNCHER.instance_name('window', r'C:\Games\Uncharted'), 'Local\\Uncharted-window-647568894f1fdf07')
+        self.assertEqual(LAUNCHER.instance_name('switch', 'D:/Port/'), LAUNCHER.instance_name('switch', r'd:\port'))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows named mutexes')
+    def test_a_role_is_held_once(self):
+        port = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, port, True)
+        self.assertFalse(LAUNCHER.held('game', port))
+        lease = LAUNCHER.claim('game', port)
+        self.assertTrue(lease and LAUNCHER.held('game', port))
+        self.assertIsNone(LAUNCHER.claim('game', port))
+        joined = LAUNCHER.join('game', port)
+        lease.release()
+        self.assertTrue(LAUNCHER.held('game', port))   # (the hand-over to a switcher: never free in between)
+        joined.release()
+        self.assertFalse(LAUNCHER.held('game', port))
+        self.assertEqual(LAUNCHER.installation_dir(port / 'versions' / '0.3.6.60'), port)
+
+
 class BackupTests(unittest.TestCase):
     def setUp(self):
         self.versions = Path(tempfile.mkdtemp())
@@ -440,7 +558,8 @@ class DownloadTests(unittest.TestCase):
 
     def download(self, response):
         with patch.object(LAUNCHER.urllib.request, 'urlopen', lambda *_a, **_k: response):
-            return LAUNCHER.download_release('https://example/release.zip', lambda _percent: None)
+            return LAUNCHER.download_release(LAUNCHER.RELEASE_DOWNLOADS + 'v0.3.6.64/uncharted-windows-v0.3.6.64.zip',
+                                             lambda _percent: None)
 
     def test_a_whole_download(self):
         new = self.download(FakeResponse(release_zip_bytes()))
@@ -522,7 +641,7 @@ class ChangeVersionTests(unittest.TestCase):
             return made
         thread = type('Thread', (), {'__init__': lambda t, target, daemon: setattr(t, 'run', target),
                                      'start': lambda t: t.run()})
-        with patch.object(LAUNCHER, 'FROZEN', True), patch.object(LAUNCHER, 'PORT_DIR', self.port),                 patch.object(LAUNCHER, 'UPDATE_DIR', self.temp / 'update'),                 patch.object(LAUNCHER, 'download_release', download),                 patch.object(LAUNCHER.threading, 'Thread', thread),                 patch.object(LAUNCHER.subprocess, 'Popen', lambda args, **_k: self.started.append(args)):
+        with patch.object(LAUNCHER, 'FROZEN', True), patch.object(LAUNCHER, 'PORT_DIR', self.port), patch.object(LAUNCHER, 'READY_WAIT', 0),                 patch.object(LAUNCHER, 'UPDATE_DIR', self.temp / 'update'),                 patch.object(LAUNCHER, 'download_release', download),                 patch.object(LAUNCHER.threading, 'Thread', thread),                 patch.object(LAUNCHER.subprocess, 'Popen', lambda args, **_k: self.started.append(args)):
             self.launcher.change_version('0.3.6.64', 'https://example/v0.3.6.64.zip')
             while not self.launcher.ui_calls.empty():
                 self.launcher.ui_calls.get()()
@@ -560,6 +679,8 @@ class ChangeVersionTests(unittest.TestCase):
     def test_saves_next_to_the_launcher_are_fine(self):
         for fine in (self.port / 'user', self.port / 'saves', self.temp / 'elsewhere'):
             self.started.clear()
+            if getattr(self.launcher, 'switch_lease', None):   # (the switch role a closed window held to its end)
+                self.launcher.switch_lease.release()
             self.launcher.app, self.launcher.closed, self.launcher.updating = {'user_dir': str(fine)}, False, False
             self.change()
             self.assertEqual(self.started[0][1], '--switch-version', fine)

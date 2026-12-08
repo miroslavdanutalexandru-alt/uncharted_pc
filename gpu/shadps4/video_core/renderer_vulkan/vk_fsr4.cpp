@@ -17,7 +17,13 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
+// bbport: the crash report's recent events (shim/bbport_crash_events.cpp)
+extern "C" void bb_crash_event(const char* what, unsigned long long a, unsigned long long b);
+
 namespace Vulkan {
+
+// BB_GPU_CHECKPOINTS: our own passes between checkpoints, so a GPU crash report names them.
+void BbGpuCheckpoint(vk::CommandBuffer cmd, const char* kind, u32 a, u32 b); // vk_rasterizer.cpp
 
 namespace {
 
@@ -88,21 +94,27 @@ struct Fsr4Upscaler::Impl {
     Impl(const Instance& instance_, Scheduler& scheduler_)
         : instance{instance_}, scheduler{scheduler_} {}
 
+    /// bbport: a context replaced (a new preset or output size) while frames that used it may still
+    /// run on the GPU: destroyed once the last of them is done (RetireReplaced), with no wait.
+    struct Replaced {
+        std::vector<u8> scratch; ///< the backend context lives in it
+        ffxContext context{};
+        bool context_ok = false;
+        bool backend_ok = false;
+        u64 tick = 0; ///< the scheduler tick of its last frame
+    };
+    std::deque<Replaced> replaced;
+
     ~Impl() {
         Destroy();
     }
 
-    /// `recording`: called while a frame's command buffer is being recorded; it is left open
-    /// (Finish() would submit it under the caller).
-    void Destroy(bool recording = false) {
-        if (!backend_ok && !context_ok) {
-            return;
-        }
-        if (recording) {
-            scheduler.WaitSubmitted();
-        } else {
-            scheduler.Finish();
-        }
+    /// Destroys a context and its backend. Every command buffer recorded with them has completed.
+    /// No device or queue wait here (the FSR-Vulkan backend's own vkDeviceWaitIdle is patched out,
+    /// gpu/patches/fsr-vulkan/0005): vkDeviceWaitIdle needs every queue externally synchronized,
+    /// and other threads submit and present meanwhile.
+    static void Release(std::vector<u8>& scratch, ffxContext& context, bool& context_ok,
+                        bool& backend_ok) {
         if (context_ok) {
             ffxFsr4V07DestroyContext(&context, nullptr);
             context_ok = false;
@@ -110,6 +122,43 @@ struct Fsr4Upscaler::Impl {
         if (backend_ok) {
             ffxFsr4VkDestroyContext(reinterpret_cast<FfxFsr4VkContext*>(scratch.data()));
             backend_ok = false;
+        }
+    }
+
+    /// The replaced contexts whose last frame the GPU has finished.
+    void RetireReplaced() {
+        while (!replaced.empty() && scheduler.IsFree(replaced.front().tick)) {
+            Replaced& r = replaced.front();
+            Release(r.scratch, r.context, r.context_ok, r.backend_ok);
+            replaced.pop_front();
+        }
+    }
+
+    /// `recording`: called while a frame's command buffer is being recorded (it is left open:
+    /// Finish() would submit it under the caller, and this frame may already use the context).
+    /// The context goes once the GPU has run its frames (their ticks: in_flight); it is not
+    /// waited for. Otherwise (the upscaler goes) all of this scheduler's work is finished first.
+    void Destroy(bool recording = false) {
+        if (!recording) {
+            if (backend_ok || context_ok || !replaced.empty()) {
+                scheduler.Finish();
+            }
+            RetireReplaced();
+        }
+        if (backend_ok || context_ok) {
+            const u64 last = in_flight.empty() ? 0 : in_flight.back().second;
+            if (!last || scheduler.IsFree(last)) {
+                Release(scratch, context, context_ok, backend_ok);
+            } else {
+                replaced.push_back({.scratch = std::move(scratch),
+                                    .context = context,
+                                    .context_ok = context_ok,
+                                    .backend_ok = backend_ok,
+                                    .tick = last});
+                scratch = {};
+                context = {};
+                context_ok = backend_ok = false;
+            }
         }
         backend = {};
         in_flight.clear();
@@ -214,6 +263,7 @@ struct Fsr4Upscaler::Impl {
             return false;
         }
         context_ok = true;
+        bb_crash_event("FSR 4 context made%.0llu%.0llu", 0, 0);
         model = preset;
         out_width = ow;
         out_height = oh;
@@ -289,7 +339,7 @@ struct Fsr4Upscaler::Impl {
     }
 
     bool Record(const Frame& f) {
-        if (BbSettings::Get().upscaler == BbSettings::UpscalerFsr411) {
+        if (f.fsr411) {
             return Record411(f);
         }
         if (fatal) {
@@ -299,6 +349,7 @@ struct Fsr4Upscaler::Impl {
             Fail("the GPU lacks INT8 dot product / compute derivative support", true);
             return false;
         }
+        RetireReplaced();
         const int preset = std::clamp(f.preset, 0, 4);
         if (!context_ok || preset != model || f.output.width != out_width ||
             f.output.height != out_height) {
@@ -379,8 +430,10 @@ struct Fsr4Upscaler::Impl {
         d.cameraFar = f.far_plane;
         d.cameraFovAngleVertical = f.vertical_fov;
         d.viewSpaceToMetersFactor = 1.0f;
-        if (const auto result = ffxFsr4V07Dispatch(&context, &d.header);
-            result != FFX_API_RETURN_OK) {
+        BbGpuCheckpoint(f.cmdbuf, "fsr4 upscale", 0, 0);
+        const auto result = ffxFsr4V07Dispatch(&context, &d.header);
+        BbGpuCheckpoint(f.cmdbuf, "fsr4 upscale done", 0, 0);
+        if (result != FFX_API_RETURN_OK) {
             Fail("dispatch failed (" + std::to_string(result) + ")", false);
             abandon();
             return false;

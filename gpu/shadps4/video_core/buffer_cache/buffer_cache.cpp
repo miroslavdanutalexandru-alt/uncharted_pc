@@ -15,6 +15,8 @@
 #include "bbport_copy.h"
 #include "bbport_toggles.h"
 #include "common/thread.h"
+#include "core/libraries/videoout/game_frame.h"
+#include "common/scope_exit.h"
 #include "video_core/landing_gate.h"
 #include "common/alignment.h"
 #include "core/memory.h"
@@ -35,9 +37,13 @@
 #include <cstring>
 // src/runtime_memory.c: guest memory through the backing mapping (no protection faults).
 extern "C" int runtime_memory_read_backing(uintptr_t address, void* out, uint64_t size);
+extern "C" void runtime_output_flush(void); // probe.c: console output written before the process ends
 #ifdef _WIN32
 #include <windows.h>
 #endif
+
+// bbport: the crash report's recent events (shim/bbport_crash_events.cpp)
+extern "C" void bb_crash_event(const char* what, unsigned long long a, unsigned long long b);
 
 namespace Vulkan {
 extern void (*g_gpu_crash_context)();
@@ -135,7 +141,9 @@ struct BufferCache::SideQueue {
     vk::Queue queue;
     std::vector<std::unique_ptr<Slot>> slots;
     std::mutex mutex;
-    std::mutex submit_mutex; ///< the queue: read-backs (GPU thread) and landings (bb:Landing)
+    /// the queue: read-backs (GPU thread) and landings (bb:Landing); shared so that
+    /// Scheduler::WaitDeviceIdle holds it too
+    std::mutex& submit_mutex = Vulkan::g_side_queue_mutex;
 };
 
 /// A side queue read-back between its submission (GPU thread) and its completion.
@@ -263,9 +271,33 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         (blocks_per_arena_page * num_arena_pages) * sizeof(vk::DeviceAddress);
     fault_manager = std::make_unique<FaultManager>(instance, scheduler, *this, block_shift,
                                                    blocks_per_arena_page * num_arena_pages);
-    bda_pagetable_buffer = std::make_unique<Buffer>(
-        instance, 0, bda_pagetable_size, MemoryType::DeviceLocal, "BDA Page Table Buffer");
-    runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bda_pagetable_size, 0u);
+    // fix/memfoot: a sparse page table where unbacked entries read as 0 (BackPageTable).
+    {
+        const auto sparse_props = instance.GetPhysicalDevice().getProperties().sparseProperties;
+        const char* env = std::getenv("BB_BDA_SPARSE");
+        bda_sparse = sparse_props.residencyNonResidentStrict && !(env && env[0] == '0') &&
+                     !Vulkan::Vram::Legacy();
+    }
+    if (bda_sparse) {
+        bda_pagetable_buffer = std::make_unique<Buffer>(instance, 0, bda_pagetable_size,
+                                                        MemoryType::Sparse, "BDA Page Table Buffer");
+        const auto reqs = device.getBufferMemoryRequirements(bda_pagetable_buffer->Handle());
+        bda_slice_bytes = blocks_per_arena_page * sizeof(vk::DeviceAddress);
+        if (!((reqs.memoryTypeBits >> arena_memory_type_index) & 1) || !reqs.alignment ||
+            bda_slice_bytes % reqs.alignment != 0) {
+            bda_sparse = false;
+            bda_pagetable_buffer.reset();
+        }
+    }
+    if (!bda_sparse) {
+        bda_pagetable_buffer = std::make_unique<Buffer>(
+            instance, 0, bda_pagetable_size, MemoryType::DeviceLocal, "BDA Page Table Buffer");
+        runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bda_pagetable_size, 0u);
+    }
+    std::printf("GPU: BDA page table %s (%llu MiB of address space%s)\n",
+                bda_sparse ? "sparse: backed per arena page" : "dense",
+                static_cast<unsigned long long>(bda_pagetable_size >> 20),
+                bda_sparse ? ", 512 KiB of memory per 4 GiB arena page" : "; BB_BDA_SPARSE");
     static BufferCache* crash_report_cache;
     crash_report_cache = this;
     Vulkan::g_gpu_crash_context = [] { crash_report_cache->DumpArenas(); };
@@ -1733,8 +1765,10 @@ bool BufferCache::WaitLandingTick(u64 tick) {
         }
         if (!reported && std::chrono::steady_clock::now() - begin > std::chrono::seconds(5)) {
             reported = true;
-            std::printf("GPU stall: the landing thread waits 5 s for tick %llu\n",
-                        static_cast<unsigned long long>(tick));
+            char game_frame[96];
+            std::printf("GPU stall: the landing thread waits 5 s for tick %llu (%s)\n",
+                        static_cast<unsigned long long>(tick),
+                        Libraries::VideoOut::GameFrameText(game_frame, sizeof(game_frame), true));
         }
     }
     return false;
@@ -1995,6 +2029,16 @@ void BufferCache::LandingWorker() {
 
 BufferCache::~BufferCache() {
     StopLanding();
+    // fix/4gall-review: the sparse page table's slices, once the GPU is done with the table.
+    if (!bda_slice_memory.empty() &&
+        Vulkan::Scheduler::WaitDeviceIdle(instance.GetDevice()) == vk::Result::eSuccess) {
+        bda_pagetable_buffer.reset();
+        for (const vk::DeviceMemory memory : bda_slice_memory) {
+            instance.GetDevice().freeMemory(memory);
+            Vulkan::Vram::buffer_bytes.fetch_sub(bda_slice_bytes, std::memory_order_relaxed);
+        }
+        bda_slice_memory.clear();
+    }
 }
 
 void BufferCache::StopLanding() {
@@ -2033,6 +2077,7 @@ void BufferCache::StopLanding() {
         } else {
             std::printf("Landing thread did not stop within 3 s: ending the process\n");
             std::fflush(nullptr);
+            runtime_output_flush();
             std::_Exit(0);
         }
     }
@@ -2056,8 +2101,10 @@ void BufferCache::WaitLanding(u64 seq) {
     // the GPU, which ends the game when the device is lost).
     const auto done = [&] { return landing_stop || landing_done_seq >= seq; };
     if (!landing_done_cv.wait_for(lk, std::chrono::seconds(5), done)) {
-        std::printf("GPU stall: a label waits 5 s for the landing of copy %llu\n",
-                    static_cast<unsigned long long>(seq));
+        char game_frame[96];
+        std::printf("GPU stall: a label waits 5 s for the landing of copy %llu (%s)\n",
+                    static_cast<unsigned long long>(seq),
+                    Libraries::VideoOut::GameFrameText(game_frame, sizeof(game_frame), true));
         landing_done_cv.wait(lk, done);
     }
 }
@@ -3225,6 +3272,69 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     return {arena, arena->Offset(device_addr)};
 }
 
+namespace {
+/// fix/upload-wait diagnosis (BB_HITCH_MS): a guest memory copy of 16 MiB or more on the copy
+/// threads reports when its last piece is done: time from the request, until the first piece
+/// began, and the copying summed over the threads.
+struct BigCopyTimer {
+    using Clock = std::chrono::steady_clock;
+    const char* what = "";
+    Clock::time_point queued = Clock::now();
+    std::atomic<s64> first_start{0};
+    std::atomic<u64> busy_ns{0};
+    std::atomic<u64> left{0};
+    u64 size = 0;
+
+    /// pieces: how many End calls report the copy done; Add raises it while pieces are queued.
+    static std::shared_ptr<BigCopyTimer> Make(const char* what, u64 size, u64 pieces) {
+        static const bool on = std::getenv("BB_HITCH_MS") != nullptr;
+        if (!on || size < (16ull << 20) || pieces == 0) {
+            return {};
+        }
+        auto timer = std::make_shared<BigCopyTimer>();
+        timer->what = what;
+        timer->size = size;
+        timer->left = pieces;
+        return timer;
+    }
+    void Add() {
+        left.fetch_add(1, std::memory_order_relaxed);
+    }
+    Clock::time_point Begin() {
+        const auto start = Clock::now();
+        s64 expected = 0;
+        first_start.compare_exchange_strong(expected, (start - queued).count() + 1,
+                                            std::memory_order_relaxed);
+        return start;
+    }
+    void End(Clock::time_point start) {
+        busy_ns.fetch_add(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count(),
+            std::memory_order_relaxed);
+        Release();
+    }
+    /// One piece done (End), or the queuing thread's own count given back (Make(..., 1) + Add).
+    void Release() {
+        if (left.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+            return;
+        }
+        static std::atomic<u32> lines{0};
+        if (lines.fetch_add(1, std::memory_order_relaxed) >= 300) {
+            return;
+        }
+        const double total = std::chrono::duration<double, std::milli>(Clock::now() - queued).count();
+        const s64 first = first_start.load();
+        const double to_first =
+            first ? std::chrono::duration<double, std::milli>(Clock::duration(first - 1)).count()
+                  : 0.0;
+        std::printf("Big copy (%s): %.1f MiB done %.1f ms after the request (first piece began "
+                    "after %.1f ms), %.1f ms of copying summed (%.2f GB/s per thread)\n",
+                    what, size / 1048576.0, total, to_first, busy_ns.load() / 1e6,
+                    size / std::max<double>(static_cast<double>(busy_ns.load()), 1.0));
+    }
+};
+} // namespace
+
 std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size) {
     if (IsRegionGpuModified(device_addr, size)) {
         return ObtainBuffer(device_addr, size, false);
@@ -3235,6 +3345,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
         // bbport: texture data is copied on the copy threads (streaming: 100+ MB per frame);
         // the upload reads the staging only after submission, which waits for the copies.
         constexpr u64 Chunk = 1_MB;
+        std::shared_ptr<BigCopyTimer> big =
+            BigCopyTimer::Make("image", staging.size, (staging.size + Chunk - 1) / Chunk);
         for (u64 offset = 0; offset < staging.size; offset += Chunk) {
             const BbCopy::Item item{
                 .run = &RunGuestCopy,
@@ -3246,6 +3358,12 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
             };
             if (staging.size < Chunk) {
                 SmallGuestCopy(item);
+            } else if (big) {
+                BbCopy::Async([item, big] {
+                    const auto start = big->Begin();
+                    item.run(item);
+                    big->End(start);
+                });
             } else {
                 BbCopy::Async([item] { item.run(item); });
             }
@@ -3300,6 +3418,7 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
                                      num_pages << arena_page_bits, MemoryType::Sparse);
             address_space[first_page] = new_arena;
             address_space[last_page] = new_arena;
+            BackPageTable(new_arena);
         }
         return address_space[first_page];
     }
@@ -3336,7 +3455,39 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     for (u32 page = 0; page < (last_size >> arena_page_bits); ++page) {
         address_space[base_page + page] = new_arena;
     }
+    BackPageTable(new_arena);
     return new_arena;
+}
+
+void BufferCache::BackPageTable(const Buffer* arena) {
+    if (!bda_sparse) {
+        return;
+    }
+    const u64 first = arena->cpu_addr >> arena_page_bits;
+    const u64 end = (arena->cpu_addr + arena->size_bytes) >> arena_page_bits;
+    for (u64 page = first; page < end && page < MAX_ARENA_PAGES; ++page) {
+        if (bda_backed[page]) {
+            continue;
+        }
+        auto [result, memory] = instance.GetDevice().allocateMemory(vk::MemoryAllocateInfo{
+            .allocationSize = bda_slice_bytes,
+            .memoryTypeIndex = arena_memory_type_index,
+        });
+        ASSERT_MSG(result == vk::Result::eSuccess, "BDA page table memory: {}",
+                   vk::to_string(result));
+        bda_backed[page] = true;
+        bda_slice_memory.push_back(memory);
+        Vulkan::Vram::buffer_bytes.fetch_add(bda_slice_bytes, std::memory_order_relaxed);
+        // Bound before the next submission (SubmitPendingArenaBinds), which runs the fill.
+        BindsForArena(bda_pagetable_buffer.get())
+            ->binds.push_back(vk::SparseMemoryBind{
+                .resourceOffset = page * bda_slice_bytes,
+                .size = bda_slice_bytes,
+                .memory = memory,
+                .memoryOffset = 0,
+            });
+        runtime.FillBuffer(bda_pagetable_buffer.get(), page * bda_slice_bytes, bda_slice_bytes, 0u);
+    }
 }
 
 u64 BufferCache::AllocateArenaMemory(u64 size, vk::DeviceMemory& memory) {
@@ -3589,13 +3740,50 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
 }
 
+namespace {
+/// fix/similar-uploads: the range the obtain running on this thread hands to a GPU write that
+/// overwrites all of it (BufferCache::ObtainBufferOverwritten); its bytes are not uploaded.
+thread_local VAddr t_overwrite_lo = 0, t_overwrite_hi = 0;
+std::atomic<u64> g_discarded_bytes{0}, g_discard_obtains{0};
+} // namespace
+
+std::pair<const Buffer*, u64> BufferCache::ObtainBufferOverwritten(VAddr device_addr, u32 size,
+                                                                   bool is_texel_buffer) {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_DISCARD_OBTAIN");
+        return !(env && env[0] == '0');
+    }();
+    if (on && size) {
+        t_overwrite_lo = device_addr;
+        t_overwrite_hi = device_addr + size;
+    }
+    SCOPE_EXIT {
+        t_overwrite_lo = t_overwrite_hi = 0;
+    };
+    // BB_UPLOAD_TOP diagnosis: the bytes not uploaded, every 5 s.
+    static const bool log = std::getenv("BB_UPLOAD_TOP") != nullptr;
+    if (log) {
+        g_discard_obtains.fetch_add(1, std::memory_order_relaxed);
+        static std::mutex log_mutex;
+        static auto window = std::chrono::steady_clock::now();
+        std::scoped_lock lk{log_mutex};
+        if (const auto now = std::chrono::steady_clock::now(); now - window >= std::chrono::seconds(5)) {
+            window = now;
+            std::printf("Overwritten obtains (5 s): %llu, %.1f MiB of CPU-modified pages not uploaded\n",
+                        static_cast<unsigned long long>(g_discard_obtains.exchange(0)),
+                        g_discarded_bytes.exchange(0) / 1048576.0);
+        }
+    }
+    return ObtainBuffer(device_addr, size, true, is_texel_buffer);
+}
+
 bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size,
                                     bool is_written, bool is_texel_buffer) {
     boost::container::small_vector<vk::BufferCopy, 4> copies;
     size_t total_size_bytes{};
     const Buffer* src_buffer{};
     DrainSharedLandings();
-    const auto add_upload = [&](VAddr addr, u64 size) {
+    const auto add_upload_part = [&](VAddr addr, u64 size) {
         if (ClobberCheckEnabled() && gpu_modified_ranges.Intersects(addr, size)) {
             ReportClobber("upload", addr, size, device_addr, size, is_written);
         }
@@ -3632,6 +3820,25 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
         }
         copies.emplace_back(total_size_bytes, addr, size);
         total_size_bytes += size;
+    };
+    // fix/similar-uploads: the part a GPU write overwrites next is not uploaded (its pages change
+    // state as uploaded ones do); the rest of each piece is.
+    const VAddr skip_lo = is_written ? t_overwrite_lo : 0;
+    const VAddr skip_hi = is_written ? t_overwrite_hi : 0;
+    const auto add_upload = [&](VAddr addr, u64 size) {
+        const VAddr end = addr + size;
+        if (skip_hi <= skip_lo || end <= skip_lo || addr >= skip_hi) {
+            add_upload_part(addr, size);
+            return;
+        }
+        if (addr < skip_lo) {
+            add_upload_part(addr, skip_lo - addr);
+        }
+        if (end > skip_hi) {
+            add_upload_part(skip_hi, end - skip_hi);
+        }
+        g_discarded_bytes.fetch_add(std::min(end, skip_hi) - std::max(addr, skip_lo),
+                                    std::memory_order_relaxed);
     };
     memory_tracker->ForEachUploadRange(
         device_addr, size, is_written,
@@ -3684,12 +3891,22 @@ const Buffer* BufferCache::UploadCopies(const Buffer* arena, std::span<vk::Buffe
         using Group = boost::container::small_vector<HostCopy, 8>;
         auto group = std::make_shared<Group>();
         u64 group_bytes = 0;
+        // fix/upload-wait diagnosis (BB_HITCH_MS): its own count until every group is queued.
+        std::shared_ptr<BigCopyTimer> big =
+            BigCopyTimer::Make("buffer sync", total_size_bytes, 1);
         const auto launch = [&] {
-            BbCopy::Async([group, memory = memory, staging] {
+            if (big) {
+                big->Add();
+            }
+            BbCopy::Async([group, memory = memory, staging, big] {
+                const auto start = big ? big->Begin() : BigCopyTimer::Clock::time_point{};
                 for (const auto& copy : *group) {
                     memory->CopySparseMemory(copy.source, copy.destination, copy.size);
                 }
                 staging.Flush();
+                if (big) {
+                    big->End(start);
+                }
             });
         };
         for (auto& copy : copies) {
@@ -3705,6 +3922,9 @@ const Buffer* BufferCache::UploadCopies(const Buffer* arena, std::span<vk::Buffe
         }
         if (!group->empty()) {
             launch();
+        }
+        if (big) {
+            big->Release();
         }
         return staging.buffer;
     }
@@ -3727,12 +3947,84 @@ const Buffer* BufferCache::UploadCopies(const Buffer* arena, std::span<vk::Buffe
     return staging.buffer;
 }
 
+namespace {
+/// The copies that read an image back for tiling into the arena at its address: every mip up to
+/// the first one that would end past the arena.
+boost::container::small_vector<vk::BufferImageCopy, 8> TilingCopies(const Image& image,
+                                                                    u64 arena_offset,
+                                                                    u64 arena_size) {
+    boost::container::small_vector<vk::BufferImageCopy, 8> buffer_copies;
+    for (u32 mip = 0; mip < image.info.resources.levels; mip++) {
+        const auto& mip_info = image.info.mips_layout[mip];
+        const u32 width = std::max(image.info.size.width >> mip, 1u);
+        const u32 height = std::max(image.info.size.height >> mip, 1u);
+        const u32 depth = std::max(image.info.size.depth >> mip, 1u);
+        if (arena_offset + mip_info.offset + mip_info.size > arena_size) {
+            break;
+        }
+        buffer_copies.push_back(vk::BufferImageCopy{
+            .bufferOffset = mip_info.offset,
+            .bufferRowLength = mip_info.pitch,
+            .bufferImageHeight = mip_info.height,
+            .imageSubresource{
+                .aspectMask = image.aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
+                .mipLevel = mip,
+                .baseArrayLayer = 0,
+                .layerCount = image.info.resources.layers,
+            },
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {width, height, depth},
+        });
+    }
+    return buffer_copies;
+}
+} // namespace
+
 bool BufferCache::SyncImageToBuffer(VAddr addr, u32 size) {
-    if (!texture_cache.FindImageFromRange(addr, size)) {
+    const ImageId image_id = texture_cache.FindImageFromRange(addr, size);
+    if (!image_id) {
         return false;
     }
-    const auto [arena, offset] = ObtainBuffer(addr, size, true);
-    return SynchronizeMemoryFromImage(arena, addr, size);
+    // An HTILE surface is filled, not tiled (SynchronizeMemoryFromImage): uploaded as before.
+    if (texture_cache.IsMeta(addr)) {
+        const auto [arena, offset] = ObtainBuffer(addr, size, true);
+        return SynchronizeMemoryFromImage(arena, addr, size);
+    }
+    // fix/4gall-review: the image found here is the one tiled below, with no second lookup and
+    // no miss memo (keyed by the registry generation only, while the lookup also filters on the
+    // image's GPU-written state, which changes without a new generation): the upload skipped
+    // below is decided only once the tiling is certain to run.
+    Image& image = texture_cache.GetImage(image_id);
+    const Buffer* arena = GetArena(addr >> block_shift, (addr + size - 1) >> block_shift);
+    auto buffer_copies = TilingCopies(image, arena->Offset(addr), arena->size_bytes);
+    // fix/similar-uploads: a tiled image is tiled over the start of the range in full right after
+    // (TileManager::TileImage: guest_size bytes in whole groups of 64 elements), so that part is
+    // not uploaded first; a linear image's rows leave the pitch padding as it was, so it is
+    // uploaded as before. Only when every mip lies inside the arena (otherwise the tiling stops
+    // early), and only for single-sample, non-volume images (the full coverage holds for
+    // contiguous 2D mips; thick and MSAA tiling are not known to write every byte).
+    u64 covered = 0;
+    {
+        const auto& info = image.info;
+        const u64 element = info.num_bits / 8;
+        if (!buffer_copies.empty() && info.guest_address == addr && info.props.is_tiled &&
+            element && info.num_samples == 1 && !info.props.is_volume &&
+            addr + info.guest_size <= arena->cpu_addr + arena->size_bytes) {
+            const u64 tiled = info.guest_size / element / 64 * 64 * element;
+            covered = std::min<u64>(size, tiled);
+        }
+    }
+    const auto [obtained, offset] = covered ? ObtainBufferOverwritten(addr, static_cast<u32>(covered))
+                                            : ObtainBuffer(addr, size, true);
+    if (covered && covered < size) {
+        // The rest of the range, uploaded as before.
+        (void)ObtainBuffer(addr + covered, static_cast<u32>(size - covered), true);
+    }
+    if (buffer_copies.empty()) {
+        return false;
+    }
+    TileImageToBuffer(obtained, addr, size, image, buffer_copies);
+    return true;
 }
 
 bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_addr, u32 size) {
@@ -3757,40 +4049,24 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
         miss = {device_addr, size, generation};
         return false;
     }
-    // bbport: the lookups above only read what the texture binding helper leaves alone; the
+    Image& image = texture_cache.GetImage(image_id);
+    auto buffer_copies = TilingCopies(image, arena->Offset(device_addr), arena->size_bytes);
+    if (buffer_copies.empty()) {
+        return false;
+    }
+    TileImageToBuffer(arena, device_addr, size, image, buffer_copies);
+    return true;
+}
+
+void BufferCache::TileImageToBuffer(const Buffer* arena, VAddr device_addr, u32 size, Image& image,
+                                    std::span<vk::BufferImageCopy> buffer_copies) {
+    // bbport: the lookups before only read what the texture binding helper leaves alone; the
     // copy below changes image state, so the helper finishes first.
     runtime.BeforeImageAccess();
-    Image& image = texture_cache.GetImage(image_id);
     ASSERT_MSG(device_addr == image.info.guest_address,
                "Texel buffer aliases image subresources {:x} : {:x}", device_addr,
                image.info.guest_address);
     const u64 arena_offset = arena->Offset(device_addr);
-    boost::container::small_vector<vk::BufferImageCopy, 8> buffer_copies;
-    for (u32 mip = 0; mip < image.info.resources.levels; mip++) {
-        const auto& mip_info = image.info.mips_layout[mip];
-        const u32 width = std::max(image.info.size.width >> mip, 1u);
-        const u32 height = std::max(image.info.size.height >> mip, 1u);
-        const u32 depth = std::max(image.info.size.depth >> mip, 1u);
-        if (arena_offset + mip_info.offset + mip_info.size > arena->size_bytes) {
-            break;
-        }
-        buffer_copies.push_back(vk::BufferImageCopy{
-            .bufferOffset = mip_info.offset,
-            .bufferRowLength = mip_info.pitch,
-            .bufferImageHeight = mip_info.height,
-            .imageSubresource{
-                .aspectMask = image.aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
-                .mipLevel = mip,
-                .baseArrayLayer = 0,
-                .layerCount = image.info.resources.layers,
-            },
-            .imageOffset = {0, 0, 0},
-            .imageExtent = {width, height, depth},
-        });
-    }
-    if (buffer_copies.empty()) {
-        return false;
-    }
     // bbport: the whole image is written back (TileImage: guest_size bytes from its start), but
     // the caller made only the bound range [device_addr, device_addr + size) resident. A larger
     // image's tail could still be unbacked in the sparse arena: the tiling shader wrote there and
@@ -3827,7 +4103,6 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     }
     auto& tile_manager = texture_cache.GetTileManager();
     tile_manager.TileImage(image, buffer_copies, arena, arena_offset);
-    return true;
 }
 
 void BufferCache::DumpArenas() const {
@@ -3909,16 +4184,36 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
         return env && env[0] == '1';
     }();
     if (sparse_idle) {
-        // Called inside Scheduler::SubmitExecution (queue lock held), so the queue is ours.
+        // Called inside Scheduler::SubmitExecution, which holds the submit lock but takes the
+        // graphics queue's own lock only around its submit: the recording thread submits to this
+        // queue under that lock.
+        std::scoped_lock queue_lk{Vulkan::g_graphics_queue_mutex};
         (void)instance.GetGraphicsQueue().waitIdle();
     }
     vk::Result submit_result;
     {
-        std::scoped_lock queue_lk{Vulkan::g_graphics_queue_mutex};
+        const auto bind_start = std::chrono::steady_clock::now();
+        // the side queue's lock when the sparse queue is the side queue (Instance)
+        std::scoped_lock queue_lk{instance.GetSparseQueueMutex()};
+        const Vulkan::Vram::SpanTimer bind_timer{Vulkan::Vram::sparse_binds, Vulkan::Vram::sparse_bind_ns,
+                                                 Vulkan::Vram::sparse_bind_max_ns};
         submit_result = instance.GetSparseQueue().bindSparse(sparse_info);
+        BbStats::sparse_bind_ns.fetch_add(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                                                 bind_start).count(),
+            std::memory_order_relaxed);
+        BbStats::sparse_binds.fetch_add(1, std::memory_order_relaxed);
+        for (const auto& b : buffer_binds) {
+            BbStats::sparse_bind_ranges.fetch_add(b.bindCount, std::memory_order_relaxed);
+            for (u32 i = 0; i < b.bindCount; ++i) {
+                BbStats::sparse_bind_bytes.fetch_add(b.pBinds[i].size, std::memory_order_relaxed);
+            }
+        }
     }
     if (submit_result == vk::Result::eErrorDeviceLost) {
-        std::printf("Device lost during a sparse bind\n");
+        char game_frame[96];
+        std::printf("Device lost during a sparse bind (%s)\n",
+                    Libraries::VideoOut::GameFrameText(game_frame, sizeof(game_frame)));
         Vulkan::DeviceLost(instance.GetDevice());
     } else if (submit_result != vk::Result::eSuccess) {
         std::printf("Arena: sparse bind failed (%s), %zu arenas\n",
@@ -3948,9 +4243,22 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
 
     pending_binds.clear();
     // bbport (ReclaimArenaMemory): memory whose unbinds are now submitted may be bound elsewhere.
+    // fix/4gall-review: not when the bind failed: those unbinds did not happen, so the memory may
+    // still be bound where it was. It is never reused then (nor its chunk released: the chunk's
+    // carved bytes are no longer all in free runs).
     if (has_pending_unbinds) {
         has_pending_unbinds = false;
-        free_runs.insert(free_runs.end(), quarantined_runs.begin(), quarantined_runs.end());
+        if (submit_result == vk::Result::eSuccess) {
+            free_runs.insert(free_runs.end(), quarantined_runs.begin(), quarantined_runs.end());
+        } else {
+            u64 kept = 0;
+            for (const FreeRun& run : quarantined_runs) {
+                kept += run.blocks << block_shift;
+            }
+            std::printf("Arena: %llu KiB given back stays out of use (its unbind failed)\n",
+                        static_cast<unsigned long long>(kept >> 10));
+            std::fflush(stdout);
+        }
         quarantined_runs.clear();
     }
 }
@@ -4142,6 +4450,88 @@ u64 BufferCache::ReleaseArenaBlocks(u64 first_block, u64 end_block) {
     return blocks;
 }
 
+namespace {
+/// Arena memory kept free for reuse near the budget: the pressure limit stays this far under the
+/// chunks allocated (ReclaimArenaMemory), and chunk release leaves at least this much in free runs
+/// (a range made resident again otherwise needs a new chunk: vkAllocateMemory, 10-30 ms).
+constexpr u64 ArenaReuseSlack = 128_MB;
+} // namespace
+
+void BufferCache::ReleaseFreeArenaChunks() {
+    // fix/arena-limit: arena memory given back only went to the arenas' free runs; the chunks it
+    // was carved from were never freed, so near the driver's budget the textures got none of it
+    // (4 GB horse: 100 MiB in free runs of 506 MiB of chunks). Near the budget (usage_pressure),
+    // a chunk whose carved memory is all in free runs goes back to the driver once the sparse queue
+    // has done the unbinds submitted so far. Free runs are kept ordered so ranges bound again take
+    // memory from the fullest chunks first and the emptiest drain. BB_ARENA_CHUNK_RELEASE=0: off.
+    // fix/4gall-review: small cards only (Vram::SmallCard; bigger cards keep their arena memory as
+    // before), and the release leaves ArenaReuseSlack in free runs.
+    static const bool on = [] {
+        const char* env = std::getenv("BB_ARENA_CHUNK_RELEASE");
+        return !(env && env[0] == '0');
+    }();
+    if (!on || !Vulkan::Vram::SmallCard()) {
+        return;
+    }
+    memory_semaphore.Refresh();
+    // Chunks released earlier: freed once the unbinds of their memory are done.
+    std::erase_if(released_chunks, [&](const ReleasedChunk& chunk) {
+        if (!memory_semaphore.IsFree(chunk.unbind_tick)) {
+            return false;
+        }
+        instance.GetDevice().freeMemory(chunk.memory);
+        Vulkan::Vram::arena_bytes.fetch_sub(chunk.size, std::memory_order_relaxed);
+        Vulkan::Vram::arena_count.fetch_sub(1, std::memory_order_relaxed);
+        return true;
+    });
+    if (free_runs.empty()) {
+        return;
+    }
+    // Free blocks per chunk.
+    std::unordered_map<VkDeviceMemory, u64> free_blocks;
+    u64 free_bytes = 0;
+    for (const FreeRun& run : free_runs) {
+        free_blocks[static_cast<VkDeviceMemory>(run.memory)] += run.blocks;
+        free_bytes += run.blocks << block_shift;
+    }
+    if (usage_pressure) {
+        u64 released = 0;
+        std::erase_if(arena_chunks, [&](const ArenaChunk& chunk) {
+            const auto it = free_blocks.find(static_cast<VkDeviceMemory>(chunk.memory));
+            if (chunk.host || it == free_blocks.end() || chunk.used == 0 ||
+                (it->second << block_shift) < chunk.used) {
+                return false;
+            }
+            const u64 chunk_free = it->second << block_shift;
+            if (free_bytes < chunk_free + ArenaReuseSlack) {
+                return false; // the reuse slack stays
+            }
+            free_bytes -= chunk_free;
+            std::erase_if(free_runs, [&](const FreeRun& run) { return run.memory == chunk.memory; });
+            free_blocks.erase(it);
+            // The unbinds that freed it were submitted with a memory semaphore tick up to the last
+            // one issued.
+            const u64 issued = memory_semaphore.CurrentTick();
+            released_chunks.push_back({chunk.memory, chunk.size, issued > 1 ? issued - 1 : 0});
+            released += chunk.size;
+            return true;
+        });
+        if (released) {
+            static std::atomic<u32> lines{0};
+            if (lines.fetch_add(1, std::memory_order_relaxed) < 200) {
+                std::printf("GPU: buffer arenas returned %llu MiB of chunks to the driver (all their "
+                            "memory given back; near the budget)\n",
+                            static_cast<unsigned long long>(released >> 20));
+            }
+        }
+    }
+    // The fullest chunks' runs last (EnsureResident takes runs from the back).
+    std::ranges::stable_sort(free_runs, std::greater{}, [&](const FreeRun& run) {
+        const auto it = free_blocks.find(static_cast<VkDeviceMemory>(run.memory));
+        return it == free_blocks.end() ? u64(0) : it->second;
+    });
+}
+
 void BufferCache::ReclaimArenaMemory() {
     // bbport (after BilalReloaded's port, GPL; his GitHub #95): the arenas only grew. Every range
     // the GPU ever used stayed bound to video memory (U3 moving through areas: 283 -> 818 MiB in
@@ -4222,7 +4612,7 @@ void BufferCache::ReclaimArenaMemory() {
             const u64 off_at = budget / 100 * (usage_pct - 5);
             usage_pressure = usage > on_at || (usage_pressure && usage > off_at);
             if (usage_pressure) {
-                constexpr u64 Floor = 256_MB, Slack = 128_MB;
+                constexpr u64 Floor = 256_MB, Slack = ArenaReuseSlack;
                 const u64 in_use = resident_in_use_blocks << block_shift;
                 u64 chunks = 0;
                 for (const ArenaChunk& chunk : arena_chunks) {
@@ -4283,6 +4673,71 @@ void BufferCache::ReclaimArenaMemory() {
         }
         return std::max<u16>(3, age_epochs / 4);
     }();
+    // fix/arena-limit diagnosis (BB_VRAM_LOG): every 30 s, what the resident arena memory is: by
+    // how long ago its 1 MiB window was last used through an arena, and whether it holds GPU data
+    // (GPU-written ranges, the tracker's GPU-modified pages, shared landings, late read-backs).
+    static const bool census_log = Vulkan::Vram::Log();
+    if (census_log && reclaim_epoch % 15 == 0) {
+        // [age bucket][kind]: blocks. Ages: < 10 s, 10-60 s, 60 s or more / never.
+        u64 blocks[3][5]{};
+        const auto resident_blocks = [&](u64 w) {
+            const u64 first = (w << ReclaimWindowBits) >> block_shift;
+            const u64 end = ((w + 1) << ReclaimWindowBits) >> block_shift;
+            u64 n = 0;
+            for (const auto& backing : resident_ranges) {
+                const u64 a = std::max<u64>(backing.start, first), b = std::min<u64>(backing.end, end);
+                n += b > a ? b - a : 0;
+            }
+            return n;
+        };
+        u64 prev = ~u64{0};
+        for (const auto& backing : resident_ranges) {
+            const u64 first = (backing.start << block_shift) >> ReclaimWindowBits;
+            const u64 last = ((backing.end << block_shift) - 1) >> ReclaimWindowBits;
+            for (u64 w = first; w <= last; ++w) {
+                if (w == prev) {
+                    continue;
+                }
+                prev = w;
+                const u16 epoch = window_epoch[w].load(std::memory_order_relaxed);
+                const u16 age = static_cast<u16>(reclaim_epoch - epoch);
+                const int bucket = epoch && age < 5 ? 0 : epoch && age < 30 ? 1 : 2;
+                const VAddr lo = w << ReclaimWindowBits;
+                const u64 size = u64(1) << ReclaimWindowBits;
+                bool late = false;
+                for (const auto& read_back : late_read_backs) {
+                    late = late || (read_back.address < lo + size && read_back.address + read_back.size > lo);
+                }
+                const int kind = gpu_modified_ranges.Intersects(lo, size)            ? 1
+                                 : memory_tracker->IsRegionGpuModified(lo, size)    ? 2
+                                 : shared_gpu_ranges.Intersects(lo, size)           ? 3
+                                 : late                                              ? 4
+                                                                                     : 0;
+                blocks[bucket][kind] += resident_blocks(w);
+            }
+        }
+        u64 chunks = 0, carved = 0, free_blocks = 0;
+        for (const ArenaChunk& chunk : arena_chunks) {
+            if (!chunk.host) {
+                chunks += chunk.size;
+                carved += chunk.used;
+            }
+        }
+        for (const FreeRun& run : free_runs) {
+            free_blocks += run.blocks;
+        }
+        const auto mib = [&](u64 b) { return static_cast<unsigned long long>((b << block_shift) >> 20); };
+        std::printf("Arena census: chunks %llu MiB (carved %llu, free runs %llu MiB); resident %llu MiB: "
+                    "used <10 s: plain %llu, GPU-written %llu, tracker GPU %llu, shared %llu, late %llu | "
+                    "10-60 s: %llu, %llu, %llu, %llu, %llu | 60 s+/never: %llu, %llu, %llu, %llu, %llu\n",
+                    static_cast<unsigned long long>(chunks >> 20), static_cast<unsigned long long>(carved >> 20),
+                    mib(free_blocks), mib(resident_in_use_blocks), mib(blocks[0][0]), mib(blocks[0][1]),
+                    mib(blocks[0][2]), mib(blocks[0][3]), mib(blocks[0][4]), mib(blocks[1][0]),
+                    mib(blocks[1][1]), mib(blocks[1][2]), mib(blocks[1][3]), mib(blocks[1][4]),
+                    mib(blocks[2][0]), mib(blocks[2][1]), mib(blocks[2][2]), mib(blocks[2][3]),
+                    mib(blocks[2][4]));
+        std::fflush(stdout);
+    }
     const bool over = (resident_in_use_blocks << block_shift) > limit_now;
     u64 released = 0, probation_blocks = 0;
     u32 windows = 0, busy = 0, rescued = 0, watched = 0;
@@ -4319,6 +4774,7 @@ void BufferCache::ReclaimArenaMemory() {
     });
     probation_rescued += rescued;
 
+    ReleaseFreeArenaChunks();
     if ((resident_in_use_blocks << block_shift) <= limit_now) {
         return;
     }
@@ -4336,7 +4792,17 @@ void BufferCache::ReclaimArenaMemory() {
             previous = w;
             const u16 epoch = window_epoch[w].load(std::memory_order_relaxed);
             const u16 age = static_cast<u16>(reclaim_epoch - epoch);
-            if (epoch && age < age_epochs) {
+            // fix/arena-limit: near the driver's budget (usage_pressure) windows unused for 20 s
+            // go too (BB_ARENA_PRESSURE_AGE_S; the probation and GPU-data checks are the same).
+            // At 4 GB a horse ride held 86-222 MiB of arena memory last used 10-60 s before.
+            // fix/4gall-review: small cards only (Vram::SmallCard); bigger cards keep the 60 s.
+            static const u16 pressure_age_epochs = [] {
+                const char* env = std::getenv("BB_ARENA_PRESSURE_AGE_S");
+                const int seconds = env && env[0] ? std::atoi(env) : 20;
+                return static_cast<u16>(std::clamp(seconds, 2, 2 * (int(ReclaimEpochRing) - 4)) / 2);
+            }();
+            const bool short_age = usage_pressure && Vulkan::Vram::SmallCard();
+            if (epoch && age < (short_age ? std::min(age_epochs, pressure_age_epochs) : age_epochs)) {
                 continue;
             }
             candidates.emplace_back(epoch ? age : u16(0xFFFF), w);
@@ -4384,6 +4850,8 @@ void BufferCache::ReclaimArenaMemory() {
         }
     }
     if (windows || busy || watched || rescued) {
+        bb_crash_event("buffer arenas gave back %llu MiB (%llu windows)",
+                       (released << block_shift) >> 20, windows);
         std::printf("GPU: buffer arenas gave back %llu MiB (%u windows unused for %u s or more; %u "
                     "kept: GPU data or in use); %llu MiB in use, limit %llu MiB; unbinds after the "
                     "GPU: %llu done, %zu waiting; probation: %u started, %u used again (%llu in "

@@ -22,10 +22,13 @@
 #include <xxhash.h>
 #include "video_core/renderer_vulkan/ui_composition.h"
 #include "bbport_keyicons.h"
+#include "bbport_perfmon.h"
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
 #include "bbport_trace.h"
 #include "bbport_keyicons.h"
+#include "bbport_live.h"
+#include "bbport_nan_guard.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/debug.h"
 #include "core/debug_state.h"
@@ -52,6 +55,7 @@
 #include "video_core/renderer_vulkan/vk_vram.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/texture_cache/button_prompts.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include <vk_mem_alloc.h>
@@ -71,6 +75,7 @@ u32 SceneTargetHeight() {
 }
 } // namespace
 extern "C" int runtime_ultrawide_fill;
+extern "C" float runtime_ultrawide_scale; // runtime_ultrawide.c: the UI squeeze (< 0: Vert+, vertical)
 extern "C" int runtime_uncharted_game; // runtime_ultrawide.c: 1, 2, 3 once the game code is patched
 // src/runtime_file.c: movie streams (.bsf) opened so far.
 extern "C" volatile int runtime_movie_opens;
@@ -107,7 +112,8 @@ u32 ConstCheckHash() {
 extern bool (*g_draw_pipe_busy)();
 extern void (*g_drain_draw_pipe)();
 extern bool g_gpu_checkpoints;
-extern VkQueue g_crash_queue;
+extern VkQueue g_crash_queues[4];
+extern const char* g_crash_queue_names[4];
 extern void (*g_gpu_checkpoint_report)();
 } // namespace Vulkan
 namespace VideoCore {
@@ -674,25 +680,54 @@ void PrintCheckpoint(u64 seq) {
     }
 }
 
-void ReportCheckpoints() {
+// One queue's checkpoints: the last each pipeline stage reached, then every command between the
+// earliest and the latest of them (one of them faulted or hung) plus the 3 after; at most 96.
+void ReportQueueCheckpoints(VkQueue queue, const char* name, u64 latest) {
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetQueueCheckpointDataNV;
-    if (!g_crash_queue || !get) {
-        return;
-    }
     u32 count = 0;
-    get(g_crash_queue, &count, nullptr);
+    get(queue, &count, nullptr);
     std::vector<VkCheckpointDataNV> data(count, {VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV});
-    get(g_crash_queue, &count, data.data());
-    const u64 latest = checkpoint_seq.load();
-    std::printf("GPU crash: %u checkpoints reached; the latest recorded is #%llu\n", count,
-                static_cast<unsigned long long>(latest));
+    get(queue, &count, data.data());
+    std::printf("GPU crash: %s queue: %u checkpoints reached\n", name, count);
+    u64 lowest = ~u64{0};
+    u64 highest = 0;
     for (u32 i = 0; i < count; ++i) {
         const u64 seq = reinterpret_cast<uintptr_t>(data[i].pCheckpointMarker);
-        std::printf("GPU crash: stage 0x%x reached #%llu:\n", data[i].stage,
-                    static_cast<unsigned long long>(seq));
-        for (u64 s = seq; s && s <= seq + 3 && s <= latest; ++s) {
-            PrintCheckpoint(s);
+        // (the stage reached this checkpoint and none after it: the GPU was in the command that
+        // follows it; for our own passes, between a pass's checkpoint and its "done" one)
+        const auto& r = checkpoint_ring[seq % CheckpointRingSize];
+        std::printf("GPU crash: %s queue: stage 0x%x (%s) reached #%llu %s\n", name, data[i].stage,
+                    data[i].stage == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT      ? "top of pipe"
+                    : data[i].stage == VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT ? "bottom of pipe"
+                                                                            : "stage",
+                    static_cast<unsigned long long>(seq), seq && r.seq == seq ? r.kind : "?");
+        if (seq) {
+            lowest = std::min(lowest, seq);
+            highest = std::max(highest, seq);
         }
+    }
+    if (!highest) {
+        return;
+    }
+    const u64 last = std::min({highest + 3, latest, lowest + 95});
+    std::printf("GPU crash: %s queue: in flight #%llu-#%llu:\n", name,
+                static_cast<unsigned long long>(lowest), static_cast<unsigned long long>(last));
+    for (u64 s = lowest; s <= last; ++s) {
+        PrintCheckpoint(s);
+    }
+}
+
+void ReportCheckpoints() {
+    if (!g_crash_queues[0] || !VULKAN_HPP_DEFAULT_DISPATCHER.vkGetQueueCheckpointDataNV) {
+        return;
+    }
+    // (one numbering for all queues: a queue's "in flight" list can hold another queue's commands
+    // recorded in between; each record names its kind)
+    const u64 latest = checkpoint_seq.load();
+    std::printf("GPU crash: the latest checkpoint recorded is #%llu\n",
+                static_cast<unsigned long long>(latest));
+    for (u32 i = 0; i < std::size(g_crash_queues) && g_crash_queues[i]; ++i) {
+        ReportQueueCheckpoints(g_crash_queues[i], g_crash_queue_names[i], latest);
     }
 }
 } // namespace
@@ -729,6 +764,17 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     draw_prep = std::make_unique<DrawPreparation>(pipeline_cache);
     compute_prep = std::make_unique<ComputePreparation>(pipeline_cache);
     scene_targets = std::make_unique<SceneTargets>(instance, scheduler, runtime, texture_cache);
+    // bbport (from BilalReloaded's Uncharted port, #84): the characters' own motion vectors with Uncharted's
+    // velocity-pass camera (vk_camera_motion.cpp): the setting "Character motion vectors" (launcher and in-game
+    // menu, bbport.ini character_motion; off by default; BB_CHARACTER_MOTION=0/1 overrides it), with an upscaler.
+    // Fixed before the warm-up, which loads the G-buffer pipelines' motion twins only when they are on, and (feature/low-vram)
+    // before the object motion buffers, whose position history only they use.
+    {
+        const char* upscaler = std::getenv("BB_UPSCALER");
+        const char* velocity = std::getenv("BB_VELOCITY_PS");
+        Shader::MotionVectors::characters = !(upscaler && std::strcmp(upscaler, "none") == 0) && velocity &&
+                                            *velocity && BbSettings::Get().character_motion.load();
+    }
     // Object motion first: it fixes the buffer addresses the motion shader variants embed.
     object_motion = std::make_unique<ObjectMotion>(instance, scheduler);
     // bbport: the upscaler jitter in the vertex shaders (runtime_info.h, ClipJitter) on every driver but NVIDIA's,
@@ -741,16 +787,6 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         std::printf("Upscaler jitter: %s\n", Shader::ClipJitter::enabled ? "in the vertex shaders" : "viewport offset");
         // The driver, for the game-side patches (projection jitter itself is on with every GPU).
         runtime_gpu_nvidia = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary ? 1 : 0;
-    }
-    // bbport (from BilalReloaded's Uncharted port, #84): the characters' own motion vectors with Uncharted's
-    // velocity-pass camera (vk_camera_motion.cpp): the setting "Character motion vectors" (launcher and in-game
-    // menu, bbport.ini character_motion; off by default; BB_CHARACTER_MOTION=0/1 overrides it), with an upscaler.
-    // Fixed before the warm-up, which loads the G-buffer pipelines' motion twins only when they are on.
-    {
-        const char* upscaler = std::getenv("BB_UPSCALER");
-        const char* velocity = std::getenv("BB_VELOCITY_PS");
-        Shader::MotionVectors::characters = !(upscaler && std::strcmp(upscaler, "none") == 0) && velocity &&
-                                            *velocity && BbSettings::Get().character_motion.load();
     }
     // bbport: from here the stored pipelines load on background threads (the motion shaders
     // among them need the buffer addresses fixed just above).
@@ -801,6 +837,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
                 memory);
         }
         draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this);
+        BbPerfMon::SetPipeCounters(&draw_pipe->drain_cycles, &draw_pipe->busy_cycles);
         draw_pipe->idle_context = this;
         draw_pipe->on_idle = [](void* self) {
             auto& r = *static_cast<Rasterizer*>(self);
@@ -1530,10 +1567,13 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     // bbport: depth-tested draws on a full-size depth buffer: the 3D scene; a menu's backdrop
     // into the display buffer: a menu over it (TakeSceneFrame). Under BB_RENDER_RES a
     // full-size depth buffer is nearly the render size: half-resolution passes (particles at
-    // 1720x720 for 3440x1440) do not count.
+    // 1720x720 for 3440x1440) do not count. (Review 2026-11-27b window W2: the 1280x720 floor is the game's own
+    // 1920x1080 only, where it keeps out its 960x540 passes; with a patched size 7/8 of it does, and the floor kept
+    // render sizes under 720 rows, 2560x1080 Balanced or 1920x1200 Performance, from ever counting as gameplay.)
+    const u32 scene_w = SceneTargetWidth(), scene_h = SceneTargetHeight();
     if (regs.depth_control.depth_enable && regs.depth_buffer.DepthValid() &&
-        regs.depth_buffer.Pitch() >= std::max(1280u, SceneTargetWidth() * 7 / 8) &&
-        regs.depth_buffer.Height() >= std::max(720u, SceneTargetHeight() * 7 / 8)) {
+        regs.depth_buffer.Pitch() >= (scene_w ? scene_w * 7 / 8 : 1280u) &&
+        regs.depth_buffer.Height() >= (scene_h ? scene_h * 7 / 8 : 720u)) {
         g_frame_scene_draws.fetch_add(1, std::memory_order_relaxed);
     } else if (regs.color_buffers[0] &&
                FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
@@ -1652,6 +1692,9 @@ void Rasterizer::EliminateFastClear() {
     }
     VideoCore::TextureCache::ImageDesc desc(col_buf, CbExtent(0));
     const auto image_id = texture_cache.FindImage(desc);
+    // fix/similar-uploads: not loaded when the CMASK marks it cleared (the clear below follows).
+    texture_cache.UpdateColorTarget(image_id, desc, col_buf.CmaskAddress(),
+                                    LiverpoolToVK::ColorBufferClearValue(col_buf));
     const auto& image_view = texture_cache.FindRenderTarget(image_id, desc);
     if (!texture_cache.IsMetaCleared(col_buf.CmaskAddress(), col_buf.view.slice_start)) {
         return;
@@ -4846,14 +4889,15 @@ extern "C" void bbgpu_note_aiming(void) {
                       std::memory_order_relaxed);
 }
 static bool SkipDepthOfField(u64 hash) {
-    static const int mode = [] { // 0 the game's, 1 off, 2 off while aiming
-        const char* env = std::getenv("BB_DOF");
-        return !env ? 0 : env[0] == '0' ? 1 : std::strcmp(env, "aim") == 0 ? 2 : 0;
-    }();
-    if (!mode || (static_cast<u32>(hash) != 0x8b10b4cbu && static_cast<u32>(hash) != 0x1c3672c5u)) {
+    if (static_cast<u32>(hash) != 0x8b10b4cbu && static_cast<u32>(hash) != 0x1c3672c5u) {
         return false;
     }
-    if (mode == 1) {
+    // The frame's value (BbLive: the in-game menu's Depth of field changes it between frames).
+    const int mode = BbLive::Render().depth_of_field;
+    if (mode == BbLive::DofGame) {
+        return false;
+    }
+    if (mode == BbLive::DofOff) {
         return true;
     }
     const double now = std::chrono::duration<double>(
@@ -5669,8 +5713,15 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                             palette)) {
             Motion::VertexRange range{base_vertex, regs.num_indices};
             u64 topology = 0;
-            if (is_indexed && stream_records) {
-                range = {0, stream_records}; // the streams' whole length (above)
+            // The streams' whole length (above) only when the draw can reach most of it: at most as many vertices as
+            // it has indices, and a short stream. A submesh of a long stream that others share (a character's parts,
+            // a level's pieces) reserved the whole stream again for each of them, and in dense scenes the frame's
+            // 4 Mi positions ran out (review 2026-11-27 #3: "capacity skips", later draws without vectors, often the
+            // characters). Those draws reserve the range their indices reach (scanned once, cached across frames).
+            constexpr u32 WholeStreamMax = 64u << 10;
+            if (is_indexed && stream_records && regs.num_indices >= stream_records &&
+                stream_records <= WholeStreamMax) {
+                range = {0, stream_records};
             } else if (is_indexed) {
                 range = {};
                 const u64 bytes = u64(regs.num_indices) * index_size;
@@ -5694,6 +5745,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                         });
                     range = scanned.range;
                     topology = scanned.topology;
+                    // Indices past the longest stream fetch nothing: not reserved.
+                    if (stream_records && range.count) {
+                        range.count = range.first < stream_records
+                                          ? std::min(range.count, stream_records - range.first)
+                                          : 0;
+                    }
+                } else if (stream_records) {
+                    range = {0, stream_records}; // indices not readable here: the streams' whole length, as before
                 }
             }
             motion_cost_t2 = motion_cost_t0 ? __rdtsc() : 0;
@@ -6843,6 +6902,11 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
 
     scheduler.EndRendering();
     mark();
+    if (BbNanGuard::BloomPass(cs.pgm_hash)) {
+        // The bright pass multiplies what it writes by this (emit_spirv_image.cpp): 0 with Bloom off, the frame's
+        // value (BbLive). A compute shader has no use of its own for the viewport scale's slot.
+        push_data.xscale = BbLive::Render().bloom ? 1.0f : 0.0f;
+    }
     pipeline->BindResources(set_writes, push_data);
     dispatch_timer.Section(2);
 
@@ -7359,7 +7423,10 @@ bool Rasterizer::TexturesBindableOnHelper(const Shader::Info& stage,
             image_id = depth_image_id;
             image = &texture_cache.GetImage(image_id);
         }
+        // fix/mip-evict: a low image read other than by normalized sampling gets its levels
+        // back first, on this thread.
         if (image->binding.needs_rebind || !texture_cache.IsUpToDate(image_id) ||
+            (image->IsLow() && image_desc.needs_native) ||
             scene_targets->Tracks(image->image_uid) ||
             (upscaler->Enabled() && upscaler->RedirectsSampled(image_id))) {
             return false;
@@ -7782,7 +7849,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
             host_offsets.push_back(0);
         }
         host_sizes.push_back(buffer.GetSize());
-        host_strides.push_back(buffer.GetStride());
+        host_strides.push_back(LiverpoolToVK::VertexInputStride(buffer));
     }
 
     v.num_buffers = static_cast<u32>(guest_buffers.size());
@@ -8859,21 +8926,41 @@ Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const AmdGpu::
 // bbport: an image larger than any texture a PS4 game can hold, or starting in unmapped
 // memory, comes from a garbage T#. Creating it tracked and uploaded gigabytes of unmapped
 // memory and crashed (U3 chapter 2, leaving the museum: a 2.7 GB image at 0x117802c000).
+// fix/review-vram (issue #42, U2, RTX 3060 Ti): such T#s at 1280x720 claimed 1054 and 2050 MiB,
+// the size of 1200 and 2333 layers of an 8-bit image: a garbage layer (depth) field. One just under
+// the 1 GiB limit was then created and the allocation failed (an assertion). Also rejected: an image
+// whose last layer (or depth slice) of mip 0 starts outside mapped memory (a real array lies in its
+// mapping), and one past the device's image limits (layers, extent), which no driver can create.
 bool Rasterizer::ImageInPlausibleMemory(const VideoCore::ImageInfo& info) {
     static constexpr u64 MaxImageBytes = 1_GB;
-    // The page of its first byte (4 KiB from the start could run past the end of a mapping that
-    // holds a small image).
-    if (info.guest_size <= MaxImageBytes &&
-        IsMapped(Common::AlignDown(info.guest_address, 4_KB), 4_KB)) {
+    // Mip 0's slices in 64 bits (a lower bound: tiling only pads): where its last one starts.
+    const u64 slices = u64(std::max(info.size.depth, 1u)) * std::max(u32(info.resources.layers), 1u);
+    const u64 slice_bytes = u64(info.pitch) * info.size.height * info.num_bits / 8 *
+                            std::max(info.num_samples, 1u) / (info.props.is_block ? 16 : 1);
+    const u64 last_slice = (slices - 1) * slice_bytes;
+    const bool is_3d = info.type == AmdGpu::ImageType::Color3D;
+    const u32 max_extent = is_3d ? instance.GetMaxImageDimension3D() : instance.GetMaxImageDimension2D();
+    const char* why = "not in GPU memory";
+    if (u32(info.resources.layers) > instance.GetMaxImageArrayLayers() ||
+        info.size.width > max_extent || info.size.height > max_extent ||
+        (is_3d && info.size.depth > max_extent)) {
+        why = "past the GPU's image limits";
+    } else if (info.guest_size <= MaxImageBytes && last_slice < MaxImageBytes &&
+               // The page of its first byte (4 KiB from the start could run past the end of a
+               // mapping that holds a small image).
+               IsMapped(Common::AlignDown(info.guest_address, 4_KB), 4_KB) &&
+               (last_slice < 4_KB ||
+                IsMapped(Common::AlignDown(info.guest_address + last_slice, 4_KB), 4_KB))) {
         return true;
     }
     static std::atomic<u32> reported{0};
     if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
-        std::printf("Textures: rejected an image at %#llx of %llu MiB (%ux%u): not in GPU "
-                    "memory\n",
+        std::printf("Textures: rejected an image at %#llx of %llu MiB (%ux%ux%u, %u layers, %u levels, "
+                    "%s): %s\n",
                     static_cast<unsigned long long>(info.guest_address),
                     static_cast<unsigned long long>(info.guest_size >> 20), info.size.width,
-                    info.size.height);
+                    info.size.height, info.size.depth, u32(info.resources.layers),
+                    u32(info.resources.levels), vk::to_string(info.pixel_format).c_str(), why);
     }
     return false;
 }
@@ -9012,6 +9099,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     // SampleSceneProxies: bindings that may read a reduced scene proxy instead of the native
     // image (normalized sampling only; see Shader::ImageResource::needs_native).
     boost::container::small_vector<bool, 16> binding_proxy_ok;
+    // fix/mip-evict: bindings that may sample a low image (top mip levels dropped under memory
+    // pressure): normalized sampling only (Shader::ImageResource::needs_native), not written.
+    boost::container::small_vector<bool, 16> binding_low_ok;
     const bool sample_proxies = !BbToggle::Disabled(BbToggle::SampleSceneProxies) &&
                                 !on_helper && scene_targets->Reduced();
 
@@ -9049,6 +9139,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 image_bindings.emplace_back(VideoCore::ImageId{}, &null_desc);
                 image_binding_entries.push_back(nullptr);
                 binding_proxy_ok.push_back(false);
+                binding_low_ok.push_back(false);
             }
             image_descriptor_array_sizes.push_back(count);
         };
@@ -9081,6 +9172,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex
                 ? Shader::ImageResource::MipBindingCount(tsharp)
                 : 1u;
+        const bool low_ok = !image_desc.needs_native && !image_desc.is_written &&
+                            mip_fallback_mode == Shader::MipStorageFallbackMode::None;
         const bool proxy_candidate = sample_proxies && num_bindings == 1 &&
                                      !image_desc.needs_native && !image_desc.is_written &&
                                      mip_fallback_mode == Shader::MipStorageFallbackMode::None;
@@ -9115,6 +9208,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                     image_bindings.emplace_back(desc_entry.found_id, &desc_entry.found_desc);
                 image_binding_entries.push_back(&desc_entry);
                 binding_proxy_ok.push_back(proxy_candidate);
+                binding_low_ok.push_back(low_ok);
                 texture_cache.MarkFound(image_id);
                 auto* image = &texture_cache.GetImage(image_id);
                 if (auto depth_image_id = texture_cache.GetAssociatedDepth(
@@ -9133,6 +9227,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             auto& [image_id, _] = image_bindings.emplace_back(VideoCore::ImageId{}, &desc);
             image_binding_entries.push_back(nullptr);
             binding_proxy_ok.push_back(proxy_candidate);
+            binding_low_ok.push_back(low_ok);
 
             if (mip_fallback_mode == Shader::MipStorageFallbackMode::ConstantIndex) {
                 ASSERT(num_bindings == 1);
@@ -9194,6 +9289,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 
             bound_images.emplace_back(image_id);
 
+            // fix/mip-evict: texel loads, size queries and the like need all the levels.
+            // (Not on the binding helper: TexturesBindableOnHelper leaves those draws to this thread.)
+            if (!binding_low_ok[binding_index] && !on_helper) {
+                texture_cache.EnsureFullMips(image_id);
+            }
             auto& image = texture_cache.GetImage(image_id);
             auto& image_view = texture_cache.FindTexture(
                 image_id, desc, memo_entry ? &memo_entry->view_memo : nullptr, !on_helper);
@@ -9342,13 +9442,14 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 // (default 16; 0 = the game's) times. Not post-processing: on every draw it softened U3's picture
 // (blur and downsampling passes read their mip chains on purpose).
 static void ForceAnisotropy(AmdGpu::Sampler& sharp, bool is_depth, bool scene) {
-    static const int forced = [] {
-        const char* value = std::getenv("BB_ANISO");
-        const int n = value ? std::atoi(value) : 16;
-        std::printf("Anisotropic filtering: %s\n", n > 1 ? std::to_string(n).append("x").c_str()
-                                                        : "the game's");
-        return n;
-    }();
+    // The frame's value (BbLive: Texture filtering can change in the in-game menu; a sampler is looked up from its
+    // state at every bind, so the next frame's draws get the new one).
+    const int forced = BbLive::Render().anisotropy;
+    if (static int noted = -1; noted != forced) {
+        noted = forced;
+        std::printf("Anisotropic filtering: %s\n", forced > 1 ? std::to_string(forced).append("x").c_str()
+                                                              : "the game's");
+    }
     if (forced <= 1 || is_depth || !scene || sharp.mip_filter == AmdGpu::MipFilter::None ||
         (sharp.xy_min_filter != AmdGpu::Filter::Bilinear &&
          sharp.xy_min_filter != AmdGpu::Filter::AnisoLinear)) {
@@ -9757,7 +9858,12 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
             image = &texture_cache.GetImage(image_id);
         }
-        texture_cache.UpdateImage(image_id);
+        // fix/similar-uploads: a CMASK-cleared target is cleared, not loaded (TextureCache).
+        if (!texture_cache.IsUpToDate(image_id)) {
+            const auto& cleared_buf = regs.color_buffers[cb];
+            texture_cache.UpdateColorTarget(image_id, desc, cleared_buf.CmaskAddress(),
+                                            LiverpoolToVK::ColorBufferClearValue(cleared_buf));
+        }
         runtime.SetBackingSamples(image, key.color_samples[cb]);
         const auto& image_view = texture_cache.FindRenderTarget(image_id, desc);
         const auto slice = image_view.info.range.base.layer;
@@ -9825,7 +9931,11 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
     if (auto image_id = db_desc.first; image_id) {
         auto& desc = db_desc.second;
         const auto htile_address = regs.depth_htile_data_base.GetAddress();
-        const auto& image_view = texture_cache.FindDepthTarget(image_id, desc);
+        // fix/upload-wait: the clear test below decides for each slice; a depth image still to be
+        // loaded with every slice cleared is cleared instead of loaded (TextureCache).
+        const VideoCore::TextureCache::DepthBindClear bind_clear{
+            .htile_address = htile_address, .clear_depth = regs.depth_clear};
+        const auto& image_view = texture_cache.FindDepthTarget(image_id, desc, &bind_clear);
         auto& image = texture_cache.GetImage(image_id);
 
         const auto slice = image_view.info.range.base.layer;
@@ -10085,7 +10195,8 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
         if (is_gds) {
             return {buffer_cache.GetGdsBuffer(), address};
         }
-        return buffer_cache.ObtainBuffer(address, num_bytes, true);
+        // fix/similar-uploads: the fill writes every byte: nothing of the range is uploaded first.
+        return buffer_cache.ObtainBufferOverwritten(address, num_bytes);
     }();
     runtime.FillBuffer(buffer, offset, num_bytes, value);
 }
@@ -10138,7 +10249,8 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
         if (dst_gds) {
             return {gds_buffer, dst};
         }
-        return buffer_cache.ObtainBuffer(dst, num_bytes, true, true);
+        // fix/similar-uploads: the copy writes every byte: nothing of the range is uploaded first.
+        return buffer_cache.ObtainBufferOverwritten(dst, num_bytes, true);
     }();
     const vk::BufferCopy copy = {
         .srcOffset = src_offset,
@@ -10168,6 +10280,7 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks, bool 
 }
 
 bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks) {
+    BbStats::write_fault_count.fetch_add(1, std::memory_order_relaxed);
     DrainDrawPipe();
     if (!InvalidateMemory(addr, 8, assume_locks, true)) {
         return false;
@@ -10190,6 +10303,7 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
 
 // src/runtime_ultrawide.c: the camera widening of gameplay frames on or off.
 extern "C" void runtime_ultrawide_select(int wide);
+extern "C" void runtime_fov_take(unsigned percent); // runtime_ultrawide.c
 extern "C" int runtime_ultrawide_fill;
 
 namespace Vulkan {
@@ -10254,6 +10368,11 @@ u32 SceneExitDraws() {
 
 
 bool Rasterizer::TakeSceneFrame() noexcept {
+    // bbport: the frame boundary of the options that change while the game runs (bbport_live.h): what the menu
+    // asked for since the last frame is in use from here, for everything recorded for the next frame.
+    BbLive::TakeRender();
+    runtime_fov_take(static_cast<unsigned>(BbLive::Render().fov_percent));
+    VideoCore::ButtonPrompts::TakeSetting();
     const u32 scene_draws = g_frame_scene_draws.exchange(0, std::memory_order_relaxed);
     const u32 menu_draws = g_frame_menu_draws.exchange(0, std::memory_order_relaxed);
     const u32 movie_reads = g_frame_movie_reads.exchange(0, std::memory_order_relaxed);
@@ -10331,11 +10450,12 @@ bool Rasterizer::TakeSceneFrame() noexcept {
     } else if (++run >= (gameplay ? exit_frames : after_movie_window ? 1u : 3u)) {
         gameplay = raw;
         run = 0;
-        if (runtime_ultrawide_fill) {
-            std::printf("Ultrawide: %s (last frame: %u scene draws, %u menu backdrop draws)\n",
-                        gameplay ? "gameplay, wide" : "menu or loading, 16:9", scene_draws,
-                        menu_draws);
-        }
+        // Logged at every window shape: test tools take "Ultrawide: gameplay" as the start of play (a 16:9
+        // screen has nothing to widen, but the line still marks it).
+        std::printf("Ultrawide: %s (last frame: %u scene draws, %u menu backdrop draws)\n",
+                    gameplay ? (runtime_ultrawide_fill ? "gameplay, wide" : "gameplay, 16:9 window")
+                             : "menu or loading, 16:9",
+                    scene_draws, menu_draws);
     }
     // BB_ULTRAWIDE_MOVIE_LOG=1 (diagnosis): a line per frame from the first movie picture decoded
     // until 120 frames after the last read or decode, with the mode the draw count alone gave (before the
@@ -10559,10 +10679,9 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
 }
 
 void Rasterizer::MapMemory(VAddr addr, u64 size) {
-    if (Vulkan::Vram::Stats()) {
-        Vulkan::Vram::guest_mapped_bytes.fetch_add(size, std::memory_order_relaxed);
-        Vulkan::Vram::guest_map_calls.fetch_add(1, std::memory_order_relaxed);
-    }
+    // feature/low-vram: counted always (BB_GC_LOAD_CLEAN sees level loads by them; BB_VRAM_STATS lines).
+    Vulkan::Vram::guest_mapped_bytes.fetch_add(size, std::memory_order_relaxed);
+    Vulkan::Vram::guest_map_calls.fetch_add(1, std::memory_order_relaxed);
     {
         std::scoped_lock lock{mapped_ranges_mutex};
         mapped_ranges += decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
@@ -10574,10 +10693,9 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
 }
 
 void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
-    if (Vulkan::Vram::Stats()) {
-        Vulkan::Vram::guest_unmapped_bytes.fetch_add(size, std::memory_order_relaxed);
-        Vulkan::Vram::guest_unmap_calls.fetch_add(1, std::memory_order_relaxed);
-    }
+    // feature/low-vram: counted always (BB_GC_LOAD_CLEAN sees level loads by them; BB_VRAM_STATS lines).
+    Vulkan::Vram::guest_unmapped_bytes.fetch_add(size, std::memory_order_relaxed);
+    Vulkan::Vram::guest_unmap_calls.fetch_add(1, std::memory_order_relaxed);
     // bbport: guest threads unmap memory (games that move their pages do it hundreds of times
     // per level load). The caches are changed on the command processor thread, between draws:
     // a texture freed while that thread was preparing a draw with it reached the GPU destroyed
@@ -10611,7 +10729,7 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
 }
 
 void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
-    UpdateViewportScissorState();
+    UpdateViewportScissorState(pipeline);
     UpdateDepthStencilState();
     UpdatePrimitiveState(is_indexed);
     UpdateRasterizationState();
@@ -10649,7 +10767,7 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
                              [&](auto&& command) { scheduler.Record(std::move(command)); });
 }
 
-void Rasterizer::UpdateViewportScissorState() const {
+void Rasterizer::UpdateViewportScissorState(const GraphicsPipeline* pipeline) const {
     const auto& regs = Regs();
 
     const auto combined_scissor_value_tl = [](s16 scr, s16 win, s16 gen, s16 win_offset) {
@@ -10863,6 +10981,13 @@ void Rasterizer::UpdateViewportScissorState() const {
                 BbKeyIcons::NoteKeyDraw(key_hash); // (the first draw of each HUD button texture is logged)
             }
         }
+    } else if (BbKeyIcons::StickSideKeys()) {
+        // custom build, key icons off: only U1's statue prompt has a key hash (the statue hold: bbgpu_stick_side_recent)
+        for (const auto id : bound_images) {
+            if (const u64 key_hash = texture_cache.KeyHash(id)) {
+                BbKeyIcons::NoteKeyDraw(key_hash);
+            }
+        }
     }
 
     // bbport: diagnosis of the menu pastilles: what the draws that sample the icon atlas are while a menu is open
@@ -10909,6 +11034,20 @@ void Rasterizer::UpdateViewportScissorState() const {
         if (kind != 0) {
             float zoom, ax, ay, down, right;
             BbKeyIcons::PromptTransform(kind, &zoom, &ax, &ay, &down, &right);
+            // The fixed point and the shifts are measured on a 16:9 picture. A widened frame's UI is squeezed back to
+            // 16:9 about the middle by its vertex shader (ultrawide: x *= k; 16:10, Vert+: y *= k): the same map takes
+            // them there, so the prompt lands where it does at 16:9. Unsqueezed, the x2.9 zoom of the stick keys about
+            // a 16:9 point put them hundreds of pixels right of the other prompts at 3440x1440 (U1 submarine, 2026-12-04).
+            if (pipeline && pipeline->GetGraphicsKey().ui_squeeze) {
+                const float k = runtime_ultrawide_scale;
+                if (k > 0.0f) {
+                    ax = 0.5f + (ax - 0.5f) * k;
+                    right *= k;
+                } else if (k < 0.0f) {
+                    ay = 0.5f + (ay - 0.5f) * -k;
+                    down *= -k;
+                }
+            }
             auto& vp = viewports[0];
             // The viewport may be flipped (negative height): the anchor is a fraction from the top
             // of the target either way, the zoom is the same linear map about it.

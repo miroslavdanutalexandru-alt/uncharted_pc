@@ -248,8 +248,13 @@ static Bind parse_bind(const char *name, const char *defaults) {
     for (size_t i=0;i<sizeof(mouse)/sizeof(*mouse);++i)
         if (!SDL_strcasecmp(name,mouse[i].name)) return (Bind){mouse[i].kind,mouse[i].code};
     if (name[0]>' ' && name[0]<127 && !name[1] && !default_key(name,defaults)) {
+        /* A layout character only when a key of this layout gives it without a modifier: else it is the name of a
+         * key position (the menu writes a key whose character is not ASCII, the German Ö, by its US position name ";",
+         * which on that layout is Shift+, and bound the comma key: review 2026-11-27b input M1). */
         const SDL_Keycode key=SDL_GetKeyFromName(name);
-        if (key!=SDLK_UNKNOWN) return (Bind){BIND_LAYOUT,(int32_t)key};
+        SDL_Keymod mod=SDL_KMOD_NONE;
+        if (key!=SDLK_UNKNOWN && SDL_GetScancodeFromKey(key,&mod)!=SDL_SCANCODE_UNKNOWN && mod==SDL_KMOD_NONE)
+            return (Bind){BIND_LAYOUT,(int32_t)key};
     }
     const SDL_Scancode code=SDL_GetScancodeFromName(name);
     return code==SDL_SCANCODE_UNKNOWN ? (Bind){0,0} : (Bind){BIND_KEY,(int32_t)code};
@@ -419,6 +424,7 @@ static void log_layout_keys(void) {
                code==SDL_SCANCODE_UNKNOWN ? "none" : SDL_GetScancodeName(code));
     }
 }
+static int hold_after_capture; /* (sample) */
 static int action_down(int a, const bool *k, uint32_t mouse, uint64_t now) {
     return bind_down(&input.keys[a][0],k,mouse,now) || bind_down(&input.keys[a][1],k,mouse,now);
 }
@@ -5534,14 +5540,23 @@ static const unsigned char u1_menu_update_code[]={0x55,0x48,0x89,0xe5,0x41,0x57,
                                                   0x80,0x00,0x00,0x00,0x49,0x89,0xfe,0x4c,0x8b,0x3d};
 static const unsigned char u2_menu_update_eu_code[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
                                                      0x48,0x83,0xec,0x78,0x49,0x89,0xfe,0x4c,0x8b,0x25};
-/* Uncharted 2 Npc::ComputeArmorDamage (runtime_onehit.c), where an attack's damage reaches the NPC's health (before
- * RespondToAttack, which only reacts): push rbp; mov rbp,rsp; push r15/r14/r13/r12/rbx; sub rsp,.. (EU 0x30430: 0x88,
- * 1.02 0x244ef0: 0x40f8). */
+/* Uncharted 2 damage after Npc::ComputeArmorDamage's armour step (runtime_onehit.c): 1.00 in the caller after both
+ * helpers, mov r14d, eax; mov [rbp-0x4040], r14d (10 bytes moved; then cmp r14d, r13d); 1.02 where the final damage
+ * goes into the record, mov rax, [rbp-0x4040]; mov rcx, [rbp-0x4038] (14 bytes moved; then the stores to [r15+8] and
+ * [r15]), the attack noted by the hook at the function's start: push rbp; mov rbp,rsp; push r15/r14/r13/r12/rbx;
+ * sub rsp,0x40f8. */
+static const unsigned char u2_armor_damage_100[]={0x41,0x89,0xc6,0x44,0x89,0xb5,0xc0,0xbf,0xff,0xff,0x45,0x39,0xee};
+static const unsigned char u2_armor_damage_102[]={0x48,0x8b,0x85,0xc0,0xbf,0xff,0xff,0x48,0x8b,0x8d,0xc8,0xbf,0xff,0xff,
+                                                  0x49,0x89,0x4f,0x08,0x49,0x89,0x07};
+/* Uncharted 3 damage after the armour step (runtime_onehit.c): 1.02 inside Npc::ComputeArmorDamage, mov [rbp-0x4040],
+ * ebx (6 bytes moved; then mov rax, [r14+8]); 1.00 in its caller after both helpers, mov r15d, eax; mov [rbp-0x4040],
+ * r15d (10 bytes moved; then mov rax, [r14+8]). */
+static const unsigned char u3_armor_damage_102[]={0x89,0x9d,0xc0,0xbf,0xff,0xff,0x49,0x8b,0x46,0x08};
+static const unsigned char u3_armor_damage_100[]={0x41,0x89,0xc7,0x44,0x89,0xbd,0xc0,0xbf,0xff,0xff,0x49,0x8b,0x46,0x08};
 /* Uncharted 1 Npc::RespondToAttack (runtime_onehit.c), EU and 1.02 alike: push rbp ... sub rsp,0xa8. */
 static const unsigned char u1_respond_attack[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0xa8,0x00,0x00,0x00};
 /* Uncharted 1 BuddyJetskiSkill update (runtime_onehit.c), all four code versions: push rbp ... sub rsp,0xb8; mov r14,rsi. */
 static const unsigned char u1_jetski_skill[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0xb8,0x00,0x00,0x00,0x49,0x89,0xf6,0x48};
-static const unsigned char u2_armor_damage_eu[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0x88,0x00,0x00,0x00};
 static const unsigned char u2_armor_damage_us[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0xf8,0x40,0x00,0x00};
 static const unsigned char u2_menu_update_us_code[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
                                                      0x48,0x81,0xec,0xd8,0x00,0x00,0x00,0x49,0x89,0xfd,0x4c,0x8b,0x25};
@@ -5758,6 +5773,82 @@ static const unsigned char u2_sniper_animate_100[]={0x55,0x48,0x89,0xe5,0x41,0x5
 static const unsigned char u3_camera_additive_done[]={0x43,0x8b,0x4c,0xb5,0x00,0x84,0xc0,0x74,0x73};
 void __attribute__((ms_abi)) runtime_u3_camera_additive_102(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14, const uint64_t *regs);
 void __attribute__((ms_abi)) runtime_u3_camera_additive_100(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14, const uint64_t *regs);
+/* The particle setup's run grouping (particle-setup.cpp; the same leaf in all three games and both builds: U2 1.02
+ * 0xd09580, 1.00 0x661150) keeps its loop bounds below rsp: [rsp-8] = array + 0x10, [rsp-0x10] = count - 1 (1.00:
+ * 1 - count). A fault inside the leaf (a page the GPU tracker protected) can ruin [rsp-0x10] on Windows, the end-of-
+ * array test fails and the look-ahead reads the entry past the end: U2's most common crash, "read access to 0 at guest
+ * offset 0xd09665", often around trains. red_zone.c leaves those reloads as they are. Here they take the values from
+ * r10 (array) and r11 (count), which the prologue sets and the leaf never changes: the same values, same length, in
+ * place. 1.00 rebuilds r8 = i + 1 - count (its flags are dead: xor r13d follows; rcx is zeroed right after).
+ * BilalReloaded's fix (his Uncharted port, GPL-2.0), as ported in Supermedo's aacd32e; checked against our code.
+ * After mov r12, [rdi]: 1.02 mov rcx, [rsp-8]; lea rbx, [rcx+r14]; mov r15, [rsp-0x10]; (sub r15, rsi) */
+static const unsigned char run_grouping_code_102[]={0x48,0x8b,0x4c,0x24,0xf8,0x4a,0x8d,0x1c,0x31,0x4c,0x8b,0x7c,0x24,0xf0,0x49,0x29,0xf7};
+static const unsigned char run_grouping_patch_102[]={
+    0x49,0x8d,0x4a,0x10,0x90,                     /* lea rcx, [r10+0x10]; nop (was mov rcx, [rsp-8]) */
+    0x4a,0x8d,0x1c,0x31,                          /* lea rbx, [rcx+r14] (as it was) */
+    0x4d,0x8d,0x7b,0xff,0x90,                     /* lea r15, [r11-1]; nop (was mov r15, [rsp-0x10]) */
+};
+/* 1.00: mov rcx, [rsp-8]; lea rbx, [rcx+r14]; mov rcx, [rsp-0x10]; lea r8, [rcx+rsi]; (xor r13d, r13d) */
+static const unsigned char run_grouping_code_100[]={0x48,0x8b,0x4c,0x24,0xf8,0x4a,0x8d,0x1c,0x31,0x48,0x8b,0x4c,0x24,0xf0,0x4c,0x8d,0x04,0x31,0x45,0x31,0xed};
+static const unsigned char run_grouping_patch_100[]={
+    0x49,0x8d,0x4a,0x10,0x90,                     /* lea rcx, [r10+0x10]; nop (was mov rcx, [rsp-8]) */
+    0x4a,0x8d,0x1c,0x31,                          /* lea rbx, [rcx+r14] (as it was) */
+    0x49,0x89,0xf0,                               /* mov r8, rsi */
+    0x4d,0x29,0xd8,                               /* sub r8, r11 */
+    0x49,0xff,0xc0,                               /* inc r8 (was mov rcx, [rsp-0x10]; lea r8, [rcx+rsi]) */
+};
+_Static_assert(sizeof(run_grouping_patch_102)==14 && sizeof(run_grouping_patch_100)==18,"patch sizes");
+/* Uncharted 1's move offset rotation at high frame rates (BB_U1_MOVE_NORMALIZE=0: off). Its locomotion update
+ * (locoanimcontrol.cpp:735, 1.02 and 1.00 the same code: 0x7558b; its output's copy at 0x7f4a7) asserts that the move
+ * offset's rotation is a unit quaternion (|length - 1| < 0.001, 0x638930) and the game stops on it. At ~200 FPS the
+ * rotation of a frame's tiny step came out just off unit length (an assert in play, cap 240, 2026-12-04; the PS4
+ * runs the game at 60). Just before the check the quaternion (at +0x10 of the move offset, rax) is normalised in place
+ * when it is off by more than 0.0005, or made the identity when it is not finite or ~0: the same rotation, a unit one.
+ * The first ones are logged with their length. */
+static int u1_move_normalize_on(void) {
+    static int on=-1;
+    if (on<0) { const char *v=getenv("BB_U1_MOVE_NORMALIZE"); on=!(v && v[0]=='0'); }
+    return on;
+}
+static void u1_move_normalize(uint64_t rax, const char *site) {
+    if (!u1_move_normalize_on() || !rax) return;
+    float *q=(float *)(uintptr_t)(rax+0x10);
+    /* BB_U1_MOVE_NORMALIZE_TEST=<n> (a test): every n-th rotation stretched to 1.01 times its length first (the game's
+       check would assert on it), to see it normalised. */
+    static long test_every=-1;
+    if (test_every<0) { const char *v=getenv("BB_U1_MOVE_NORMALIZE_TEST"); test_every=v && *v ? atol(v) : 0; }
+    static unsigned long test_count;
+    if (test_every>0 && __atomic_add_fetch(&test_count,1,__ATOMIC_RELAXED)%(unsigned long)test_every==0) {
+        q[0]*=1.01f; q[1]*=1.01f; q[2]*=1.01f; q[3]*=1.01f;
+    }
+    const double len2=(double)q[0]*q[0]+(double)q[1]*q[1]+(double)q[2]*q[2]+(double)q[3]*q[3];
+    const double len=sqrt(len2);
+    if (isfinite(len) && fabs(len-1.0)<0.0005) return;
+    static unsigned fixed;
+    const unsigned n=__atomic_add_fetch(&fixed,1,__ATOMIC_RELAXED);
+    if (n<=4 || (n&(n-1))==0)
+        printf("U1 move offset: a rotation of length %.6f before the unit check (%s): %s [%u so far]\n",len,site,
+               isfinite(len) && len>1e-6 ? "normalised" : "made the identity",n);
+    if (isfinite(len) && len>1e-6) {
+        const float k=(float)(1.0/len);
+        q[0]*=k; q[1]*=k; q[2]*=k; q[3]*=k;
+    } else {
+        q[0]=q[1]=q[2]=0.0f; q[3]=1.0f;
+    }
+}
+static void __attribute__((ms_abi)) u1_move_rotation_anim(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                         const uint64_t *regs) {
+    (void)rdi; (void)rsi; (void)image; (void)r14;
+    u1_move_normalize(regs[7],"locomotion update");
+}
+static void __attribute__((ms_abi)) u1_move_rotation_out(uint64_t rdi, uint64_t rsi, uint64_t image, uint64_t r14,
+                                                        const uint64_t *regs) {
+    (void)rdi; (void)rsi; (void)image; (void)r14;
+    u1_move_normalize(regs[7],"its output");
+}
+/* vmovaps xmm0, [rax+0x10]; vmovaps [rbp-0x50 / -0x70], xmm0; lea rdi, [rbp-0x50 / -0x70] (then the IsNormal call) */
+static const unsigned char u1_move_rotation_code_anim[]={0xc5,0xf8,0x28,0x40,0x10,0xc5,0xf8,0x29,0x45,0xb0,0x48,0x8d,0x7d,0xb0};
+static const unsigned char u1_move_rotation_code_out[]={0xc5,0xf8,0x28,0x40,0x10,0xc5,0xf8,0x29,0x45,0x90,0x48,0x8d,0x7d,0x90};
 static const RuntimeGuestCallback guest_callbacks[]={
     O_GUEST_CALLBACKS
     /* U1 script native pad-get-gesture-interval (1.00 at 0x2f3130, 1.02 at 0x2f37c0) */
@@ -5966,8 +6057,22 @@ static const RuntimeGuestCallback guest_callbacks[]={
     MV("U2 NPC debug log (diagnosis, 1.02)",0x214c50,u2_npclog_102,sizeof(u2_npclog_102),7,runtime_npclog_line,NULL),
     MV("U1 NPC respond to attack",0x13ed0,u1_respond_attack,sizeof(u1_respond_attack),6,runtime_u1_respond_to_attack,NULL),
     MV("U1 jet ski buddy (One Hit Kills)",0x4bf80,u1_jetski_skill,sizeof(u1_jetski_skill),6,runtime_u1_jetski_skill,NULL),
-    MV("U2 NPC armor damage (EU)",0x30430,u2_armor_damage_eu,sizeof(u2_armor_damage_eu),6,runtime_u2_npc_damage,NULL),
-    MV("U2 NPC armor damage (1.02)",0x244ef0,u2_armor_damage_us,sizeof(u2_armor_damage_us),6,runtime_u2_npc_damage,NULL),
+    MV("U2 NPC damage after armour (EU)",0x2fff0,u2_armor_damage_100,sizeof(u2_armor_damage_100),10,runtime_u2_armor_damage_100,NULL),
+    MV("U2 NPC armor damage start (1.02)",0x244ef0,u2_armor_damage_us,sizeof(u2_armor_damage_us),6,runtime_u2_npc_damage,NULL),
+    MV("U2 NPC damage after armour (1.02)",0x245b3e,u2_armor_damage_102,sizeof(u2_armor_damage_102),14,runtime_u2_armor_damage_102,NULL),
+    MV("U3 NPC damage after armour (1.02)",0x35784e,u3_armor_damage_102,sizeof(u3_armor_damage_102),6,runtime_u3_armor_damage_102,NULL),
+    MV("U3 NPC damage after armour (EU)",0x2a6ff,u3_armor_damage_100,sizeof(u3_armor_damage_100),10,runtime_u3_armor_damage_100,NULL),
+
+    /* Mevlock 0.3.6.70: U1 move offset rotation normalised at high frame rates (BB_U1_MOVE_NORMALIZE=0: off), and the
+     * particle run grouping's loop bounds from registers (BilalReloaded's fix, U2's 0xd09665 crash). */
+    MV("U1 move offset rotation normalised before its check (1.02, 1.00)",0x7558b,u1_move_rotation_code_anim,sizeof(u1_move_rotation_code_anim),5,u1_move_rotation_anim,NULL),
+    MV("U1 move offset rotation normalised before its check (output; 1.02, 1.00)",0x7f4a7,u1_move_rotation_code_out,sizeof(u1_move_rotation_code_out),5,u1_move_rotation_out,NULL),
+    MV("U1 particle run grouping bounds from registers (1.02)",0x5fa34e,run_grouping_code_102,sizeof(run_grouping_code_102), sizeof(run_grouping_patch_102),NULL,run_grouping_patch_102),
+    MV("U2 particle run grouping bounds from registers (1.02)",0xd095de,run_grouping_code_102,sizeof(run_grouping_code_102), sizeof(run_grouping_patch_102),NULL,run_grouping_patch_102),
+    MV("U3 particle run grouping bounds from registers (1.02)",0xf6bf4e,run_grouping_code_102,sizeof(run_grouping_code_102), sizeof(run_grouping_patch_102),NULL,run_grouping_patch_102),
+    MV("U1 particle run grouping bounds from registers (1.00)",0x4d0bde,run_grouping_code_100,sizeof(run_grouping_code_100), sizeof(run_grouping_patch_100),NULL,run_grouping_patch_100),
+    MV("U2 particle run grouping bounds from registers (1.00)",0x6611ae,run_grouping_code_100,sizeof(run_grouping_code_100), sizeof(run_grouping_patch_100),NULL,run_grouping_patch_100),
+    MV("U3 particle run grouping bounds from registers (1.00)",0x60ddce,run_grouping_code_100,sizeof(run_grouping_code_100), sizeof(run_grouping_patch_100),NULL,run_grouping_patch_100),
 };
 #pragma clang diagnostic pop
 void runtime_guest_callbacks_verified(const uint8_t *verified, size_t count) {
@@ -8443,21 +8548,37 @@ static void sample_host(PadData *d) {
     if (!loaded) { load_input(); loaded=1; }
     else if (__atomic_exchange_n(&input_reload,0,__ATOMIC_ACQ_REL)) { load_input(); layout_logged=0; }
     SDL_Gamepad *g=current_gamepad();
-    const unsigned long long taps=__atomic_exchange_n(&pad_taps,0ull,__ATOMIC_RELAXED);
+    unsigned long long taps=__atomic_exchange_n(&pad_taps,0ull,__ATOMIC_RELAXED);
     float mdx=0, mdy=0;
     uint32_t mouse=0;
     int wheel=0, captured=bbgpu_mouse_sample(&mdx,&mdy,&mouse,&wheel);
+    {
+        /* The game runs again after a freeze (the port's menu with "Pause while the menu is open", the window in the
+         * background, the preparation page; runtime_thread.c): the presses the event watch took meanwhile (pad_taps:
+         * the menu's own navigation, another program's) are dropped, and what is still held (the Esc or L3+R3 that
+         * closed the menu) stays hidden until released (sample). (Mevlock 0.3.6.70) */
+        static unsigned resumes_seen;
+        const unsigned resumes=runtime_freeze_resume_count();
+        if (resumes!=resumes_seen) {
+            resumes_seen=resumes;
+            __atomic_store_n(&pad_taps,0ull,__ATOMIC_RELAXED);
+            taps=0;
+            hold_after_capture=1;
+            printf("Pad: the game runs again after a freeze: presses made meanwhile dropped, held ones hidden until released\n");
+        }
+    }
     /* The window tells which device was used last (keyboard / mouse, PlayStation pad, Xbox pad). With a controller, everything made for
      * the PC (keys, mouse look, menu mouse, walk key, the keyboard row) is out: the game gets what a PS4 pad gives. */
     /* SDL delivers gamepad events in the background too (window.cpp): the game takes them
      * only while its window is in front, unless the player chose the controller to keep working
      * in the background (BB_PAD_BACKGROUND=1, launcher Controls page; the game on one screen,
      * other programs on the other). The keyboard and mouse are only ever read in front. */
-    static int pad_background=-1;
-    if (pad_background<0) {
-        const char *e=getenv("BB_PAD_BACKGROUND");
-        pad_background=e && e[0]=='1';
-        if (pad_background) printf("Runtime: the controller keeps working while the game window is in the background\n");
+    /* (the option's value now: it changes in the in-game menu, gpu/shim/bbport_live.h) */
+    static int pad_background_logged=0;
+    const int pad_background=bbgpu_pad_background();
+    if (pad_background!=pad_background_logged) {
+        pad_background_logged=pad_background;
+        printf("Runtime: the controller %s while the game window is in the background\n",pad_background ? "keeps working" : "is not read");
     }
     const int background=!bbgpu_window_foreground();
     if (background) {
@@ -8520,6 +8641,26 @@ static void sample_host(PadData *d) {
     /* Keyboard and mouse, together with the controller. */
     menu_update(k,mouse);
     for (int a=0;a<16;++a) if (key_action_down(a,k,mouse,now)) d->buttons|=actions[a].ps;
+    {
+        /* U1's statue puzzle (chapter 13): the game turns a statue only while triangle is held. With the keys, a hold
+         * of E while the "stick left and right" prompt shows latches it: Nate keeps hold with E let go (A and D turn
+         * the statue); a new press of E, S (back) or the prompt gone 2.5 s lets go (Mevlock 0.3.6.70). */
+        static int latched, suppress, e_was;
+        const int e=action_down(3,k,mouse,now), s=action_down(A_LS_DOWN,k,mouse,now);
+        const int edge=e && !e_was;
+        e_was=e;
+        if (!e) suppress=0;
+        if (latched) {
+            if (edge || s || !bbgpu_stick_side_recent(2500)) {
+                latched=0; suppress=e;
+                printf("Runtime: statue hold let go (%s)\n",edge ? "E" : s ? "S" : "prompt gone");
+            }
+        } else if (e && !suppress && bbgpu_stick_side_recent(300)) {
+            latched=1;
+            printf("Runtime: statue hold latched (E again or S lets go)\n");
+        }
+        if (latched) d->buttons|=BTN_TRIANGLE;
+    }
     if (u1_image && u1_camera_dt_offset && !menu_mode && !pad_only) d->buttons&=~BTN_DOWN; /* U1 in play: no photo mode (a controller gets its d-pad as it is) */
     if (runtime_u3_game && !pad_only && !u2_menu_active(now)) d->buttons&=~BTN_DOWN;   /* U3 in play: the photo mode row is gone from Options, so no photo mode either (keyboard and mouse; a controller keeps its d-pad) */
     if (menu_mode && !menu_guard && !pad_only) d->buttons|=menu_mouse_buttons(k,mouse,now);
@@ -8774,6 +8915,8 @@ static void sample_host(PadData *d) {
 static struct { uint32_t buttons; int stick[4]; int touch_side; float mouse[2]; int touch_x, touch_y; int rotate; float cursor[2]; uint32_t mouse_buttons; int wheel; } injected={0,{-1,-1,-1,-1},-1,{0,0},-1,-1,0,{-1,-1},0,0};
 /* Mevlock's mouse look (runtime_mouselook.c, BB_MOUSELOOK=1): the pad's state it reads. */
 int runtime_pad_aim_held(void) { return __atomic_load_n(&aim_held,__ATOMIC_RELAXED); }
+static volatile int l1_held;            /* L1 was held at the last pad read (grenade aim) */
+int runtime_pad_l1_held(void) { return __atomic_load_n(&l1_held,__ATOMIC_RELAXED); }
 int runtime_pad_scripted_mouse(float *rate_x, float *rate_y) {   /* BB_PAD_FILE mx= my=: the scripted mouse in place of the window's */
     if (injected.mouse[0]==0.0f && injected.mouse[1]==0.0f) return 0;
     *rate_x=injected.mouse[0];
@@ -8791,24 +8934,23 @@ void runtime_mouse_camera_vertical_set(float v) { if (v>0.0f) input.mouse_camera
 static int replay_armed;      /* 1 while a BB_PAD_REPLAY recording plays, 2 once it ended */
 static uint64_t replay_start; /* 0: (re)start at the next sample */
 static void read_inject(void) {
-    static const char *path; static int checked; static uint64_t last_check; static struct timespec mtime;
+    static const char *path; static int checked; static uint64_t last_check;
+    static char last[4096]; static long last_size=-1;
     if (!checked) { path=getenv("BB_PAD_FILE"); checked=1; }
     if (!path || !*path) return;
     uint64_t now=now_us();
     if (now-last_check<20000) return;
     last_check=now;
-    struct stat st;
-    if (stat(path,&st)!=0) return;
-#ifdef _WIN32
-    /* Whole-second mtimes: the size tells two edits within a second apart. */
-    if (st.st_mtime==mtime.tv_sec && st.st_size==mtime.tv_nsec) return;
-    mtime=(struct timespec){st.st_mtime,(long)st.st_size};
-#else
-    if (st.st_mtim.tv_sec==mtime.tv_sec && st.st_mtim.tv_nsec==mtime.tv_nsec) return;
-    mtime=st.st_mtim;
-#endif
+    /* The content tells an edit (whole-second mtimes on Windows, and edits of the same size within a second: "l1" then
+     * "r1" left L1 held, review 2026-11-27b input M4). */
     FILE *f=fopen(path,"r");
     if (!f) return;
+    char now_text[sizeof(last)];
+    const long size=(long)fread(now_text,1,sizeof(now_text),f);
+    if (size==last_size && !memcmp(now_text,last,(size_t)size)) { fclose(f); return; }
+    memcpy(last,now_text,(size_t)size);
+    last_size=size;
+    rewind(f);
     static const struct { const char *name; uint32_t ps; } names[]={
         {"cross",BTN_CROSS}, {"circle",BTN_CIRCLE}, {"square",BTN_SQUARE}, {"triangle",BTN_TRIANGLE},
         {"l1",BTN_L1}, {"r1",BTN_R1}, {"l2",BTN_L2}, {"r2",BTN_R2}, {"l3",BTN_L3}, {"r3",BTN_R3},
@@ -8972,12 +9114,19 @@ int runtime_dev_text_shown(void) {
     const unsigned char *p=dev_text_switch(0);
     return p ? p[0]==0xeb : -1;
 }
-static void dev_text_toggle(void) {
+int runtime_dev_text_set(int shown) {
     unsigned char *p=dev_text_switch(1);
-    if (!p) return;
-    const uint16_t on=0xeb|0x05<<8, off=0x66|0x90<<8, now=p[0]==0xeb ? on : off;
-    if (runtime_code_swap16(p,now,now==on ? off : on)) printf("Runtime: developer text switch could not be changed\n");
-    else printf("Runtime: developer text %s (F7)\n",p[0]==0xeb ? "shown" : "hidden");
+    if (!p) return -1;
+    const uint16_t on=0xeb|0x05<<8, off=0x66|0x90<<8, now=p[0]==0xeb ? on : off, next=shown ? on : off;
+    if (now==next) return 0;
+    if (runtime_code_swap16(p,now,next)) { printf("Runtime: developer text switch could not be changed\n"); return -1; }
+    printf("Runtime: developer text %s\n",shown ? "shown" : "hidden");
+    return 0;
+}
+static void dev_text_toggle(void) {   /* F7 */
+    const int shown=runtime_dev_text_shown();
+    if (shown<0) dev_text_switch(1);   /* (says why there is none) */
+    else runtime_dev_text_set(!shown);
 }
 static void dev_menu_key(void) {
     static int checked, on, f11_was_down, f8_was_down, f7_was_down;
@@ -9021,8 +9170,11 @@ static void dev_menu_key(void) {
     f8_was_down=f8;
 }
 /* After the menu or the text dialog closes, buttons still held (the Cross that accepted a
- * name) stay hidden until released: the game would take them as a new press. */
-static int hold_after_capture;
+ * name) stay hidden until released: the game would take them as a new press (hold_after_capture,
+ * declared above: sample_host also arms it when the game runs again after a freeze). */
+int bbport_bench_pad(uint8_t *right_x, uint8_t *right_y); /* gpu/shim/bbport_benchmark.cpp */
+int bbport_start_holds_input(void);                       /* gpu/shim/bbport_start.cpp */
+void bbport_bench_stop_key(int held);                     /* gpu/shim/bbport_benchmark.cpp: Esc / Options held */
 static void sample(PadData *d) {
     sample_host(d);
     if (bbgpu_overlay_captures_input()) { hold_after_capture=1; return; }
@@ -9105,10 +9257,32 @@ static void sample(PadData *d) {
         !(sticks_hook_us && now-sticks_hook_us<100000) && !aim_native && !look_held && d->right_x>=118 && d->right_x<=138)
         d->right_x=(uint8_t)(128.0f+follow_push*127.5f);
     if (mouse_ours && !pad_only_mode) o_follow_push_stick(d,now);
+    {
+        /* A start straight into play (BB_START_CHECKPOINT, BB_START_CONTINUE) holds the controls until play begins; the
+         * benchmark (BB_BENCHMARK) holds them for its run and turns the camera with the right stick
+         * (gpu/shim/bbport_start.cpp, bbport_benchmark.cpp). Nothing pressed, the sticks centred, no motion. */
+        uint8_t rx=128, ry=128;
+        static int holding;
+        bbport_bench_stop_key((d->buttons & BTN_OPTIONS)!=0); /* before the hold: held 1 s, it stops a benchmark */
+        const int bench=bbport_bench_pad(&rx,&ry);
+        if (bench || bbport_start_holds_input()) {
+            d->buttons=0; d->l2=d->r2=0;
+            d->left_x=d->left_y=128; d->right_x=rx; d->right_y=ry;
+            d->touch_count=0;
+            memset(d->angular_velocity,0,sizeof(d->angular_velocity));
+            hold_after_capture=0;
+            holding=1;
+        } else if (holding) {
+            /* the hold's end: what is held then (the title's Cross) stays hidden until released, not a new press */
+            holding=0;
+            hold_after_capture=1;
+        }
+    }
     if (hold_after_capture) {
         if (d->buttons) d->buttons=0;
         else hold_after_capture=0;
     }
+    __atomic_store_n(&l1_held,(d->buttons & BTN_L1)!=0,__ATOMIC_RELAXED);
     /* (BilalReloaded, PR #349 by the-best-is-best) a save made from the pause menu's save list gets the picture of
      * the game from before Options was pressed (the camera hooks keep running behind that menu). */
     static int options_held;

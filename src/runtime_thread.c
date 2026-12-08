@@ -73,9 +73,15 @@ void runtime_freeze_wait(void) {
 }
 void runtime_guest_clock_pause(int on); /* runtime_kernel.c */
 /* The reasons the game stands still (bits: 1 the shader preparation page or hold, 2 its window in the background,
- * BB_PAUSE_ON_FOCUS_LOST=1); it runs again when none is left, so one ending never releases another (from El Dorado
+ * BB_PAUSE_ON_FOCUS_LOST=1, 4 the shader files saved at the exit, 8 the port's menu open, BB_PAUSE_IN_MENU, on by
+ * default; gpu/shim/window.cpp); it runs again when none is left, so one ending never releases another (from El Dorado
  * 2bc14455). */
 static unsigned freeze_reasons;
+/* How often the game ran again after a freeze (the pad read's edge, runtime_pad.c: what was pressed meanwhile is not
+ * the game's), and the reasons now (driver.cpp's boot boost tells the preparation's hold from the others). */
+static volatile unsigned freeze_resumes;
+unsigned runtime_freeze_resume_count(void) { return __atomic_load_n(&freeze_resumes,__ATOMIC_ACQUIRE); }
+unsigned runtime_freeze_reasons(void) { return __atomic_load_n(&freeze_reasons,__ATOMIC_RELAXED); }
 void runtime_freeze_reason(unsigned reason,int on,const char *why) {
     pthread_mutex_lock(&freeze_lock);
     const unsigned before=freeze_reasons;
@@ -85,6 +91,7 @@ void runtime_freeze_reason(unsigned reason,int on,const char *why) {
         /* The game's clocks stop with its threads, so it resumes as if no time passed (the hold freezes a running
          * game). They start again before the threads are released, so a woken thread never reads a stopped clock. */
         if (!now) runtime_guest_clock_pause(0);
+        if (!now) __atomic_add_fetch(&freeze_resumes,1,__ATOMIC_RELEASE);
         runtime_freeze_flag=now;
         if (now) runtime_guest_clock_pause(1);
         if (!now) pthread_cond_broadcast(&freeze_cv);

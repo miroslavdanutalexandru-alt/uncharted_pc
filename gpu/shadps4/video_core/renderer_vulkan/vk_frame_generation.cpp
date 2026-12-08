@@ -24,6 +24,9 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
+// bbport: the crash report's recent events (shim/bbport_crash_events.cpp)
+extern "C" void bb_crash_event(const char* what, unsigned long long a, unsigned long long b);
+
 namespace Vulkan {
 
 namespace {
@@ -665,6 +668,7 @@ u32 FrameGenerator::GenerateFsr3(vk::CommandBuffer cmdbuf, vk::Image color,
             return 0;
         }
         fsr3_width = width;
+        bb_crash_event("FSR 3.1 frame generation context made %llux%llu", width, height);
         fsr3_height = height;
         fsr3_render_width = input_width;
         fsr3_render_height = input_height;
@@ -716,6 +720,7 @@ u32 FrameGenerator::GenerateFsr3(vk::CommandBuffer cmdbuf, vk::Image color,
         .frameId = id,
         .reset = reset ? VK_TRUE : VK_FALSE,
     };
+    BbGpuCheckpoint(cmdbuf, "fsr3-fg prepare", width, height);
     if (ffxVkFsr3_3_1_6FrameGenerationContextRecordPrepare(fsr3, &prepare) !=
         FFX_VK_FSR3_3_1_6_FRAMEGEN_OK) {
         fsr3_pending.push_back({id, scheduler.CurrentTick()});
@@ -741,7 +746,9 @@ u32 FrameGenerator::GenerateFsr3(vk::CommandBuffer cmdbuf, vk::Image color,
         .frameId = id,
         .reset = prepare.reset,
     };
+    BbGpuCheckpoint(cmdbuf, "fsr3-fg dispatch", width, height);
     const auto result = ffxVkFsr3_3_1_6FrameGenerationContextRecordDispatch(fsr3, &dispatch);
+    BbGpuCheckpoint(cmdbuf, "fsr3-fg done", width, height);
     fsr3_pending.push_back({id, scheduler.CurrentTick()});
     if (result != FFX_VK_FSR3_3_1_6_FRAMEGEN_OK) {
         Fail(BbSettings::FrameGenFsr3, "FSR 3.1 frame generation (dispatch) failed");
@@ -760,12 +767,19 @@ u32 FrameGenerator::GenerateDlss(vk::CommandBuffer cmdbuf, vk::Image color,
         Fail(BbSettings::FrameGenDlss, "DLSS Frame Generation is unavailable");
         return 0;
     }
+    if (dlss->Creating()) {
+        // The DLSS feature is being made ahead of the scene (0.2-10 s, its own thread; NGX calls go one at a time):
+        // no generated frames until it is done, rather than the presenter waiting for it. The next ones start anew.
+        reset = true;
+        return 0;
+    }
     const Dlss::FrameGenDesc desc{width, height, ColorFormat, input_width, input_height};
     if (!dlss->HasFrameGen(desc)) {
         // The previous feature may still be used by submitted work; `cmdbuf` stays open.
         scheduler.WaitSubmitted();
         dlss->ReleaseFrameGen();
         BbGpuCheckpoint(cmdbuf, "dlss-fg create", width, height);
+        bb_crash_event("DLSS frame generation context made %llux%llu", width, height);
         if (!dlss->CreateFrameGen(cmdbuf, desc)) {
             Fail(BbSettings::FrameGenDlss, "DLSS Frame Generation feature creation failed");
             return 0;

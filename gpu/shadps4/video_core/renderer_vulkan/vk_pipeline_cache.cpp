@@ -24,6 +24,7 @@
 #include <bit>
 #include <unordered_set>
 
+#include "bbport_sizes.h"
 #include "bbport_threads.h"
 #include "common/hash.h"
 #include "common/thread.h"
@@ -1104,7 +1105,7 @@ void PipelineCache::BuildMotionTwin(PipelineSelection& worker_sel) {
             there = graphics_pipelines.contains(worker_sel.graphics_key);
         }
         if (!there) {
-            const u64 misses = PipelineBinaries::DriverCacheMisses();
+            const u64 misses = PipelineBinaries::Compiles();
             const auto start = std::chrono::steady_clock::now();
             EnsureWorkerPipeline(worker_sel);
             const u64 ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1116,7 +1117,7 @@ void PipelineCache::BuildMotionTwin(PipelineSelection& worker_sel) {
                  ns > max && !g_twin_load_max_ns.compare_exchange_weak(max, ns, std::memory_order_relaxed);) {
             }
             // (Another thread's compile in the same span counts too: an upper bound.)
-            const bool compiled = PipelineBinaries::DriverCacheMisses() != misses;
+            const bool compiled = PipelineBinaries::Compiles() != misses;
             if (compiled) {
                 g_twins_compiled_in_play.fetch_add(1, std::memory_order_relaxed);
             }
@@ -2167,8 +2168,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
             ASSERT_MSG(vertex_binding < MaxVertexBufferCount,
                        "Vertex attribute binding count exceeded limit: {} >= {}", vertex_binding,
                        MaxVertexBufferCount);
-            key.vertex_buffer_formats[vertex_binding++] =
-                Vulkan::LiverpoolToVK::SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
+            key.vertex_buffer_formats[vertex_binding++] = Vulkan::LiverpoolToVK::VertexInputFormat(buffer);
         }
     }
 
@@ -2430,8 +2430,9 @@ static bool MovieShaderSize(u32* width, u32* height) {
             b > 4320) {
             return false;
         }
-        w = a & ~15u;
-        h = b & ~7u;
+        w = a;
+        h = b;
+        bb_game_size(&w, &h); // as runtime_patch_resolution patches it (bbport_sizes.h)
         return w != 1920 || h != 1080;
     }();
     if (on && width) {

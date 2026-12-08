@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -27,10 +28,13 @@
 namespace Vulkan {
 
 bool g_device_fault_ext = false;
-// bbport diagnosis: BB_GPU_CHECKPOINTS=1 (VK_NV_device_diagnostic_checkpoints): the queue whose
-// last checkpoints a GPU crash report prints.
+// bbport diagnosis: BB_GPU_CHECKPOINTS=1 (VK_NV_device_diagnostic_checkpoints): the queues whose
+// last checkpoints a GPU crash report prints (graphics first; each other queue the port submits on
+// once: the even-presents hold's release queues, the side queue), with their names.
 bool g_gpu_checkpoints = false;
-VkQueue g_crash_queue = VK_NULL_HANDLE;
+VkQueue g_crash_queues[4] = {};
+VkDevice g_crash_device = VK_NULL_HANDLE;
+const char* g_crash_queue_names[4] = {};
 
 namespace {
 
@@ -437,6 +441,31 @@ bool Instance::CreateDevice() {
     }
     image_view_min_lod = add_extension(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
     supports_memory_budget = add_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    // feature/low-vram (BB_VRAM_PRIORITY, on in this test build; =0: the device is created as before):
+    // VK_EXT_memory_priority with VK_EXT_pageable_device_local_memory, whose vkSetDeviceMemoryPriorityEXT lets the
+    // texture cache give its render targets a high priority and long-unused textures a low one, so a driver short of
+    // video memory moves the cold textures out first (TextureCache::UpdateMemoryPriorities).
+    if (Vram::OnUnlessZero("BB_VRAM_PRIORITY")) {
+        const auto has = [&](std::string_view extension) {
+            return std::ranges::find(available_extensions, extension) != available_extensions.end();
+        };
+        bool features_ok = false;
+        if (has(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME) && has(VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME)) {
+            const auto chain = physical_device.getFeatures2<vk::PhysicalDeviceFeatures2,
+                                                            vk::PhysicalDeviceMemoryPriorityFeaturesEXT,
+                                                            vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT>();
+            features_ok = chain.get<vk::PhysicalDeviceMemoryPriorityFeaturesEXT>().memoryPriority &&
+                          chain.get<vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT>().pageableDeviceLocalMemory;
+        }
+        pageable_memory = features_ok && add_extension(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME) &&
+                          add_extension(VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME);
+        std::printf("GPU: memory priorities %s\n",
+                    pageable_memory ? "on (render targets high, textures unused for a while low; BB_VRAM_PRIORITY=0: off)"
+                                    : "not available (the driver lacks VK_EXT_memory_priority or "
+                                      "VK_EXT_pageable_device_local_memory)");
+    } else {
+        std::printf("GPU: memory priorities off (BB_VRAM_PRIORITY=0)\n");
+    }
     // bbport: FSR 4 v07 INT8 (vk_temporal_upscaler): quad derivatives in compute shaders.
     compute_shader_derivatives = add_extension(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
     // bbport: FSR 4.1.1 passes (dot2 of halves accumulated in float, as vkd3d-proton translates them).
@@ -797,7 +826,17 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT{
             .graphicsPipelineLibrary = true,
         },
+        vk::PhysicalDeviceMemoryPriorityFeaturesEXT{
+            .memoryPriority = true,
+        },
+        vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT{
+            .pageableDeviceLocalMemory = true,
+        },
     };
+    if (!pageable_memory) {
+        device_chain.unlink<vk::PhysicalDeviceMemoryPriorityFeaturesEXT>();
+        device_chain.unlink<vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT>();
+    }
     if (!graphics_pipeline_library) {
         device_chain.unlink<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
     }
@@ -905,11 +944,26 @@ bool Instance::CreateDevice() {
     if (release_present_index != UINT32_MAX) {
         release_present_queue = device->getQueue(queue_family_index, release_present_index);
     }
-    g_crash_queue = graphics_queue;
+    g_crash_queues[0] = graphics_queue;
+    g_crash_device = static_cast<VkDevice>(*device);
+    g_crash_queue_names[0] = "graphics";
     if (side_queue_family_index != queue_family_index) {
         side_queue = device->getQueue(side_queue_family_index, 0);
     } else if (physical_device.getQueueFamilyProperties()[queue_family_index].queueCount > 1) {
         side_queue = device->getQueue(queue_family_index, 1);
+    }
+    {
+        u32 n = 1;
+        const auto add = [&](vk::Queue q, const char* name) {
+            const VkQueue h = static_cast<VkQueue>(q);
+            if (h && std::find(g_crash_queues, g_crash_queues + n, h) == g_crash_queues + n) {
+                g_crash_queues[n] = h;
+                g_crash_queue_names[n++] = name;
+            }
+        };
+        add(release_queue, "release");
+        add(release_present_queue, "release present");
+        add(side_queue, "side");
     }
 
     if (calibrated_timestamps) {
@@ -961,10 +1015,40 @@ bool Instance::CreateDevice() {
     return true;
 }
 
+// fix/vram-hitches: VMA's device memory calls, timed for the hitch line (Vram::mem_allocs/frees).
+static PFN_vkAllocateMemory real_allocate_memory = nullptr;
+static PFN_vkFreeMemory real_free_memory = nullptr;
+static u32 host_memory_types = 0; ///< bit per memory type that is not device-local
+static VKAPI_ATTR VkResult VKAPI_CALL TimedAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* info,
+                                                          const VkAllocationCallbacks* callbacks,
+                                                          VkDeviceMemory* memory) {
+    const Vram::SpanTimer timer{Vram::mem_allocs, Vram::mem_alloc_ns, Vram::mem_alloc_max_ns};
+    Vram::mem_alloc_bytes.fetch_add(info ? info->allocationSize : 0, std::memory_order_relaxed);
+    if (info && info->memoryTypeIndex < 32 && (host_memory_types >> info->memoryTypeIndex & 1)) {
+        Vram::mem_alloc_host_bytes.fetch_add(info->allocationSize, std::memory_order_relaxed);
+    }
+    return real_allocate_memory(device, info, callbacks, memory);
+}
+static VKAPI_ATTR void VKAPI_CALL TimedFreeMemory(VkDevice device, VkDeviceMemory memory,
+                                                  const VkAllocationCallbacks* callbacks) {
+    const Vram::SpanTimer timer{Vram::mem_frees, Vram::mem_free_ns, Vram::mem_free_max_ns};
+    real_free_memory(device, memory, callbacks);
+}
+
 void Instance::CreateAllocator() {
+    real_allocate_memory = VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory;
+    real_free_memory = VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory;
+    const bool timed = real_allocate_memory && real_free_memory;
+    for (u32 t = 0; t < memory_properties.memoryTypeCount && t < 32; ++t) {
+        if (!(memory_properties.memoryTypes[t].propertyFlags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+            host_memory_types |= 1u << t;
+        }
+    }
     const VmaVulkanFunctions functions = {
         .vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
         .vkGetDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
+        .vkAllocateMemory = timed ? TimedAllocateMemory : nullptr,
+        .vkFreeMemory = timed ? TimedFreeMemory : nullptr,
     };
 
     // bbport: VMA takes device memory in 256 MiB blocks on big heaps: on a card of 6 GB or less
@@ -978,6 +1062,10 @@ void Instance::CreateAllocator() {
     }
     if (const u64 test_limit = Vram::TestLimit()) {
         local_heap = std::min(local_heap, test_limit);
+    }
+    // feature/low-vram: BB_VRAM_SIMULATE_MIB simulates the block size of the card it stands for too.
+    if (const u64 simulated = Vram::EnvMiB("BB_VRAM_SIMULATE_MIB") << 20; simulated >= 1_GB) {
+        local_heap = std::min(local_heap, simulated);
     }
     const bool small_card = !IsIntegrated() && !Vram::Legacy() && local_heap <= 6_GB;
     const VmaAllocatorCreateInfo allocator_info = {
@@ -1092,7 +1180,29 @@ void Instance::CollectPhysicalMemoryInfo() {
                 }
                 auto& ballast = ballast_memory;
                 u64 held = 0;
-                const u64 want = local_memory - target;
+                u64 want = local_memory - target;
+                // fix/memfoot: BB_VRAM_SIMULATE_RESERVE: the ballast leaves the simulated card the
+                // driver budget a real card of that size would give. Without it the ballast is
+                // heap - target, so the whole reserve the driver keeps on THIS card (5080: 1057 MiB
+                // incl. this PC's other apps) is charged to the small card: a 4 GB card got a
+                // live budget of ~3039 MiB. Player logs show the driver keeping 542-555 MiB on
+                // 8 GB cards and 703-768 MiB on 16 GB ones (about 375 MiB + 2.25%): "fit" uses
+                // that (4096 -> 467 MiB reserve, budget ~3629); a number is the reserve in MiB.
+                if (const char* rs = std::getenv("BB_VRAM_SIMULATE_RESERVE"); rs && *rs) {
+                    const u64 reserve = std::strcmp(rs, "fit") == 0
+                                            ? (375_MB + target / 10000 * 225)
+                                            : (std::strtoull(rs, nullptr, 10) << 20);
+                    const u64 driver_budget = total_memory_budget; // this card's, before the ballast
+                    const u64 sim_budget = target > reserve ? target - reserve : target / 2;
+                    if (driver_budget > sim_budget) {
+                        want = std::min<u64>(driver_budget - sim_budget, local_memory - target);
+                    }
+                    std::printf("GPU: simulated card's driver reserve %llu MiB (BB_VRAM_SIMULATE_RESERVE=%s): "
+                                "ballast %llu MiB instead of %llu\n",
+                                static_cast<unsigned long long>(reserve >> 20), rs,
+                                static_cast<unsigned long long>(want >> 20),
+                                static_cast<unsigned long long>((local_memory - target) >> 20));
+                }
                 while (type != ~0u && held < want) {
                     const u64 chunk = std::min<u64>(want - held, 512_MB);
                     auto [result, memory] = device->allocateMemory(
@@ -1105,6 +1215,8 @@ void Instance::CollectPhysicalMemoryInfo() {
                 }
                 vram_ballast_bytes = held;
                 vram_simulated_bytes = target;
+                Vram::sim_ballast_bytes.store(held, std::memory_order_relaxed);
+                Vram::sim_size_bytes.store(target, std::memory_order_relaxed);
                 total_memory_budget = std::min<u64>(total_memory_budget, target);
                 std::printf("GPU: simulating %llu MiB of VRAM (BB_VRAM_SIMULATE_MIB): %llu MiB held as "
                             "ballast, budget %llu MiB\n",
@@ -1256,6 +1368,20 @@ void Instance::QueryMemory(u64& usage, u64& budget) const {
     // BB_VRAM_SIMULATE_MIB: the ballast is not the game's (as GetDeviceMemoryUsage/Budget).
     usage = usage > vram_ballast_bytes ? usage - vram_ballast_bytes : 0;
     budget = GameBudget(budget, IsIntegrated());
+}
+
+u64 Instance::VmaFreeBlockBytes() const {
+    if (!allocator) {
+        return 0;
+    }
+    VmaBudget vma[VK_MAX_MEMORY_HEAPS]{};
+    vmaGetHeapBudgets(allocator, vma);
+    u64 free = 0;
+    for (const size_t heap : valid_heaps) {
+        const auto& stats = vma[heap].statistics;
+        free += stats.blockBytes > stats.allocationBytes ? stats.blockBytes - stats.allocationBytes : 0;
+    }
+    return free;
 }
 
 void Instance::TouchBallast(vk::CommandBuffer cmdbuf) const {

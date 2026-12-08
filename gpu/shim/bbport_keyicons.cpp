@@ -25,6 +25,7 @@
 
 #include <miniz.h>
 
+#include "bbport_psarc.h"
 #include "bbport_xbox_bilal.h"
 
 // stb_truetype from Dear ImGui, private to this file (static functions).
@@ -480,108 +481,6 @@ struct GameFont {
     std::vector<uint8_t> atlas; // BGRA
 };
 
-uint32_t Be32(const uint8_t* p) {
-    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
-}
-
-uint64_t Be40(const uint8_t* p) {
-    return (uint64_t(p[0]) << 32) | uint64_t(Be32(p + 1));
-}
-
-/// One file of a PSARC archive (zlib), nullopt-like empty when absent. Throws nothing.
-bool ReadPsarcFiles(const std::string& path, const std::vector<std::string>& wanted, std::vector<std::vector<uint8_t>>& out) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        return false;
-    }
-    uint8_t head[32];
-    in.read(reinterpret_cast<char*>(head), 32);
-    if (in.gcount() != 32 || std::memcmp(head, "PSAR", 4) != 0) {
-        return false;
-    }
-    const uint32_t toc_len = Be32(head + 12), entry_size = Be32(head + 16), entries = Be32(head + 20), block = Be32(head + 24);
-    if (toc_len < 32 || entry_size < 30 || entries == 0 || block == 0 || toc_len > (64u << 20)) {
-        return false;
-    }
-    std::vector<uint8_t> toc(toc_len - 32);
-    in.read(reinterpret_cast<char*>(toc.data()), std::streamsize(toc.size()));
-    if (size_t(in.gcount()) != toc.size() || toc.size() < size_t(entries) * entry_size) {
-        return false;
-    }
-    const size_t width = block <= 0x10000 ? 2 : block <= 0x1000000 ? 3 : 4;
-    const size_t table_at = size_t(entries) * entry_size;
-    const auto block_size = [&](size_t i) {
-        uint32_t v = 0;
-        if (table_at + (i + 1) * width > toc.size()) {
-            return v;
-        }
-        for (size_t k = 0; k < width; ++k) {
-            v = (v << 8) | toc[table_at + i * width + k];
-        }
-        return v;
-    };
-    const auto read_entry = [&](uint32_t index, std::vector<uint8_t>& data) {
-        const uint8_t* e = &toc[size_t(index) * entry_size];
-        size_t b = Be32(e + 16);
-        const uint64_t total = Be40(e + 20), offset = Be40(e + 25);
-        if (total > (256u << 20)) {
-            return false;
-        }
-        in.clear();
-        in.seekg(std::streamoff(offset));
-        data.clear();
-        std::vector<uint8_t> raw(block), plain(block);
-        while (data.size() < total) {
-            const uint32_t cs = block_size(b++);
-            const size_t want = cs == 0 ? block : cs;
-            if (want > block) {
-                return false;
-            }
-            in.read(reinterpret_cast<char*>(raw.data()), std::streamsize(want));
-            if (size_t(in.gcount()) != want) {
-                return false;
-            }
-            mz_ulong plain_len = mz_ulong(block);
-            if (cs != 0 && cs < block && mz_uncompress(plain.data(), &plain_len, raw.data(), mz_ulong(cs)) == MZ_OK) {
-                data.insert(data.end(), plain.begin(), plain.begin() + std::ptrdiff_t(plain_len));
-            } else {
-                data.insert(data.end(), raw.begin(), raw.begin() + std::ptrdiff_t(want));
-            }
-        }
-        data.resize(size_t(total));
-        return true;
-    };
-    std::vector<uint8_t> manifest;
-    if (!read_entry(0, manifest)) {
-        return false;
-    }
-    const std::string names(manifest.begin(), manifest.end());
-    out.assign(wanted.size(), {});
-    size_t start = 0;
-    uint32_t index = 1;
-    bool all = true;
-    while (start <= names.size() && index < entries) {
-        size_t end = names.find('\n', start);
-        if (end == std::string::npos) {
-            end = names.size();
-        }
-        const std::string name = names.substr(start, end - start);
-        for (size_t w = 0; w < wanted.size(); ++w) {
-            if (name.size() >= wanted[w].size() && name.compare(name.size() - wanted[w].size(), wanted[w].size(), wanted[w]) == 0) {
-                if (!read_entry(index, out[w])) {
-                    return false;
-                }
-            }
-        }
-        ++index;
-        start = end + 1;
-    }
-    for (const auto& d : out) {
-        all = all && !d.empty();
-    }
-    return all;
-}
-
 const GameFont& GetGameFont() {
     static const GameFont font = [] {
         GameFont f;
@@ -595,7 +494,7 @@ const GameFont& GetGameFont() {
         std::string found;
         for (const std::string& base : bases) {
             for (const char* sub : {"/u1data/data.psarc", "/data.psarc"}) {
-                if (ReadPsarcFiles(base + sub, {"/game3.fnt", "/game3_00.tga"}, files)) {
+                if (BbPsarc::ReadFiles(base + sub, {"/game3.fnt", "/game3_00.tga"}, files)) {
                     found = base + sub;
                     break;
                 }
@@ -2672,6 +2571,7 @@ void TickMenuPhase() {
 
 namespace {
 std::atomic<int64_t> g_atlas_draw_ms{-1000000};
+std::atomic<int64_t> g_side_draw_ms{-1000000}; // a "stick left and right" frame (StickPush side) was drawn
 int64_t NowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -2686,6 +2586,11 @@ void NoteAtlasDraw() {
 /// For the pad code (src/runtime_pad.c): whether a button icon was drawn in the last `ms` milliseconds.
 extern "C" int bbgpu_atlas_recent(int ms) {
     return BbKeyIcons::NowMs() - BbKeyIcons::g_atlas_draw_ms.load(std::memory_order_relaxed) <= ms ? 1 : 0;
+}
+
+/// For the pad code: whether a "stick left and right" prompt (U1's statue puzzle) was drawn in the last `ms` ms.
+extern "C" int bbgpu_stick_side_recent(int ms) {
+    return BbKeyIcons::NowMs() - BbKeyIcons::g_side_draw_ms.load(std::memory_order_relaxed) <= ms ? 1 : 0;
 }
 
 namespace BbKeyIcons {
@@ -3709,10 +3614,26 @@ const StickFrame* FindStickFrame(uint64_t hash, bool* is_mask) {
     return nullptr;
 }
 
-bool PatchStickFrame(const StickFrame& f, bool is_mask, uint8_t* data, size_t size, uint32_t levels) {
+// Why a stick frame kept the game's picture (once per frame, colour and mask: the log of a prompt that showed the stick).
+void StickFrameKept(const StickFrame& f, bool is_mask, const char* why) {
+    static std::mutex mutex;
+    static std::set<std::pair<uint64_t, std::string>> said;
+    {
+        std::lock_guard<std::mutex> lock{mutex};
+        if (said.size() > 64 || !said.insert({is_mask ? f.mask_hash : f.color_hash, why}).second) {
+            return;
+        }
+    }
+    std::printf("KeyIcons: stick animation frame %016llx (%s) kept the game's picture: %s\n",
+                static_cast<unsigned long long>(is_mask ? f.mask_hash : f.color_hash), is_mask ? "mask" : "color", why);
+}
+
+bool PatchStickFrame(const StickFrame& f, bool is_mask, uint8_t* data, size_t size, uint32_t levels,
+                     bool need_picture = true) {
     const Levels layout = LayoutLevels(StickWidth, StickHeight, levels);
     const Font& font = GetFont();
     if (size < layout.total || !font.ok) {
+        StickFrameKept(f, is_mask, size < layout.total ? "smaller than its mip chain" : "no font");
         return false;
     }
     const Bindings b = LoadBindings();
@@ -3721,6 +3642,7 @@ bool PatchStickFrame(const StickFrame& f, bool is_mask, uint8_t* data, size_t si
     for (const char* dir : {"ls_up", "ls_left", "ls_down", "ls_right"}) {
         labels[i] = ArrowLabel(font, BindingLabel(b, dir));
         if (labels[i++].empty()) {
+            StickFrameKept(f, is_mask, "a stick direction has no key");
             return false;
         }
     }
@@ -3737,7 +3659,10 @@ bool PatchStickFrame(const StickFrame& f, bool is_mask, uint8_t* data, size_t si
         present += is_mask ? level[k] > 128
                            : std::abs(level[k] - bg[0]) + std::abs(level[k + 1] - bg[1]) + std::abs(level[k + 2] - bg[2]) > 40;
     }
-    if (present < 6000) {
+    if (need_picture && present < 6000) {
+        char why[64];
+        std::snprintf(why, sizeof(why), "the picture is not there yet (%d pixels)", present);
+        StickFrameKept(f, is_mask, why);
         return false;
     }
 
@@ -3771,17 +3696,26 @@ bool PatchStickFrame(const StickFrame& f, bool is_mask, uint8_t* data, size_t si
 // A controller keeps the stick: it is the same picture for PlayStation and Xbox.
 struct StickPush {
     uint64_t color_hash, mask_hash;
-    int lit; // 0 the key forward, 1 the key back, -1 none
+    int lit;           // 0 the first key (forward / left), 1 the second (back / right), -1 none
+    bool side = false; // the stick left and right (the keys side by side: "ls_left", "ls_right")
+    bool mask_bc4 = false; // the mask is BC4 (U1's), not BC1 (U3's)
 };
 
+// U1: "move the left stick left and right" (the monastery's statue puzzle, chapter 13): three frames of 256x128 in
+// u1data particle.pak, art/general/textures/hud/buttons/{left,middle,right}-analog-{color,trans}.tga; the keys of
+// "stick left" and "stick right" side by side, the one of the frame lit (user 2026-12-04: the stick showed for keyboard).
 constexpr StickPush StickPushes[] = {
     {0x2f20dd1ea3c43f82ull, 0x08a9ae4743d4fb58ull, 0},  // the cap tilted away
     {0xd5517ab261f4e90cull, 0x25d2534cfad65b5dull, -1}, // seen from the front, the "L" showing
     {0xf3dfe70ef1fde14bull, 0x412777c1c2c78246ull, 1},  // pushed down
+    {0xa473f6b858b18346ull, 0x13551798ea21c2c1ull, 0, true, true},  // U1 left-analog
+    {0xb7662c0d5e3c31ecull, 0x1e6be5f84e906fa9ull, -1, true, true}, // U1 middle-analog
+    {0x9b12c3178b45b3c6ull, 0x2301c169c5345be4ull, 1, true, true},  // U1 right-analog
 };
 constexpr int PushWidth = 256, PushHeight = 128;
 constexpr float PushCenterY = 60.0f; // from the top of the picture, upright
 constexpr float PushKey = 46.0f;     // size of one key
+constexpr float PushKeySide = 64.0f; // size of one key side by side (U1's statue frames)
 constexpr float PushGap = 0.1f;      // gap between the keys, in keys
 
 const StickPush* FindStickPush(uint64_t hash, bool* is_mask) {
@@ -3801,7 +3735,8 @@ bool PatchStickPush(const StickPush& f, bool is_mask, uint8_t* data, size_t size
         return false;
     }
     const Bindings b = LoadBindings();
-    const std::string labels[2] = {ArrowLabel(font, BindingLabel(b, "ls_up")), ArrowLabel(font, BindingLabel(b, "ls_down"))};
+    const std::string labels[2] = {ArrowLabel(font, BindingLabel(b, f.side ? "ls_left" : "ls_up")),
+                                   ArrowLabel(font, BindingLabel(b, f.side ? "ls_right" : "ls_down"))};
     if (labels[0].empty() || labels[1].empty()) {
         return false;
     }
@@ -3809,10 +3744,14 @@ bool PatchStickPush(const StickPush& f, bool is_mask, uint8_t* data, size_t size
     DecodeBc1(data, PushWidth, PushHeight, level.data());
     // The keys, upright, on a 512x512 sheet (the draw functions want a square).
     std::vector<uint8_t> sheet(512 * 512 * 4, 0);
-    const float gap = PushKey * PushGap, half = PushKey * 0.5f;
-    const float rows[2] = {PushCenterY - (PushKey + gap) * 0.5f, PushCenterY + (PushKey + gap) * 0.5f};
+    // Side by side the frame's height has room for larger keys (user 2026-12-04: A and D looked smaller than other prompts).
+    const float key = f.side ? PushKeySide : PushKey;
+    const float gap = key * PushGap, half = key * 0.5f;
+    const float offsets[2] = {-(key + gap) * 0.5f, (key + gap) * 0.5f};
     for (int i = 0; i < 2; ++i) {
-        DrawKeyCap(sheet.data(), 512, 128.0f, rows[i], half, half, labels[i], font, Orange, false, 1.0f, 0.0f, i == f.lit);
+        // up / down: one above the other at the cap's height; left / right: side by side there
+        const float x = f.side ? 128.0f + offsets[i] : 128.0f, y = f.side ? PushCenterY : PushCenterY + offsets[i];
+        DrawKeyCap(sheet.data(), 512, x, y, half, half, labels[i], font, Orange, false, 1.0f, 0.0f, i == f.lit);
     }
     for (int y = 0; y < PushHeight; ++y) {
         const int y_up = PushHeight - 1 - y;
@@ -3828,8 +3767,8 @@ bool PatchStickPush(const StickPush& f, bool is_mask, uint8_t* data, size_t size
             }
         }
     }
-    ReencodeChain(std::move(level), PushWidth, PushHeight, Codec::Bc1, layout, data, 0.0f, 0.0f, float(PushWidth),
-                  float(PushHeight));
+    ReencodeChain(std::move(level), PushWidth, PushHeight, is_mask && f.mask_bc4 ? Codec::Bc4 : Codec::Bc1, layout, data,
+                  0.0f, 0.0f, float(PushWidth), float(PushHeight));
     std::printf("KeyIcons: stick push frame redrawn (%s, %s / %s, %u mip levels)\n", is_mask ? "mask" : "color",
                 labels[0].c_str(), labels[1].c_str(), layout.count);
     return true;
@@ -3922,6 +3861,39 @@ constexpr uint64_t DataAliases[][2] = {
     {0xf9f0b42e2eb56a55ull, 0x1d9e47b4448b1f34ull}, // U1 button-large-trans.tga
     {0xaad0bc7c485858ccull, 0x1a48654003e29c98ull}, // U1 square-button-color.tga
     {0x4d2d4a3c26ddebb1ull, 0x6bc64bf89cedb394ull}, // U1 L2-button.tga
+    // The separate EU release of Uncharted 1 (CUSA03280 1.02): the same first mips as the collection's 1.02, other small
+    // mips, as 1.00 (23 of its 31 prompt textures; U2 CUSA03281 and U3 CUSA03282 have the collection's bytes). Made by
+    // uncharted_autotest/session_tools/keyicons/aliasgen.py from u1data/build/main/pak19/ps4/particle.pak (it gives
+    // the 1.00 rows above too).
+    {0x6685614c6f6dc557ull, 0x68c82b4c3d2dd054ull}, // U1 L1-button.tga (CUSA03280)
+    {0x3bbcef28c8c51873ull, 0x6bc64bf89cedb394ull}, // U1 L2-button.tga (CUSA03280)
+    {0x65722a0c62845ed2ull, 0x3088cabc28c64407ull}, // U1 R1-button.tga (CUSA03280)
+    {0x7e8cca6fefafefb7ull, 0x5c37b566874ea092ull}, // U1 R2-button.tga (CUSA03280)
+    {0xd76b61d1a1084c24ull, 0x2eacb0f28b9cc750ull}, // U1 Rotate-Analog-FRAME1-Trans.tga (CUSA03280)
+    {0x6eafc32349e16124ull, 0x6701a8a3c205d247ull}, // U1 Rotate-Analog-FRAME1.tga (CUSA03280)
+    {0x99210654b0b7c5f1ull, 0x54f1fc42fcf8c7f9ull}, // U1 Rotate-Analog-FRAME2-Trans.tga (CUSA03280)
+    {0x2cd768b1a088df8aull, 0x54d8148ace999c94ull}, // U1 Rotate-Analog-FRAME2.tga (CUSA03280)
+    {0xee4604d94adb7333ull, 0x620fd1ff5352f5c7ull}, // U1 Rotate-Analog-FRAME3-Trans.tga (CUSA03280)
+    {0x661b9081fcf7aea9ull, 0xf319078dc634e6d0ull}, // U1 Rotate-Analog-FRAME3.tga (CUSA03280)
+    {0xebf894aa5df41ccfull, 0xb4b1cbe8238a286bull}, // U1 Rotate-Analog-FRAME4-Trans.tga (CUSA03280)
+    {0xed42b72419c6d02eull, 0x430b51bcdea8c965ull}, // U1 Rotate-Analog-FRAME4.tga (CUSA03280)
+    {0xf01740020f3df37full, 0x29d7777ccc66f17full}, // U1 bp-up-button-down-trans.tga (CUSA03280)
+    {0x92be5b2ccf910a82ull, 0x371acfb9c43daff0ull}, // U1 bp-up-button-up-trans.tga (CUSA03280)
+    {0x5447bc1af0d3724bull, 0x31c161abb7d34b52ull}, // U1 bp-up-button.tga (CUSA03280)
+    {0xba91f32c90ef63baull, 0x52323b7d41a606eeull}, // U1 button-TRANS-SHOULDER1.tga (CUSA03280)
+    {0x48120f34c21f065eull, 0xe98ff1393e3e0da6ull}, // U1 button-TRANS-SHOULDER2.tga (CUSA03280)
+    {0x842b4bb13622dd32ull, 0x1d9e47b4448b1f34ull}, // U1 button-large-trans.tga (CUSA03280)
+    {0x09bb2a4e27c2235bull, 0xa893d1356e196b09ull}, // U1 button-small-trans.tga (CUSA03280)
+    {0x029509f62d4a6527ull, 0x9b0a8cbc05ecf2a8ull}, // U1 circle-button-color.tga (CUSA03280)
+    {0x6f27256fa76bdd14ull, 0x1a48654003e29c98ull}, // U1 square-button-color.tga (CUSA03280)
+    {0x089f0c0ba32571baull, 0xac68a6ce1c1540adull}, // U1 triangle-button-color.tga (CUSA03280)
+    {0x7dafeb12811b89e1ull, 0x9d4281bd6e87c231ull}, // U1 x-button-color.tga (CUSA03280)
+    {0x105ff9b33be17295ull, 0xa473f6b858b18346ull}, // U1 left-analog-color.tga (CUSA03280)
+    {0x1577d4d4632b92dcull, 0x13551798ea21c2c1ull}, // U1 left-analog-trans.tga (CUSA03280)
+    {0x41f55180bb258f47ull, 0xb7662c0d5e3c31ecull}, // U1 middle-analog-color.tga (CUSA03280)
+    {0x420459ef1c6ec795ull, 0x1e6be5f84e906fa9ull}, // U1 middle-analog-trans.tga (CUSA03280)
+    {0x7d471b7eb2292144ull, 0x9b12c3178b45b3c6ull}, // U1 right-analog-color.tga (CUSA03280)
+    {0xff845eadd827305dull, 0x2301c169c5345be4ull}, // U1 right-analog-trans.tga (CUSA03280)
     {0x97e69043fa3d0021ull, 0xd3aa196b56f33b5cull}, // U2 triangle-button-color.tga
     {0x88a681e9e2a58d71ull, 0xe5ffdae4c88ca07dull}, // U2 button-DOWN-TRANS-ROUND.tga
     {0xbea7eb91077d201cull, 0xf2829d9b5230cb2bull}, // U2 triangle-button-DOWN.tga
@@ -3991,6 +3963,11 @@ uint64_t CanonicalHash(uint64_t hash) {
 }
 
 void NoteKeyDraw(uint64_t hash) {
+    for (const StickPush& push : StickPushes) {
+        if (push.side && (push.color_hash == hash || push.mask_hash == hash)) {
+            g_side_draw_ms.store(NowMs(), std::memory_order_relaxed);
+        }
+    }
     static std::mutex mutex;
     static std::set<uint64_t> seen;
     {
@@ -4025,6 +4002,20 @@ bool IsTextureTarget(uint64_t hash) {
     return FindKeyTarget(hash, &role) != nullptr || FindStickFrame(hash, &is_mask) != nullptr || FindStickPush(hash, &is_mask) != nullptr || hash == JournalMaskHash || hash == JournalMaskHashU2 || hash == JournalMaskHashU3 || hash == SchemaHash || hash == SchemaMaskHash || hash == SchemaMaskHashU2 || hash == SchemaMaskHashU3;
 }
 
+bool StickSideKeys() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_STATUE_KEYS");
+        return !Enabled() && !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+bool IsStickSide(uint64_t hash) {
+    bool is_mask = false;
+    const StickPush* push = FindStickPush(hash, &is_mask);
+    return push && push->side;
+}
+
 bool IsPulseMask(uint64_t hash) {
     for (const KeyTarget& t : KeyTargets) {
         if (t.pulse && t.hard_hash == hash) {
@@ -4040,8 +4031,10 @@ int PromptKind(uint64_t hash) {
     if (FindStickFrame(hash, &is_mask)) {
         return 1;
     }
-    if (FindStickPush(hash, &is_mask)) {
-        return 7; // U3's "push the stick" keys: zoomed so that the bottom key is the size and place of the other prompts
+    if (const StickPush* push = FindStickPush(hash, &is_mask)) {
+        // U3's "push the stick" keys: zoomed so that the bottom key is the size and place of the other prompts; U1's
+        // left / right keys stay where the game draws its stick
+        return push->side ? 0 : 7;
     }
     const KeyTarget* t = FindKeyTarget(hash, &role);
     if (!t) {
@@ -4159,6 +4152,26 @@ void PromptTransform(int kind, float* zoom, float* anchor_x, float* anchor_y, fl
     *zoom = values.zoom;
     *anchor_x = values.x;
     *anchor_y = values.y;
+}
+
+int StickFrameSet(uint64_t hash, uint64_t out[8]) {
+    bool is_mask = false;
+    if (!FindStickFrame(hash, &is_mask)) {
+        return 0;
+    }
+    int n = 0;
+    for (const StickFrame& f : StickFrames) {
+        out[n++] = f.color_hash;
+        out[n++] = f.mask_hash;
+    }
+    return n;
+}
+
+bool PaintStickFrameAhead(uint64_t hash, uint8_t* data, size_t size, uint32_t levels) {
+    bool is_mask = false;
+    const StickFrame* f = FindStickFrame(hash, &is_mask);
+    // (keys only: with an Xbox controller the stick stays the game's own picture)
+    return f && g_input_mode == 0 && PatchStickFrame(*f, is_mask, data, size, levels, false);
 }
 
 bool PatchU1Texture(uint64_t hash, uint8_t* data, size_t size, uint32_t levels) {

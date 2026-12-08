@@ -6,6 +6,8 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 
+extern "C" void runtime_output_flush(void); // probe.c: console output written before the process ends
+
 // A draw-preparation worker translates shaders and builds pipelines ahead of the GPU thread, from
 // guest memory the game may already have reused. Where it armed a recovery point (the same one a
 // faulting read uses), an assertion on such data only abandons the speculation; the GPU thread
@@ -25,10 +27,17 @@ static void abandon_speculation() {
 #endif
 }
 
+namespace Vulkan {
+void WaitForDeviceLostReport(); // vk_semaphore.cpp
+}
+
 void assert_fail_impl() {
     abandon_speculation();
+    // (another thread is writing the device-lost report: let it finish; it ends the game)
+    Vulkan::WaitForDeviceLostReport();
     std::fflush(stdout);
     std::fputs("STOP: GPU library assertion failed (see GPU log above)\n", stderr);
+    runtime_output_flush();
     std::_Exit(23);
 }
 

@@ -382,6 +382,16 @@ private:
     VAddr hudless_address = 0;
     int applied_preset = -1;
     int applied_upscaler = -1;
+    /// The order of the frame (BbSettings::UpscalerOrder) and the upscaler the last "Upscaler order:" line named.
+    int logged_order = -1, logged_upscaler = -1;
+    /// The order and the game the live upscalers were last worked out for (PublishOrder).
+    int order_key = -1;
+    /// `upscaler` started with this session's sizes would take the scene before the game's post-processing
+    /// (else the finished frame): the launcher's order for it (bbport_upscaler_order.h for the scaled modes).
+    [[nodiscard]] bool BeforePostWanted(int upscaler) const;
+    /// The session's order and the upscalers that keep their own order in it, for the menus
+    /// (BbSettings::UpscalerSwitchLive); a log line whenever the upscaler in use or the order changes.
+    void PublishOrder(int upscaler);
     /// bbport: the upscaler in use (a BbSettings::Upscaler): the setting's value as taken over by
     /// TakeUpscalerChoice, between frames. Everything here reads this one, not the setting (which the overlay and
     /// BB_PRESET_FILE change at any moment): a frame's resources and its upscale are for the same upscaler.
@@ -509,6 +519,11 @@ private:
     PrecreatedContext precreated{}; ///< written by precreate_thread, read after joining it
     std::jthread precreate_thread;
     bool precreate_started = false;
+    /// bbport: the DLSS feature made ahead of the scene on a thread of its own (StartDlssPrecreate): creating it
+    /// (NGX loads and JIT-compiles its CUDA kernels) took 0.2 s to 10 s and held the first scene frame that long.
+    void StartDlssPrecreate(u32 w, u32 h, u32 ow, u32 oh);
+    std::jthread dlss_precreate_thread;
+    bool dlss_precreate_started = false;
     bool resources_ready = false; ///< images below match width/height/out size
     bool resources_fsr4 = false;  ///< made for FSR 4 (no FSR 3 context)
     bool resources_taa = false;

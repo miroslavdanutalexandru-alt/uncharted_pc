@@ -15,6 +15,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_low_latency.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/renderer_vulkan/vk_vram.h"
 #ifdef _WIN32
 #include <windows.h>
 #undef MemoryBarrier // winnt.h's macro, not vk::MemoryBarrier
@@ -22,13 +23,61 @@
 
 namespace Vulkan {
 
+// BB_GPU_CHECKPOINTS: our own passes between checkpoints, so a GPU crash report names them.
+void BbGpuCheckpoint(vk::CommandBuffer cmd, const char* kind, u32 a, u32 b); // vk_rasterizer.cpp
+
 namespace {
 
 struct PushConstants {
     u32 until[2];
     u32 limit[2];
     u32 stamps[2];
+    u32 count;
 };
+
+/// The spin's turn count (vk_present_release.h, the safety net): never over Max, First until a
+/// turn rate is measured on this GPU. First: 2^21 = 33 ms at the 15.6 ns a turn measured on an RTX 5080 (a
+/// whole period at 30 FPS; 2^18 cut the first hold at a 60 cap short), 0.84 s even at 400 ns a turn, under the
+/// 2 s TDR.
+constexpr u32 SpinCountMax = 1u << 22;
+constexpr u32 SpinCountFirst = 1u << 21;
+constexpr u32 SpinCountMin = 1u << 10;
+/// No hold is longer, and no target further ahead (the presenter's own limit is the same).
+constexpr s64 MaxHoldNs = 100'000'000;
+
+/// BB_EVEN_SPIN_TEST: 0 none, 1 wrongclock, 2 wrongclock-keep.
+int SpinTest() {
+    static const int test = [] {
+        const char* env = std::getenv("BB_EVEN_SPIN_TEST");
+        const std::string v = env ? env : "";
+        const int t = v == "wrongclock" ? 1 : v == "wrongclock-keep" ? 2 : 0;
+        if (t) {
+            std::printf("Test: BB_EVEN_SPIN_TEST=%s: every 128th even-presents hold gets a target the device clock "
+                        "never reaches; the turn count must end it\n", v.c_str());
+        }
+        return t;
+    }();
+    return test;
+}
+
+/// Mode 1 asked for, mode 4 used (DecideForDevice, StepDownToShortSpin).
+std::atomic<bool> g_step_down{false};
+
+int EnvMode() {
+    static const int mode = [] {
+        const char* env = std::getenv("BB_EVEN_RELEASE");
+        return env && env[0] >= '0' && env[0] <= '4' ? env[0] - '0' : 4;
+    }();
+    return mode;
+}
+
+bool ForceMode() {
+    static const bool force = [] {
+        const char* env = std::getenv("BB_EVEN_RELEASE_FORCE");
+        return env && env[0] == '1';
+    }();
+    return force;
+}
 
 s64 SteadyNs() {
     return std::chrono::steady_clock::now().time_since_epoch().count();
@@ -124,6 +173,7 @@ s64 Quantile(std::vector<float>& v, double q) {
 PresentRelease::PresentRelease(const Instance& instance_) : instance{instance_} {
     host_timed = Mode() == 3;
     short_spin = Mode() == 4;
+    (void)SpinTest();
     if (host_timed ? !instance.IsHostReleaseSupported() : !instance.IsPresentReleaseSupported()) {
         std::puts(host_timed ? "Even presents: the host-timed hold needs 64-bit timestamps and calibrated timestamps; "
                                "not available"
@@ -171,7 +221,7 @@ PresentRelease::PresentRelease(const Instance& instance_) : instance{instance_} 
     if (!host_timed) {
     const VkBufferCreateInfo buffer_ci{
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = Slots * sizeof(u64),
+        .size = Slots * 2 * sizeof(u64),
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
     };
     const VmaAllocationCreateInfo alloc_ci{
@@ -299,11 +349,131 @@ PresentRelease::PresentRelease(const Instance& instance_) : instance{instance_} 
 }
 
 int PresentRelease::Mode() {
-    static const int mode = [] {
-        const char* env = std::getenv("BB_EVEN_RELEASE");
-        return env && env[0] >= '0' && env[0] <= '4' ? env[0] - '0' : 4;
+    if (!LowLatency::EvenPresents()) {
+        return 0;
+    }
+    const int mode = EnvMode();
+    return mode == 1 && g_step_down.load(std::memory_order_relaxed) ? 4 : mode;
+}
+
+bool PresentRelease::SteppedDown() {
+    return g_step_down.load(std::memory_order_relaxed);
+}
+
+void PresentRelease::DecideForDevice(const Instance& instance) {
+    // Once, before the swapchain is made (Swapchain's constructor; the presenter calls it again).
+    static bool decided = false;
+    if (decided) {
+        return;
+    }
+    decided = true;
+    if (!LowLatency::EvenPresents()) {
+        return;
+    }
+    // A laptop GPU: its name says so (NVIDIA "... Laptop GPU", "... with Max-Q Design", AMD
+    // "... Mobile"), it is the processor's own, or the PC has a battery and an integrated GPU
+    // beside this one (hybrid graphics; a desktop with its processor graphics on has no battery).
+    const std::string name{instance.GetModelName()};
+    const auto has = [&](const char* part) { return name.find(part) != std::string::npos; };
+    bool battery = false;
+#ifdef _WIN32
+    SYSTEM_POWER_STATUS power{};
+    battery = GetSystemPowerStatus(&power) && power.BatteryFlag != 128 && power.BatteryFlag != 255;
+#endif
+    // Frame pacing (Balanced and Smoothest) only on NVIDIA RTX 50-series (Blackwell) desktop cards and
+    // later: every crash report with pacing on (a GPU stall, then device lost; Smoothest 2026-12-01,
+    // Balanced 2026-12-04, the same card fine with pacing off) came from RTX 30 and 40 cards, none from
+    // the 50-series. Other cards have had too little testing with it. "RTX 5070 Ti", "RTX 5080",
+    // "RTX PRO 6000 Blackwell": the model's four digits from 5000 up (not the RTX 6000 Ada workstation
+    // card), or "Blackwell" in the name.
+    const bool rtx50 = [&] {
+        // BB_PACING_CARD_TEST=1 (test): this card counts as one without frame pacing.
+        if (const char* test = std::getenv("BB_PACING_CARD_TEST"); test && test[0] == '1') {
+            std::printf("Test: BB_PACING_CARD_TEST=1: this card counts as not an RTX 50-series card\n");
+            return false;
+        }
+        if (has("Blackwell")) {
+            return true;
+        }
+        const size_t at = name.find("RTX ");
+        if (at == std::string::npos || has("Ada") || name.size() < at + 8) {
+            return false;
+        }
+        const char* d = name.c_str() + at + 4;
+        for (int i = 0; i < 4; ++i) {
+            if (d[i] < '0' || d[i] > '9') {
+                return false;
+            }
+        }
+        return d[0] >= '5' && (d[4] == '\0' || d[4] == ' ');
     }();
-    return LowLatency::EvenPresents() ? mode : 0;
+    const char* why = Vram::SmallCard()                                ? "small card"
+                      : has("Laptop") || has("Max-Q") || has("Mobile") ? "laptop GPU"
+                      : instance.IsIntegrated()                        ? "integrated GPU"
+                      : battery && instance.HasIntegratedSibling()     ? "laptop with hybrid graphics"
+                      : !rtx50                                         ? "not an NVIDIA RTX 50-series card"
+                                                                       : nullptr;
+    if (!why) {
+        return;
+    }
+    if (ForceMode()) {
+        std::printf("Frame pacing: kept on this card (%s) by BB_EVEN_RELEASE_FORCE=1\n", why);
+        return;
+    }
+    std::printf("Frame pacing: not used on this card (%s): off, as with the Off setting "
+                "(BB_EVEN_RELEASE_FORCE=1: on all the same)\n", why);
+    LowLatency::EvenPresentsOff("frame pacing is for NVIDIA RTX 50-series desktop cards");
+}
+
+bool PresentRelease::StepDownToShortSpin() {
+    if (!made || host_timed || short_spin || command_pool || EnvMode() != 1 || ForceMode()) {
+        return false;
+    }
+#ifdef _WIN32
+    if (!ss.timer) {
+        ss.timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002, TIMER_ALL_ACCESS);
+        ss.high_resolution = ss.timer != nullptr;
+        if (!ss.timer) {
+            ss.timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+        }
+    }
+#endif
+    ss.w_ns = std::clamp<s64>(400'000, SpinWMinNs(), SpinWMaxNs());
+    ss.window = 0;
+    for (u32 i = 0; i < Slots; ++i) {
+        ss.intended[i] = ss.submitted[i] = 0; // the holds queued as mode 1: not short spins
+    }
+    short_spin = true;
+    g_step_down.store(true, std::memory_order_relaxed);
+    return true;
+}
+
+bool PresentRelease::TakeClockFault() {
+    if (safety.fault_taken || safety.faults < 3 || SpinTest() == 2) {
+        return false;
+    }
+    safety.fault_taken = true;
+    return true;
+}
+
+u32 PresentRelease::SpinCount(s64 limit_ns) const {
+    if (safety.rate_max <= 0.0) {
+        return SpinCountFirst;
+    }
+    const double turns = safety.rate_max * double(std::clamp<s64>(limit_ns, 0, MaxHoldNs)) * 1.25;
+    return u32(std::clamp<double>(turns, double(SpinCountMin), double(SpinCountMax)));
+}
+
+std::string PresentRelease::SafetyText() const {
+    char text[320];
+    std::snprintf(text, sizeof(text),
+                  "spin turn %.1f ns (fastest), count %u now | session: %llu holds ended by the count (%llu after "
+                  "their target), %llu not held (clock mapping), %llu after a gap, %llu clock steps",
+                  safety.rate_max > 0.0 ? 1.0 / safety.rate_max : 0.0, safety.last_count,
+                  static_cast<unsigned long long>(safety.by_count), static_cast<unsigned long long>(safety.faults),
+                  static_cast<unsigned long long>(safety.not_held), static_cast<unsigned long long>(safety.stale),
+                  static_cast<unsigned long long>(safety.clock_steps));
+    return text;
 }
 
 bool PresentRelease::Supported(const Instance& instance) {
@@ -426,6 +596,15 @@ u64 PresentRelease::NsToTicks(s64 ns) const {
 }
 
 u32 PresentRelease::TakeSlot() {
+    // Mode 2 (the release queue; only it has fences): the slot's last hold there (Slots holds
+    // ago) is long done; a bounded wait all the same. Still running after it (a GPU stall over
+    // 1 s): Slots (none), as its fence, command buffer and timestamps are in use; RecordReady's
+    // frame is then shown without a hold. The other modes never wait here.
+    if (fences[next] &&
+        instance.GetDevice().waitForFences(*fences[next], VK_TRUE, 1'000'000'000) != vk::Result::eSuccess) {
+        std::printf("Even presents: a hold's command buffer was still in use after 1 s: the frame is not held\n");
+        return Slots;
+    }
     Slot& slot = slots[next];
     if (slot.pending) {
         // Never polled (no present for a while): its times are dropped.
@@ -434,13 +613,9 @@ u32 PresentRelease::TakeSlot() {
     }
     const u32 index = next;
     next = (next + 1) % Slots;
-    // Its last run (Slots holds ago) is long done; a bounded wait all the same.
-    if (fences[index] &&
-        instance.GetDevice().waitForFences(*fences[index], VK_TRUE, 1'000'000'000) != vk::Result::eSuccess) {
-        std::printf("Even presents: a hold's command buffer was still in use after 1 s\n");
-    }
     if (stamps) {
-        stamps[index] = 0;
+        stamps[index * 2] = 0;
+        stamps[index * 2 + 1] = 0;
     }
     // mode 3: the thread's times of this slot's last use (its job is long done: 16 holds ago)
     host.signal_at[index].store(0, std::memory_order_relaxed);
@@ -456,18 +631,78 @@ void PresentRelease::Spin(vk::CommandBuffer cmdbuf, u32 index, s64 until_ns, s64
     // Until the device clock is known against the timestamps (200 ms of holds), the holds only
     // take their times.
     u64 until_clock = 0, limit_clock = 0;
+    u32 count = 0; // no hold: the dispatch only takes its times
     if (fitted) {
-        until_clock = u64(std::llround(fit_a * double(NsToTicks(until_ns)) + fit_b));
-        limit_clock = u64(std::llround(fit_a * double(std::max<s64>(limit_ns, 0)) / tick_ns));
+        // The safety net (vk_present_release.h): a hold only with a sane mapping and a target near
+        // enough, and a turn count that ends it whatever the device clock does.
+        const s64 now = SteadyNs();
+        limit_ns = std::clamp<s64>(limit_ns, 0, MaxHoldNs);
+        const double until_d = fit_a * double(NsToTicks(until_ns)) + fit_b;
+        const double limit_d = fit_a * double(limit_ns) / tick_ns;
+        const bool sane = std::isfinite(fit_a) && fit_a > 0.0 && std::isfinite(until_d) && until_d >= 0.0 &&
+                          until_d < 9.0e18 && limit_d >= 0.0 && limit_d < 4.0e18 && until_ns - now <= MaxHoldNs &&
+                          std::llabs(now - cal_ns) <= 2'000'000'000;
+        if (!sane) {
+            ++safety.not_held;
+            if (!safety.said_not_held) {
+                safety.said_not_held = true;
+                std::printf("Even presents: a hold skipped, the device clock's mapping is not usable (rate %.6f, "
+                            "target %.0f, limit %.0f ticks, target in %.2f ms, calibration %.1f ms old); counted "
+                            "in the stats from here on\n",
+                            fit_a, until_d, limit_d, double(until_ns - now) / 1e6, double(now - cal_ns) / 1e6);
+                std::fflush(stdout);
+            }
+        } else if (now - last_pair_ns > 1'000'000'000) {
+            ++safety.stale; // its start refreshes the offset; the next ones hold
+        } else {
+            until_clock = u64(std::llround(until_d));
+            limit_clock = u64(std::llround(limit_d));
+            count = SpinCount(limit_ns);
+            ++safety.holds;
+            if (SpinTest() && safety.holds % 128 == 0) {
+                // as BB_TEST_GPU_HANG below, but with the count: it must end
+                until_clock = ~u64{0};
+                limit_clock = u64{1} << 62;
+                if (safety.test_holds++ == 0) {
+                    std::printf("Test: BB_EVEN_SPIN_TEST: a hold with a target the device clock never reaches "
+                                "(count %u)\n", count);
+                    std::fflush(stdout);
+                }
+            }
+        }
+    }
+    safety.last_count = count ? count : safety.last_count;
+    // Test of the GPU crash report (BB_TEST_GPU_HANG=<seconds>, with BB_GPU_CHECKPOINTS=1): once,
+    // that long after the first hold, a hold that never ends: Windows resets the GPU (TDR), the
+    // device is lost, and the report must name this pass.
+    static const s64 test_hang_s = [] {
+        const char* env = std::getenv("BB_TEST_GPU_HANG");
+        return env && *env ? s64(std::atoll(env)) : s64(0);
+    }();
+    if (test_hang_s > 0) {
+        static const auto first = std::chrono::steady_clock::now();
+        static bool hung = false;
+        if (!hung && std::chrono::steady_clock::now() - first >= std::chrono::seconds(test_hang_s)) {
+            hung = true;
+            // (the limit below 2^63: the shader adds it to its start clock and must not wrap)
+            until_clock = ~u64{0};
+            limit_clock = u64{1} << 62;
+            count = ~u32{0}; // (the test wants the reset: no count to speak of)
+            std::printf("Test: a GPU hang now (BB_TEST_GPU_HANG=%lld): an even-presents hold that never ends\n",
+                        static_cast<long long>(test_hang_s));
+            std::fflush(stdout);
+        }
     }
     PushConstants push{};
     push.until[0] = u32(until_clock);
     push.until[1] = u32(until_clock >> 32);
     push.limit[0] = u32(limit_clock);
     push.limit[1] = u32(limit_clock >> 32);
-    const u64 at = address + index * sizeof(u64);
+    const u64 at = address + index * 2 * sizeof(u64);
     push.stamps[0] = u32(at);
     push.stamps[1] = u32(at >> 32);
+    push.count = count;
+    BbGpuCheckpoint(cmdbuf, "even-presents hold", index, u32(limit_ns / 1000));
     cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *pool, index * 3 + 1);
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline);
     cmdbuf.pushConstants(*layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
@@ -485,6 +720,7 @@ void PresentRelease::Spin(vk::CommandBuffer cmdbuf, u32 index, s64 until_ns, s64
                                {}, after, {}, {});
     }
     cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *pool, index * 3 + 2);
+    BbGpuCheckpoint(cmdbuf, "even-presents hold done", index, u32(limit_ns / 1000));
 }
 
 u32 PresentRelease::RecordHold(vk::CommandBuffer cmdbuf, s64 flip_arg, s64 until_ns, s64 limit_ns) {
@@ -649,14 +885,14 @@ void PresentRelease::ShortSpinStats(u32 index, s64 ready_ns, s64 entry_ns, s64 e
                 "held | GPU release vs target, us: median %lld p99 %lld max %lld (%llu over 200, %llu started after "
                 "the target) | W %lld us now (median %lld), GPU start after our submit time median %lld p99 %lld | "
                 "GPU spin per frame avg %.0f us (%.1f%% of the frame time) | timer miss median %lld p99 %lld (%s), "
-                "CPU spin avg %.0f max %.0f us (%.2f%% of a core)\n",
+                "CPU spin avg %.0f max %.0f us (%.2f%% of a core) | %s\n",
                 seconds, n, static_cast<unsigned long long>(s.late_frames),
                 static_cast<unsigned long long>(s.unheld), q(s.gpu_err, 0.5), q(s.gpu_err, 0.99), q(s.gpu_err, 1.0),
                 static_cast<unsigned long long>(s.late_releases), static_cast<unsigned long long>(s.late_starts),
                 static_cast<long long>(s.w_ns / 1000), q(s.w, 0.5), q(s.start_late, 0.5), q(s.start_late, 0.99),
                 gpu_spin_avg, period_us > 1 ? 100.0 * gpu_spin_avg / period_us : 0.0, q(s.sleep_err, 0.5),
                 q(s.sleep_err, 0.99), s.high_resolution ? "high-resolution" : "standard",
-                n ? cpu_sum / double(n) : 0.0, cpu_max, cpu_sum / 1e4 / seconds);
+                n ? cpu_sum / double(n) : 0.0, cpu_max, cpu_sum / 1e4 / seconds, SafetyText().c_str());
     std::fflush(stdout);
     s.gpu_err.clear();
     s.gpu_spin.clear();
@@ -666,6 +902,45 @@ void PresentRelease::ShortSpinStats(u32 index, s64 ready_ns, s64 entry_ns, s64 e
     s.w.clear();
     s.late_frames = s.late_releases = s.late_starts = s.unheld = 0;
     s.window = now;
+}
+
+void PresentRelease::GpuHoldStats(u32 index, s64 ready_ns, s64 entry_ns, s64 exit_ns) {
+    HoldStats& h = hs;
+    const s64 target = slots[index].until_ns;
+    const s64 now = SteadyNs();
+    if (h.window == 0) {
+        h.window = now;
+    }
+    if (!target) {
+        ++h.unheld; // not held (RecordLate)
+    } else if (ready_ns + 20'000 >= target) {
+        ++h.late_frames; // the frame itself was not done by its target: the GPU went on when it was
+    } else {
+        h.gpu_err.push_back(float(exit_ns - target) / 1e3f);
+        h.gpu_spin.push_back(float(std::max<s64>(0, exit_ns - entry_ns)) / 1e3f);
+    }
+    if (now - h.window < 5'000'000'000) {
+        return;
+    }
+    const size_t n = h.gpu_err.size();
+    double spin_sum = 0;
+    for (const float x : h.gpu_spin) {
+        spin_sum += x;
+    }
+    const double period_us = double(std::max<s64>(Libraries::VideoOut::FrameCapPeriodNs(), 1)) / 1e3;
+    const double spin_avg = n ? spin_sum / double(n) : 0.0;
+    const auto q = [](std::vector<float>& v, double at) { return static_cast<long long>(Quantile(v, at)); };
+    std::printf("Even presents (GPU hold), %.1f s: %zu held, %llu frames late (not done by the target), %llu not "
+                "held | GPU release vs target, us: median %lld p99 %lld max %lld | GPU spin per frame avg %.0f us "
+                "(%.1f%% of the frame time) | %s\n",
+                double(now - h.window) / 1e9, n, static_cast<unsigned long long>(h.late_frames),
+                static_cast<unsigned long long>(h.unheld), q(h.gpu_err, 0.5), q(h.gpu_err, 0.99), q(h.gpu_err, 1.0),
+                spin_avg, period_us > 1 ? 100.0 * spin_avg / period_us : 0.0, SafetyText().c_str());
+    std::fflush(stdout);
+    h.gpu_err.clear();
+    h.gpu_spin.clear();
+    h.late_frames = h.unheld = 0;
+    h.window = now;
 }
 
 void PresentRelease::RecordLate(vk::CommandBuffer cmdbuf, s64 flip_arg) {
@@ -995,6 +1270,9 @@ void PresentRelease::RecordFence(vk::CommandBuffer cmdbuf) {
 
 s32 PresentRelease::RecordReady(vk::CommandBuffer cmdbuf) {
     const u32 index = TakeSlot();
+    if (index == Slots) {
+        return -1; // its slot still in use: no hold (Submit refuses -1, the present waits for the blit)
+    }
     cmdbuf.resetQueryPool(*pool, index * 3, 3);
     cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *pool, index * 3);
     return s32(index);
@@ -1084,18 +1362,71 @@ void PresentRelease::Poll(const std::function<void(s64, s64, s64)>& done) {
             !data[3] || !data[5]) {
             return; // not run yet: the later ones neither
         }
-        const u64 started = stamps ? stamps[oldest] : 0;
+        const u64 started = stamps ? stamps[oldest * 2] : 0;
+        const u64 run = stamps ? stamps[oldest * 2 + 1] : 0;
         const u64 ready = data[0], entry = data[2], exit = data[4];
+        if (started) {
+            // The safety net: this GPU's turn rate (from every spin of some length), and a hold the
+            // count ended: before its target the count was short (a GPU faster than measured: the
+            // rate above already has it), after it the device clock or its mapping failed the hold.
+            const u32 turns = u32(run);
+            const double length_ns = double(s64(exit - entry)) * tick_ns;
+            if (turns >= 4096 && length_ns > 0.0) {
+                safety.rates[safety.rate_count++ % safety.rates.size()] =
+                    std::clamp(double(turns) / length_ns, 1e-3, 1.0);
+                safety.rate_max = *std::max_element(safety.rates.begin(), safety.rates.end());
+            }
+            if (run >> 32) {
+                ++safety.by_count;
+                const s64 past_ns = slot.until_ns ? TicksToNs(exit) - slot.until_ns : 0;
+                const bool fault = past_ns > 1'000'000;
+                safety.faults += fault;
+                bool& said = fault ? safety.said_fault : safety.said_count;
+                if (!said) {
+                    said = true;
+                    std::printf("Even presents: a hold was ended by its turn count %s (%u turns in %.2f ms, %.2f ms "
+                                "%s its target; %.1f ns a turn): %s; counted in the stats from here on\n",
+                                fault ? "and not by the device clock" : "before its target", turns,
+                                length_ns / 1e6, double(std::llabs(past_ns)) / 1e6, past_ns >= 0 ? "after" : "before",
+                                turns ? length_ns / double(turns) : 0.0,
+                                fault ? "the device clock or its mapping failed the hold, the safety stop ended it"
+                                      : "the count was short for this GPU's speed and is measured again");
+                    std::fflush(stdout);
+                }
+            }
+        }
         if (host_timed) {
             HostStats(oldest, TicksToNs(ready), TicksToNs(exit));
         } else if (short_spin) {
             ShortSpinStats(oldest, TicksToNs(ready), TicksToNs(entry), TicksToNs(exit));
+        } else {
+            GpuHoldStats(oldest, TicksToNs(ready), TicksToNs(entry), TicksToNs(exit));
         }
         slot.pending = false;
         oldest = (oldest + 1) % Slots;
         if (started) {
             // The device clock against the timestamps: the rate over the longest span seen, the
             // offset from this pair (the dispatch starts a few microseconds after its timestamp).
+            // A start far from where the mapping puts it (20 ms; the last pair recent, so not the
+            // rate's error over a gap): the device clock stepped against the timestamps. The mapping
+            // starts afresh (no holds for 200 ms).
+            const s64 pair_now = SteadyNs();
+            if (fitted && pair_now - last_pair_ns < 1'000'000'000) {
+                const double off_ns = ((double(started) - fit_b) / fit_a - double(entry)) * tick_ns;
+                if (!(std::fabs(off_ns) < 20'000'000.0)) {
+                    ++safety.clock_steps;
+                    if (!safety.said_step) {
+                        safety.said_step = true;
+                        std::printf("Even presents: the device clock stepped against the timestamps (a hold started "
+                                    "%.2f ms from its place; rate %.6f): the mapping starts afresh; counted in the "
+                                    "stats from here on\n", off_ns / 1e6, fit_a);
+                        std::fflush(stdout);
+                    }
+                    fitted = false;
+                    pairs = 0;
+                }
+            }
+            last_pair_ns = pair_now;
             if (pairs == 0) {
                 first_ticks = entry;
                 first_clock = started;
@@ -1112,12 +1443,20 @@ void PresentRelease::Poll(const std::function<void(s64, s64, s64)>& done) {
             // Holds start once the span is 200 ms (the rate known to 1e-5 or better).
             const double span = double(s64(entry - first_ticks));
             if (span * tick_ns > 200'000'000.0) {
-                fit_a = double(s64(started - first_clock)) / span;
-                fit_b = double(started) - fit_a * double(entry);
-                if (!fitted) {
-                    fitted = true;
-                    std::printf("Even presents: device clock = %.6f x timestamps (%u pairs)\n", fit_a,
-                                pairs);
+                const double rate = double(s64(started - first_clock)) / span;
+                if (std::isfinite(rate) && rate > 0.0) {
+                    fit_a = rate;
+                    fit_b = double(started) - fit_a * double(entry);
+                    if (!fitted) {
+                        fitted = true;
+                        std::printf("Even presents: device clock = %.6f x timestamps (%u pairs)\n", fit_a,
+                                    pairs);
+                    }
+                } else {
+                    // a device clock that ran backwards over the span: no holds, and afresh
+                    fitted = false;
+                    pairs = 0;
+                    ++safety.clock_steps;
                 }
             }
         }

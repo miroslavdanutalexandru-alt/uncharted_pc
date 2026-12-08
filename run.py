@@ -10,11 +10,13 @@ BB_USER_DIR   saves and shader caches (default user/ beside this script)
 BB_SKIP_COLLECTION_MENU=1  u1 starts at Drake's Fortune's title, not the collection menu
 Extra arguments go to bb-probe. When the game starts another executable of the collection
 (sceSystemServiceLoadExec), that one is prepared and started in its place.
-The in-game "Apply and restart" runs this script again through BB_RESTART_COMMAND;
-`--after PID` waits for the previous game process to end first (its GPU device and memory).
+The player's options come from bbport.ini (BB_CONFIG; scripts/port_options.py): each start of the game they
+are turned into the BB_* variables the game reads. A variable that is already set when this script starts wins
+(tests, the launcher's Environment field). The in-game menu's "Apply and restart" ends the game with
+RESTART_EXIT: the game is started again here, with the options as bbport.ini has them now.
 """
 import ctypes
-import json
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -23,13 +25,17 @@ import sys
 
 class _QuietStream:
     """stdout/stderr that never fail: started without a usable console (the launcher, Steam, a game switch
-    from the collection menu), a print raised OSError [Errno 22] and the game switch stopped (upstream #830)."""
+    from the collection menu), a print raised OSError [Errno 22] and the game switch stopped (upstream #830).
+    clean: what is written goes through privacy.clean first (set once our output is known to be a pipe or a file)."""
 
     def __init__(self, stream):
         self.stream = stream
+        self.clean = None
 
     def write(self, text):
         try:
+            if self.clean:
+                text = self.clean(text)
             return self.stream.write(text) if self.stream else len(text)
         except (OSError, ValueError):
             return len(text)
@@ -55,45 +61,50 @@ sys.stderr = _QuietStream(sys.stderr) if sys.stderr else sys.stderr
 PORT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PORT / 'scripts'))
 import cheats
+import port_options
+import privacy
 from prepare import collection_folder
 EXECUTABLES = {'u1': 'eboot.bin', 'u2': 'big2-ps4_Shipping.elf', 'u3': 'big3-ps4_Shipping.elf'}
 LOADEXEC_EXIT = 101  # runtime_services.c: the game asked for another executable
-PREPARE_CACHE_VERSION = 1
+RESTART_EXIT = 102   # probe.c runtime_restart: the in-game menu's "Apply and restart" (and loading another save)
+# A start straight into play (docs/START.md, docs/BENCHMARK.md): for the first start only.
+START_INTO_PLAY = ('BB_START_CHECKPOINT', 'BB_START_CONTINUE', 'BB_BENCHMARK')
+
+
+def output_cleaned():
+    """Our output goes to a pipe or a file (the launchers read it; it ends up in last_run.log, which players post):
+    then everything printed here, by the scripts and by the game goes through privacy.clean (the Windows user name
+    and the home folder out). A console gets it as it is."""
+    try:
+        return bool(sys.stdout) and not sys.stdout.isatty()
+    except (OSError, ValueError):
+        return False
+
+
+def run_child(command, **options):
+    """subprocess.run(command, **options).returncode for the scripts and the game. With output_cleaned(), the child's
+    output comes through a pipe to here, cleaned line by line, its stderr joined to its stdout as the launchers
+    have them (one handle for both); lines that cannot be written (a launcher that stopped reading) are dropped,
+    so the child never stops on a full pipe."""
+    if not output_cleaned():
+        return subprocess.run(command, **options).returncode
+    join = not (sys.stderr and sys.stderr.isatty())
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if join else None, **options)
+    out = getattr(sys.stdout, 'buffer', None)
+    with process.stdout:
+        for raw in iter(process.stdout.readline, b''):
+            try:
+                sys.stdout.flush()   # (what was printed here first stays first)
+                out.write(privacy.clean_bytes(raw))
+                out.flush()
+            except (OSError, ValueError, AttributeError):
+                pass
+    return process.wait()
 
 
 def fail(message):
     print(message, file=sys.stderr)
     sys.exit(1)
-
-
-def wait_for(pid):
-    kernel32 = ctypes.windll.kernel32
-    SYNCHRONIZE = 0x00100000
-    ERROR_INVALID_PARAMETER = 87
-    WAIT_OBJECT_0 = 0
-    WAIT_TIMEOUT = 258
-    WAIT_FAILED = 0xffffffff
-    handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
-    if not handle:
-        error = kernel32.GetLastError()
-        if error == ERROR_INVALID_PARAMETER:  # The process already exited.
-            return
-        fail(f'Cannot wait for previous game process {pid}: OpenProcess failed '
-             f'(Windows error {error}).')
-    try:
-        result = kernel32.WaitForSingleObject(handle, 30000) & 0xFFFFFFFF  # unsigned: WAIT_FAILED is 0xFFFFFFFF
-        if result == WAIT_OBJECT_0:
-            return
-        if result == WAIT_TIMEOUT:
-            fail(f'Previous game process {pid} did not exit within 30 seconds; '
-                 'not starting another instance.')
-        if result == WAIT_FAILED:
-            fail(f'Cannot wait for previous game process {pid}: WaitForSingleObject failed '
-                 f'(Windows error {kernel32.GetLastError()}).')
-        fail(f'Cannot wait for previous game process {pid}: WaitForSingleObject returned '
-             f'unexpected status {result}.')
-    finally:
-        kernel32.CloseHandle(handle)
 
 
 def no_console():
@@ -106,9 +117,9 @@ def run_script(name, *args):
     script = ['--script'] if getattr(sys, 'frozen', False) else []
     command = [sys.executable, *script, str(PORT / 'scripts' / name), *map(str, args)]
     # stdin given: the output handles are passed explicitly (a windowed child would get none).
-    result = subprocess.run(command, stdin=subprocess.DEVNULL, creationflags=no_console())
-    if result.returncode:
-        sys.exit(result.returncode)
+    code = run_child(command, stdin=subprocess.DEVNULL, creationflags=no_console())
+    if code:
+        sys.exit(code)
 
 
 def find_executable(name):
@@ -146,31 +157,41 @@ def game_cheats(enabled, exe):
     return ','.join(c.split(':', 1)[1] for c in enabled.split(',') if key and c.startswith(f'{key}:'))
 
 
-def prepared_cache_valid(linked, manifest, source, sources):
-    try:
-        metadata = json.loads(manifest.read_text(encoding='utf-8'))
-        return (metadata == {'version': PREPARE_CACHE_VERSION, 'source': source,
-                             'linked_size': linked.stat().st_size}
-                and all(linked.stat().st_mtime >= path.stat().st_mtime for path in sources))
-    except (OSError, ValueError, TypeError):
-        return False
+def prepare_stamp(game, exe):
+    """What the files in out/ are made from, as source.txt holds it: the executable's path and the hash of the scripts
+    that make them. A path alone matched files a newer release made (out/ stays through a version switch, and a switch
+    back brings scripts older than them), and an interrupted run left the earlier run's source.txt in place."""
+    scripts = hashlib.sha256()
+    for script in sorted((PORT / 'scripts').glob('*.py')):
+        scripts.update(script.name.encode('utf-8') + b'\0' + script.read_bytes() + b'\0')
+    return f'{game / exe}\nscripts {scripts.hexdigest()}\n'
 
 
 def prepare(game, exe, out):
-    """boot-linked.bin for one executable, kept until the executable or the scripts change."""
+    """boot-linked.bin for one executable, kept until the executable or the scripts change. source.txt is written
+    last and removed before a new run: files from a run that was stopped (Stop, a crash, a power cut) are never used.
+    (link_modules.py also writes boot-linked.bin under a temporary name and renames it once it is on disk.)"""
     out.mkdir(parents=True, exist_ok=True)
     linked = out / 'boot-linked.bin'
-    manifest, source = out / 'prepared.json', str(game / exe)
+    stamp, source = out / 'source.txt', prepare_stamp(game, exe)
     sources = [game / exe, *(PORT / 'scripts').glob('*.py'), *(PORT / 'patches').glob('redzone.json'),
                *(game / 'sce_module').glob('*.prx')]
-    if prepared_cache_valid(linked, manifest, source, sources):
+    try:
+        current = stamp.read_text(encoding='utf-8', errors='replace') == source
+    except OSError:
+        current = False
+    if current and linked.is_file() and all(linked.stat().st_mtime >= s.stat().st_mtime for s in sources):
         return
     print(f'Preparing {exe} ...')
+    stamp.unlink(missing_ok=True)
     run_script('prepare.py', game, '--out', out, '--exe', exe)
     run_script('link_modules.py', game, '--out', out, '--exe', exe)
-    metadata = {'version': PREPARE_CACHE_VERSION, 'source': source,
-                'linked_size': linked.stat().st_size}
-    manifest.write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
+    temp = out / 'source.txt.tmp'
+    with open(temp, 'w', encoding='utf-8') as f:
+        f.write(source)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(temp, stamp)
 
 
 def isa_rewrite_args(probe, out):
@@ -264,32 +285,6 @@ def game_res(env):
              if pool - (TEX_HEAP_MIB if tex_sys else 0) > POOL_HEADROOM_MIB else ''), flush=True)
 
 
-def isa_rewrite_args(probe, out):
-    """['--isa-rewrite', table] when this CPU lacks instructions the game uses (Intel Sandy and Ivy Bridge:
-    BMI1, MOVBE, LZCNT, F16C), else []. bb-probe rewrites those instructions at load time from a table of
-    their places (scripts/isa_rewrite.py, needs the Python package iced-x86). BB_FORCE_LEGACY_CPU=1
-    does it on any CPU (tests)."""
-    check = subprocess.run([str(probe), '--cpu-features'], stdin=subprocess.DEVNULL, capture_output=True,
-                           text=True, errors='replace', creationflags=no_console())
-    if check.returncode:   # AVX, SSE4.2 or POPCNT missing: bb-probe has shown why
-        sys.stderr.write(check.stderr)
-        sys.exit(check.returncode)
-    missing = check.stdout.strip()
-    if not missing.startswith('CPU: missing'):
-        return []
-    print(f"{missing}; the game's instructions of those sets are rewritten at load time", flush=True)
-    table, linked = out / 'isa-rewrite.bin', out / 'boot-linked.bin'
-    if not table.is_file() or table.stat().st_mtime < max(linked.stat().st_mtime, (PORT / 'scripts' / 'isa_rewrite.py').stat().st_mtime):
-        try:
-            run_script('isa_rewrite.py', linked, '--out', out)
-        except SystemExit:
-            if missing == 'CPU: missing MOVBE' and not os.environ.get('BB_FORCE_LEGACY_CPU'):
-                return []   # AMD FX without iced-x86: bb-probe emulates its MOVBE in the fault handler, as before
-            fail(f'{missing}\nThe game needs its instructions rewritten for this processor, which needs the Python '
-                 'package iced-x86 (pip install iced-x86) in the Python that runs this script.')
-    return ['--isa-rewrite', table]
-
-
 def adopt_saves_cache(old, new):
     """Up to 0.3.6.31 the shader cache lived in the saves folder (old); now it lives in the install (new). Copy what
     the install lacks from the saves folder once: the game folders (<title id>-<build>) and the shader locations
@@ -321,15 +316,17 @@ def adopt_saves_cache(old, new):
 
 def main():
     args = sys.argv[1:]
-    if len(args) >= 2 and args[0] == '--after':
-        wait_for(int(args[1]))
-        args = args[2:]
     os.chdir(PORT)
     # Paths and titles can hold characters the console code page (GBK, ...) lacks: never fail on a print.
     # Pipes (the launcher reads them as UTF-8) get UTF-8; a real console keeps its own encoding.
     for stream in (sys.stdout, sys.stderr):
         if stream:
             stream.reconfigure(errors='replace', **({} if stream.isatty() else {'encoding': 'utf-8'}))
+    # (a pipe or a file: last_run.log, which players post; the user name and home folder out)
+    if output_cleaned():
+        for stream in (sys.stdout, sys.stderr):
+            if isinstance(stream, _QuietStream):
+                stream.clean = privacy.clean
     env = os.environ
     # Game titles carry "™": the scripts must not fall back to the Windows code page.
     env['PYTHONUTF8'] = '1'
@@ -359,14 +356,19 @@ def main():
     probe = Path(env['BB_PROBE']) if env.get('BB_PROBE') else find_executable('bb-probe.exe')
     if not probe or not probe.is_file():
         fail('bb-probe.exe not found: build it with build.sh (MSYS2 CLANG64) or use a packaged build.')
-    # Development builds run from the MSYS2 tree: its CLANG64 DLLs (SDL3, FFmpeg, ...).
-    if not (probe.parent / 'SDL3.dll').is_file():
+    # Development builds run from the MSYS2 tree: its CLANG64 DLLs (SDL3, FFmpeg, ...). The package's own bb-probe keeps
+    # its own beside it and never loads any from C:\msys64 (any account of the PC can make that folder).
+    if probe.resolve().parent != (PORT / 'bin').resolve() and not (probe.parent / 'SDL3.dll').is_file():
         clang64 = Path(env.get('MSYS2_ROOT', r'C:\msys64')) / 'clang64' / 'bin'
         if clang64.is_dir():
             env['PATH'] = f'{clang64}{os.pathsep}{env.get("PATH", "")}'
 
     game_res(env)
     exe = executable_name(env.get('BB_EXE', ''))
+    # A start straight into play (BB_START_CHECKPOINT, BB_START_CONTINUE) or a benchmark (BB_BENCHMARK, docs/START.md,
+    # docs/BENCHMARK.md) of Uncharted 1 goes past the collection menu the game's own way, as the launcher's U1 card.
+    if exe == EXECUTABLES['u1'] and any(env.get(name, '') not in ('', '0') for name in START_INTO_PLAY):
+        env.setdefault('BB_SKIP_COLLECTION_MENU', '1')
     user_dir = Path(env.get('BB_USER_DIR', data / 'user')).resolve()
     user_dir.mkdir(parents=True, exist_ok=True)
     # GPU caches (shaders, pipelines) beside the saves; read before main(), so set here.
@@ -376,10 +378,11 @@ def main():
     if 'BB_GPU_CACHE_DIR' not in env:
         env['BB_GPU_CACHE_DIR'] = str((data / 'user' / 'cache').resolve())
         adopt_saves_cache(user_dir / 'cache', Path(env['BB_GPU_CACHE_DIR']))
-    env.setdefault('BB_VBLANK_HZ', '60')
     loadexec = out_root / 'loadexec.txt'
     env['BB_LOADEXEC_FILE'] = str(loadexec)
     guest_argv = None
+    # The graphics card's memory when the launcher knows it (Render resolution: Automatic).
+    vram = int(env['BB_GPU_VRAM_MIB']) if env.get('BB_GPU_VRAM_MIB', '').isdigit() else None
     # Aim and turret blur (the game reads a tiny render result, the focus depth, on the CPU): read back by the
     # runtime's default since Mevlock's 0.3.6 (BB_READBACK_SMALL, all three games).
     player_walk = env.get('BB_WALK_MIN')
@@ -387,48 +390,60 @@ def main():
     player_copy = env.get('BB_SCALAR_COPY64_SYNC')
     player_gate = env.get('BB_READBACK_SMALL_GATE')
     player_copy_eop = env.get('BB_COPY64_EOP_READBACK')
-    all_cheats = env.setdefault('BB_CHEATS_ALL', env.get('BB_CHEATS', ''))
     while True:
+        # The options as the store has them now (changed in the in-game menu since the last start), as the
+        # variables the game reads. `env` itself never takes an option's variable: what is set there came from
+        # outside and wins at every start.
+        try:
+            options = port_options.load(env['BB_CONFIG'])
+        except port_options.StoreUnreadable as error:
+            # (never the defaults instead: the game would start with them and save them over the player's options)
+            fail(f'The settings could not be read: {error}. Close what holds the file and start again.')
+        child, fixed = port_options.environment(env, options, PORT, vram)
+        if fixed:
+            print('Options fixed by the environment: ' + ', '.join(fixed), flush=True)
+        # Custom build: the per-game defaults of the community build's fixes (launcher Fixes page; a variable set
+        # from outside wins).
         # PS4 thread priorities: off for all three games by the runtime default since 0.3.11 (the job wait
         # fixes the 4-core crash they were for; U1 also stopped on job asserts with them on: #620, #594).
         # Walk key: Uncharted 1 ignores stick bytes within about 43 of the centre on each axis, so a walk
         # below 55% (or its diagonals) did not move Nathan (fork #13).
         if player_walk is None:
             if exe == EXECUTABLES['u1']:
-                env['BB_WALK_MIN'] = '55'
+                child['BB_WALK_MIN'] = '55'
             else:
-                env.pop('BB_WALK_MIN', None)
+                child.pop('BB_WALK_MIN', None)
         # Weapons need the small results the GPU writes (a few bytes the CPU reads back) to reach
         # guest memory: without it guns draw black and untextured (and, reported for U3, characters
         # sink into the ground: #601, #590). On for U2 and U3: the bytes land on the landing thread
         # once the GPU is done with them, so nothing waits (U3 Cartagena square: 60 FPS with and without).
         if player_small is None:
-            env['BB_READBACK_SMALL_BUFFERS'] = '1' if exe in (EXECUTABLES['u2'], EXECUTABLES['u3']) else '0'
+            child['BB_READBACK_SMALL_BUFFERS'] = '1' if exe in (EXECUTABLES['u2'], EXECUTABLES['u3']) else '0'
         # The mesh raycaster copies land in guest memory too (iSubMesh after checkpoints; U1 crashes
         # in the Customs House and cutscenes without it). On for U1 and U2: -9 to -16% at 110-130 FPS
         # in U1, so none at 60. Off in U3: it cost 94 -> 54 FPS in Cartagena square.
         if player_copy is None:
             copy_on = exe in (EXECUTABLES['u1'], EXECUTABLES['u2'])
-            env['BB_SCALAR_COPY64_SYNC'] = '2' if copy_on else '0'
-            env['BB_SCALAR_COPY64_DEFER'] = '1' if copy_on else '0'
+            child['BB_SCALAR_COPY64_SYNC'] = '2' if copy_on else '0'
+            child['BB_SCALAR_COPY64_DEFER'] = '1' if copy_on else '0'
         # Sinking characters in U3 (drakolordx7's community build; fork #4/#25, #622, #692, #751): with the
         # raycaster copies left on the GPU, the records the game reads stay stale. The 64-dword copy shader's
         # small results are read back before the next end-of-pipe fence (BB_COPY64_EOP_READBACK) and every
         # small compute result is gated on that fence (BB_READBACK_SMALL_GATE=1). U3 only.
         if player_gate is None:
             if exe == EXECUTABLES['u3']:
-                env['BB_READBACK_SMALL_GATE'] = '1'
+                child['BB_READBACK_SMALL_GATE'] = '1'
             else:
-                env.pop('BB_READBACK_SMALL_GATE', None)
+                child.pop('BB_READBACK_SMALL_GATE', None)
         if player_copy_eop is None:
             if exe == EXECUTABLES['u3']:
-                env['BB_COPY64_EOP_READBACK'] = '1'
+                child['BB_COPY64_EOP_READBACK'] = '1'
             else:
-                env.pop('BB_COPY64_EOP_READBACK', None)
+                child.pop('BB_COPY64_EOP_READBACK', None)
         # Chained end-of-shader labels (toggle2 8) and met display-label waits without a drain
         # (toggle2 16) were measured in U2 only: off for U1 and U3 until they are.
         if exe in (EXECUTABLES['u1'], EXECUTABLES['u3']):
-            env.setdefault('BB_TOGGLE2', '24')
+            child.setdefault('BB_TOGGLE2', '24')
         game, file = locate(env, exe)
         if not game:
             fail('Set BB_GAME_DIR to the game folder (the one with eboot.bin).')
@@ -442,38 +457,50 @@ def main():
         trophy_dir = out / 'trophy'
         key = next((k for k, v in EXECUTABLES.items() if v == exe), '')
         if key:
-            language = env.get('BB_LANGUAGE', '1')
+            language = child.get('BB_LANGUAGE', '1')
             run_script('trophies.py', game, '--out', trophy_dir, '--exe', key,
                        '--lang', language if language.isdigit() else '1',
                        *(['--own'] if env.get(f'BB_GAME_DIR_{key.upper()}') else []))
-        this = ['--run'] if getattr(sys, 'frozen', False) else [str(Path(__file__).resolve())]
-        env['BB_EXE'] = exe
+        child['BB_EXE'] = exe
         if player_htile_keep is None:
-            env['BB_HTILE_KEEP_CLEARS'] = '1' if exe == EXECUTABLES['u1'] else '0'
-        env['BB_CHEATS'] = game_cheats(all_cheats, exe)
+            child['BB_HTILE_KEEP_CLEARS'] = '1' if exe == EXECUTABLES['u1'] else '0'
+        # (BB_CHEATS: every game's, "u1:health,u2:ammo"; the game gets its own)
+        child['BB_CHEATS'] = game_cheats(child.get('BB_CHEATS', ''), exe)
         # Unlock all rewards (launcher Game page, BB_UNLOCK_REWARDS=1): every game, code patches + kept switches.
-        enabled = [c for c in env['BB_CHEATS'].split(',') if c] + (['rewards'] if env.get('BB_UNLOCK_REWARDS') == '1'
-                                                                     else [])
+        enabled = [c for c in child['BB_CHEATS'].split(',') if c] + (['rewards'] if child.get('BB_UNLOCK_REWARDS') == '1'
+                                                                       else [])
         # Extra quality (launcher Display): Uncharted 2 and 3's full-resolution textures and hi-res local shadow switches
-        enabled += (['fullres'] if env.get('BB_FULL_RES_TEXTURES') == '1' else []) +                    (['hiresshadow'] if env.get('BB_HIRES_SHADOWS') == '1' else []) +                    (['nodof'] if env.get('BB_DOF') == '0' and env.get('BB_DOF_ENGINE', '1') != '0' else [])   # Depth of field: Off everywhere
-        patches = cheats.build(game / exe, out, enabled)
-        env['BB_KEEP_BYTES'] = cheats.keep_bytes(game / exe, enabled)
+        enabled += ((['fullres'] if child.get('BB_FULL_RES_TEXTURES') == '1' else []) +
+                    (['hiresshadow'] if child.get('BB_HIRES_SHADOWS') == '1' else []) +
+                    # Depth of field: Off everywhere
+                    (['nodof'] if child.get('BB_DOF') == '0' and child.get('BB_DOF_ENGINE', '1') != '0' else []))
+        # The table of this game's cheats, on or off (the in-game menu switches them while the game runs).
+        cheat_table = cheats.build(game / exe, out, enabled)
         # Developer mode: where its debug text switch is (F7 turns the text on and off, runtime_pad.c).
-        env['BB_DEV_TEXT_SWITCH'] = (cheats.dev_text_switch(game / exe)
-                                     if {'devmode', 'devmode_quiet'} & set(enabled) else '')
-        env['BB_RESTART_COMMAND'] = subprocess.list2cmdline([sys.executable, *this, '--after', str(os.getpid()), *args])
+        child['BB_DEV_TEXT_SWITCH'] = (cheats.dev_text_switch(game / exe)
+                                       if {'devmode', 'devmode_quiet'} & set(enabled) else '')
         command = [str(probe), str(out / 'boot-linked.bin'), '--content-profile', str(out / 'content.bin'),
                    '--app0', str(game), '--user', str(user_dir), '--timeout', env.get('BB_TIMEOUT', '0')]
         command += isa_rewrite_args(probe, out)
-        if patches:
-            command += ['--patches', str(patches)]
+        if cheat_table:
+            command += ['--cheats', str(cheat_table)]
         if guest_argv:
             command += ['--guest-argv', str(guest_argv)]
         if key and (trophy_dir / 'trophies.txt').is_file():
             command += ['--trophies', str(trophy_dir)]
         loadexec.unlink(missing_ok=True)
         # No stdin: an inherited pipe (shells such as Git Bash) cost the game its console output.
-        code = subprocess.run([*command, *args], stdin=subprocess.DEVNULL, creationflags=no_console()).returncode
+        code = run_child([*command, *args], stdin=subprocess.DEVNULL, env=child, creationflags=no_console())
+        # The start straight into play was this start's: a restart or another game of the collection starts the
+        # normal way (a player who began a new game since is not taken back into the old save, another game does not
+        # continue its own save unasked). The overlay's Load asks for its save itself (pending-load.txt).
+        for name in START_INTO_PLAY:
+            env.pop(name, None)
+        if code == RESTART_EXIT:
+            # The same game again (the process has ended: its GPU device and memory are free), with the options
+            # read again at the top of the loop.
+            print('Restarting the game', flush=True)
+            continue
         if code != LOADEXEC_EXIT or not loadexec.is_file():
             return code
         lines = loadexec.read_text(encoding='utf-8', errors='replace').splitlines()

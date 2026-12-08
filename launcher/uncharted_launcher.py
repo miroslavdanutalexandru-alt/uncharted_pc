@@ -3,8 +3,10 @@
 """Launcher for the Windows port of Uncharted: The Nathan Drake Collection (Tkinter).
 
 Chooses the game folder, which of the three games to start, the display and console options,
-and runs run.py with them as environment variables. Launcher options live in
-%APPDATA%/uncharted-launcher/settings.json.
+and runs run.py. The options of the game (display, graphics, cheats, ...: scripts/port_options.py) live in
+bbport.ini, which the in-game menu edits too and run.py turns into the game's environment at every start; what
+is the launcher's own (folders, the game chosen, cover art, updates) lives in
+%APPDATA%/uncharted-launcher/settings.json, which also keeps a copy of the options for older versions of the port.
 
 Frozen with PyInstaller the same Uncharted.exe also runs the game without the window
 (`--play`), run.py (`--run`) and the preparation scripts (`--script`), so a packaged port
@@ -12,6 +14,7 @@ needs no Python installation.
 """
 import copy
 import ctypes
+import hashlib
 import http.client
 import json
 import os
@@ -42,6 +45,10 @@ import uncharted_saves  # noqa: E402  (the Saves page: backups and the save edit
 import fsr4_opt  # noqa: E402  (the opt-in FSR 4 download)
 
 DATA_DIR = Path(os.environ.get('BB_DATA_DIR', PORT_DIR))
+if not FROZEN:
+    sys.path.insert(0, str(PORT_DIR / 'scripts'))
+import port_options  # noqa: E402  the options table and their store, bbport.ini
+import privacy  # noqa: E402  (scripts/privacy.py: the user name and home folder out of the logs players post)
 # expanduser, not Path.home(): started without USERPROFILE or HOME, the launcher still opens.
 CONFIG_DIR = Path(os.environ.get('APPDATA') or os.path.expanduser('~')) / 'uncharted-launcher'
 CONFIG_FILE = CONFIG_DIR / 'settings.json'
@@ -53,7 +60,7 @@ if PORTABLE_FILE.is_file():
 NAME = 'Uncharted'
 AUTHOR = 'SuperMedo · fork by Mevlock'  # shown after 'by '
 # This build; GitHub release tags are v<VERSION> (their digits are compared).
-VERSION = '0.3.6.68'  # fork: upstream 0.3.6 + this fork's changes
+VERSION = '0.3.6.70'  # fork: upstream 0.3.6 + this fork's changes
 # Fork: updates come from this fork's own releases (the latest one; -pre tags are published as normal releases).
 RELEASES_API = 'https://api.github.com/repos/Mevlock/uncharted_pc-dev/releases/latest'
 RELEASES_PAGE = 'https://github.com/Mevlock/uncharted_pc-dev/releases/latest'
@@ -84,9 +91,12 @@ KEEP_BACKUPS = 1
 # The first release with Advanced > Version: an older one comes back to the newest through its Update button.
 FIRST_SWITCH_VERSION = (0, 3, 6, 65)
 # The top-level entries of the Windows package (packaging/windows/package.sh): what a version switch moves into
-# the backup, together with whatever else the incoming release ships.
+# the backup, together with whatever else the incoming release ships. The new launcher (UnchartedLauncher.exe, and
+# launcher-cs in a source-tree layout) is one of them: a switch to a release without it takes it into the backup with
+# its release, so a later hand-over never starts another release's launcher on this one's files.
 PROGRAM_FILES = ('Uncharted.exe', '_internal', 'Play Uncharted.exe', 'bin', 'launcher', 'scripts', 'shaders',
-                 'notes', 'licenses', 'run.py', 'LICENSE', 'README.txt', 'commit.txt', RELEASE_FILE)
+                 'notes', 'licenses', 'run.py', 'LICENSE', 'README.txt', 'commit.txt', RELEASE_FILE,
+                 'UnchartedLauncher.exe', 'launcher-cs')
 # Never moved or replaced by a version switch: the player's files, the backups, the opt-in FSR 4 download.
 SWITCH_KEEP = USER_FILES + ('versions', 'fsr4_shaders')
 # The folders a player chooses (the saves folder with the shader cache, the game folders): never inside what a
@@ -105,103 +115,30 @@ GAMES = [
     ('u3', "Drake's Deception", 'Uncharted 3 · 2011', 'big3-ps4_Shipping.elf'),
 ]
 PORTABLE_HINT = "The launcher's own settings are kept in launcher_settings.json next to the launcher instead of your Windows user profile (%APPDATA%), so the folder can be moved or copied to another PC with them. Saves and shaders are kept here already, unless you chose another Saves folder above."
-# Console language (system parameter 1), as the PS4 numbers them.
-LANGUAGES = [('1', 'English (United States)'), ('18', 'English (United Kingdom)'), ('2', 'French'),
-             ('22', 'French (Canada)'), ('4', 'German'), ('5', 'Italian'), ('3', 'Spanish'),
-             ('20', 'Spanish (Latin America)'), ('7', 'Portuguese'), ('17', 'Portuguese (Brazil)'),
-             ('6', 'Dutch'), ('8', 'Russian'), ('16', 'Polish'), ('19', 'Turkish'), ('21', 'Arabic'),
-             ('0', 'Japanese'), ('9', 'Korean'), ('11', 'Chinese (Simplified)'), ('10', 'Chinese (Traditional)'),
-             ('12', 'Finnish'), ('13', 'Swedish'), ('14', 'Danish'), ('15', 'Norwegian')]
-PRESENT_MODES = [('Mailbox', 'Mailbox (low latency, no tearing)'), ('Fifo', 'FIFO (VSync)'),
-                 ('FifoRelaxed', 'FIFO Relaxed'), ('Immediate', 'Immediate (tearing)')]
-# The display rate the games run at (BB_VBLANK_HZ): they time gameplay with the real clock, and
-# the prerecorded cutscenes keep 60 frames per second at every setting.
-FRAME_RATES = [('60', '60 FPS (as on PS4)'), ('120', '120 FPS'), ('144', '144 FPS (experimental)'),
-               ('165', '165 FPS (experimental)'), ('240', '240 FPS (experimental)')]
-# A cap on the frames shown per second (BB_FPS_LIMIT), apart from the rate the games run at:
-# 30 or 45 for a slower PC or a laptop on battery, 90 for a 90 Hz screen.
-# The game's idle job threads (BB_JOB_SLEEP): spinning keeps the camera smooth; sleeping saves CPU.
-# Even presents (vk_low_latency.cpp): each frame shown at an even moment, the world stepped by the same
-# steps. Off (the default setting): BB_EVEN_PRESENT=0, each frame shown as soon as it is ready; Balanced:
-# BB_EVEN_PRESENT=1 with the game's short GPU holds (BB_EVEN_RELEASE=4 when unset); Smoothest: also the full GPU
-# hold (BB_EVEN_RELEASE=1). Every choice sets BB_EVEN_PRESENT; the Environment field still wins over it.
-FRAME_PACING = [('balanced', 'Balanced'), ('smoothest', 'Smoothest (uses more GPU)'), ('off', 'Off')]
-# Even presents are off in the game unless BB_EVEN_PRESENT=1 (opt-in); Smoothest adds the full GPU hold.
-FRAME_PACING_ENV = {'balanced': (('BB_EVEN_PRESENT', '1'),),
-                    'smoothest': (('BB_EVEN_PRESENT', '1'), ('BB_EVEN_RELEASE', '1')),
-                    'off': (('BB_EVEN_PRESENT', '0'),)}
-JOB_THREADS = [('auto', 'Automatic (spin on CPUs with more than 8 threads)'), ('spin', 'Spin (smoothest camera)'),
-               ('sleep', 'Sleep (saves CPU)')]
-FPS_LIMITS = [('0', 'Off (the frame rate above)'), ('30', '30 FPS'), ('45', '45 FPS'),
-              ('60', '60 FPS'), ('90', '90 FPS'), ('120', '120 FPS'), ('144', '144 FPS')]
-# The games render 1920x1080; the window (or the screen in fullscreen) gets that image scaled
-# to its size: FSR 1 (EASU) or bilinear, then RCAS sharpening (BB_RCAS_ATTENUATION, lower
-# is sharper).
-WINDOW_SIZES = [('1280x720', '1280 × 720'), ('1600x900', '1600 × 900'),
-                ('1920x1080', "1920 × 1080 (the games' own)"), ('2560x1440', '2560 × 1440'),
-                ('1680x1050', '1680 × 1050 (16:10)'), ('1920x1200', '1920 × 1200 (16:10)'), ('2560x1600', '2560 × 1600 (16:10)'),
-                ('3840x2160', '3840 × 2160 (4K)'), ('2560x1080', '2560 × 1080 (21:9)'),
-                ('3440x1440', '3440 × 1440 (21:9)'), ('3840x1600', '3840 × 1600 (21:9)'),
-                ('5120x1440', '5120 × 1440 (32:9)')]
-# The size the games render at (BB_RENDER_RES): the game's display
-# mode, memory budget, camera and movies are patched in memory. Its GPU memory stays under 4 GiB,
-# which allows about 3440 x 1440 (RENDER_PIXELS_MAX); above that the largest render target heap
-# moves to the CPU area (Uncharted 1: its tail) and the games go up to 3840 x 2160
-# (RENDER_PIXELS_MAX_BIG; runtime_ultrawide.c). A larger size is scaled down to the limit.
-# Native renders at the output size (the window, or the screen in fullscreen); the scaled modes
-# render below it and the anti-aliasing (DLSS, FSR) upscales the frame to it before the HUD
-# (BB_OUTPUT_RES), like DLSS's own modes.
-RENDER_RESOLUTIONS = [('1080', "1920 × 1080 (the game's own)"),
-                      ('auto', 'Automatic (native; 1920 × 1080 on cards with 6 GB or less)'),
-                      ('native', 'Native (the window, or the screen in fullscreen)'),
-                      ('quality', 'Quality: upscaled from 67%'),
-                      ('balanced', 'Balanced: upscaled from 58%'),
-                      ('performance', 'Performance: upscaled from 50%'),
-                      ('ultra-performance', 'Ultra Performance: upscaled from 33%'),
-                      ('3840x2160', '3840 × 2160 (4K, experimental)'),
-                      ('3840x1600', '3840 × 1600 (21:9 4K, experimental)'),
-                      ('4k-quality', '4K output, Quality: from 67% (experimental)'),
-                      ('4k-balanced', '4K output, Balanced: from 58% (experimental)'),
-                      ('4k-performance', '4K output, Performance: from 50% (experimental)'),
-                      ('4k-ultra-performance', '4K output, Ultra Performance: from 33% (experimental)'),
-                      ('ss-quality', 'Supersampled 2.25x: from native (experimental)'),
-                      ('ss-performance', 'Supersampled 2.25x, faster: from 75% (experimental)')]
-# The 4K choices draw at that size whatever the window (scaled to it when presented); only they
-# go above RENDER_PIXELS_MAX, which Native and the scaled modes keep.
-RENDER_4K = {'3840x2160', '3840x1600'}
-# The 4K output choices: the scaled modes with a 4K output instead of the window's size (3840 x 1600 on
-# screens wider than 2:1, else 3840 x 2160), which the presenter then scales to the window: the upscaler's
-# 4K picture supersampled to the screen, like NVIDIA's DLDSR. The render size stays that fraction of 4K.
-RENDER_4K_UPSCALED = {'4k-quality': 1.5, '4k-balanced': 1.7, '4k-performance': 2.0, '4k-ultra-performance': 3.0}
-# The supersampled choices (like NVIDIA's DLDSR 2.25x): rendered at the output size (or 75% of it), upscaled by the
-# anti-aliasing to 1.5 times it per axis and filtered back down by the presenter (post_process.frag, Lanczos).
-# The upscaled size stays within SUPERSAMPLED_PIXELS_MAX (a 3440 x 1440 screen's 1.5x); larger screens get less.
-SUPERSAMPLED = {'ss-quality': 1.0, 'ss-performance': 0.75}
-SUPERSAMPLED_PIXELS_MAX = 5160 * 2160
-# Ultra Performance (3x, this build's user's choice, as DLSS's own mode): the runtime needs a height of 360 or
-# more, so below a 1080p output's third it renders 384 rows (2.8x).
-RENDER_SCALES = {'native': 1.0, 'quality': 1.5, 'balanced': 1.7, 'performance': 2.0, 'ultra-performance': 3.0}
-RENDER_PIXELS_MAX = 3440 * 1440
-RENDER_PIXELS_MAX_BIG = 3840 * 2160  # the 4K choices
-# Wider than 16:9 (BB_ULTRAWIDE): the games' view is widened to the window, or the screen in
-# fullscreen, and the picture fills it; in memory, the game files are not changed.
-ULTRAWIDE = [('auto', 'Fill wide screens (wider view)'),
-             ('always', 'Always fill (menus stretched)'),
-             ('0', "16:9 with black bars (the games' own)")]
-# The games' field of view in percent (BB_FOV), on every screen.
-FIELDS_OF_VIEW = [('100', "100% (the games' own)"), ('110', '110%'), ('120', '120%'), ('130', '130%')]
-SCALERS = [('fsr1', 'FSR 1 (AMD FidelityFX, sharp)'), ('bilinear', 'Smooth (bilinear)')]
-# The games' depth of field (BB_DOF): Uncharted 2 and 3 blur the background while aiming and in some scenes.
-DEPTH_OF_FIELD = [('1', "On (the games' own)"), ('aim', 'Off only while aiming'), ('0', 'Off everywhere')]
-# Anisotropic filtering of scene textures (BB_ANISO; 0 = the game's own).
-ANISOTROPY = [('0', "Off (the game's own)"), ('4', '4x'), ('8', '8x'), ('16', '16x')]
-SHARPENING = [('off', 'Off'), ('1000', 'Low'), ('500', 'Medium'), ('250', 'High'), ('0', 'Maximum')]
+# The options' lists are the table's (scripts/port_options.py: one definition for the launcher, run.py and the
+# in-game menu); what each option does to the game is there too (derived(): the BB_* variables).
+LANGUAGES = port_options.LANGUAGES            # console language (system parameter 1), as the PS4 numbers them
+PRESENT_MODES = port_options.PRESENT_MODES
+FRAME_RATES = port_options.FRAME_RATES        # the display rate the games run at (BB_VBLANK_HZ)
+FRAME_PACING = port_options.FRAME_PACING      # even presents (vk_low_latency.cpp)
+JOB_THREADS = port_options.JOB_THREADS        # the game's idle job threads (BB_JOB_SLEEP)
+FPS_LIMITS = port_options.FPS_LIMITS          # a cap on the frames shown per second (BB_FPS_LIMIT)
+WINDOW_SIZES = port_options.WINDOW_SIZES
+RENDER_RESOLUTIONS = port_options.RENDER_RESOLUTIONS   # the size the games render at (port_options.render_sizes)
+ULTRAWIDE = port_options.ULTRAWIDE            # wider than 16:9 (BB_ULTRAWIDE)
+FIELDS_OF_VIEW = port_options.FIELDS_OF_VIEW  # the games' field of view in percent (BB_FOV)
+SCALERS = port_options.SCALERS                # the image scaled to the window: FSR 1 (EASU) or bilinear
+DEPTH_OF_FIELD = port_options.DEPTH_OF_FIELD  # the games' depth of field (BB_DOF)
+ANISOTROPY = port_options.ANISOTROPY          # anisotropic filtering of scene textures (BB_ANISO)
+SUN_SHADOWS = port_options.SUN_SHADOWS        # the sun's shadow maps: the games' own 2048 or 4096 (BB_SUN_SHADOWS)
+SUN_SHADOW_EDGES = port_options.SUN_SHADOW_EDGES  # the sun shadow filter's width (BB_SUN_SHADOW_EDGES)
+SHARPENING = port_options.SHARPENING          # RCAS sharpening (BB_RCAS_ATTENUATION, lower is sharper)
 # HDR10 output (BB_HDR, BB_HDR_PEAK_NITS, BB_HDR_PAPER_WHITE; off by default).
 HDR_MODES = [('off', 'Off'), ('on', 'On')]
 # Scene HDR tone mapping (BB_HDR_SCENE_MODE; the in-game menu's Tone mapping starts from this choice).
-HDR_TONE_MODES = [('2', 'SDR + highlights'), ('1', 'Game curve extended'), ('0', 'RenoDX tone mapping')]
-HDR_PEAK_NITS = [('auto', 'Auto (as Windows reports)'), ('400', '400'), ('600', '600'), ('800', '800'), ('1000', '1000'), ('1500', '1500'), ('2000', '2000'), ('4000', '4000'), ('10000', '10000')]
-HDR_PAPER_WHITE = [('80', '80'), ('100', '100'), ('150', '150'), ('203', '203'), ('250', '250'), ('300', '300'), ('400', '400'), ('500', '500')]
+HDR_TONE_MODES = port_options.HDR_TONE_MODES
+HDR_PEAK_NITS = port_options.HDR_PEAK_NITS
+HDR_PAPER_WHITE = port_options.HDR_PAPER_WHITE
 # Temporal anti-aliasing at the render resolution (BB_UPSCALER): it takes the scene before the
 # games' post-processing with their own motion vectors, so it replaces their edge smoothing. At a
 # reduced render resolution (Uncharted 3: Quality, Balanced, Performance) it also upscales.
@@ -211,25 +148,16 @@ FSR411 = ('fsr411', 'AMD FSR 4.1.1 (Native AA)')
 XESS = ('xess', 'Intel XeSS (Native AA, any GPU)')
 # The DLSS model (BB_DLSS_PRESET): the driver's default for DLAA is preset K (DLSS 4);
 # L and M are the DLSS 4.5 models.
-DLSS_MODELS = [('default', "Driver default (K, DLSS 4)"), ('K', 'K (DLSS 4)'),
-               ('L', 'L (DLSS 4.5)'), ('M', 'M (DLSS 4.5)')]
-# 'auto' (FSR quality fix 4): the port picks the upscaler's own default (BbSettings::AutoSharpness: FSR 3.1 0.5,
-# the others Low); a level chosen here is kept as it is.
-AA_SHARPNESS = [('auto', 'Default (per anti-aliasing)'), ('0', 'Off'), ('0.2', 'Low'), ('0.4', 'Medium'), ('0.7', 'High'), ('1.0', 'Very high'),
-                ('1.5', 'Maximum')]
+DLSS_MODELS = port_options.DLSS_MODELS
+AA_SHARPNESS = port_options.AA_SHARPNESS
 # Frames generated between two of the game's (BB_FRAME_GEN, BB_FRAME_GEN_MULTIPLIER).
-FRAME_GENERATION = [('off', 'Off'), ('fsr3', 'AMD FSR 3 Frame Generation (any GPU)'),
-                    ('dlss', 'NVIDIA DLSS Frame Generation (GeForce RTX 40/50)')]
-LOW_LATENCY = [('0', 'Off'), ('1', 'On'), ('2', 'On + boost (NVIDIA: GPU clocks stay up)')]
+FRAME_GENERATION = port_options.FRAME_GENERATION
+LOW_LATENCY = port_options.LOW_LATENCY
 # The speaker layout the games are told (BB_SPEAKERS; from drakolordx7's upstream change, PR #392).
-SPEAKERS = [('auto', 'Automatic (the Windows speaker setup)'), ('2', 'Stereo'), ('6', '5.1 surround'),
-            ('8', '7.1 surround')]
-XBOX_STYLES = [('antik', 'antikmewzik (hand-drawn, coloured halos)'), ('bilal', 'BilalReloaded (dark buttons, coloured letters)')]
-BUTTON_PROMPTS = [('auto', 'Automatic (follows the device you used last)'),
-                  ('keyboard', 'Keyboard and mouse keys'), ('xbox', 'Xbox buttons'), ('nintendo', 'Nintendo buttons (B A Y X)'),
-                  ('0', "PlayStation buttons (the game's own)")]
-FRAME_GEN_MULTIPLIERS = [('2', '2× (one generated frame)'), ('3', '3× (DLSS on GeForce RTX 50)'),
-                         ('4', '4× (DLSS on GeForce RTX 50)')]
+SPEAKERS = port_options.SPEAKERS
+XBOX_STYLES = port_options.XBOX_STYLES
+BUTTON_PROMPTS = port_options.BUTTON_PROMPTS
+FRAME_GEN_MULTIPLIERS = port_options.FRAME_GEN_MULTIPLIERS
 # Controls (input.ini, read by the game: src/runtime_pad.c). Actions with their PS4 names, the
 # default keys ("A|B": two bindings) and the default controller buttons (SDL names).
 BUTTON_ACTIONS = [
@@ -258,7 +186,11 @@ STICK_ACTIONS = [
 # already uses that key for something else.
 LATE_ACTIONS = ('rotate_ccw', 'rotate_cw', 'walk')
 WALK_SPEED_MIN, WALK_SPEED_MAX = 50, 100
-DEFAULT_KEYS = {a: k for a, _t, k, _p in BUTTON_ACTIONS} | {a: k for a, _t, k in STICK_ACTIONS}
+# The in-game menu's own key (input.ini key.menu, read by the game's overlay, gpu/shim/bbport_overlay.cpp; L3+R3 on
+# the controller always opens it): bound like an action, so a player who uses F1 or Insert in the game moves it.
+MENU_ACTION = ('menu', 'In-game menu', 'F1|Insert')
+DEFAULT_KEYS = ({a: k for a, _t, k, _p in BUTTON_ACTIONS} | {a: k for a, _t, k in STICK_ACTIONS} |
+                {MENU_ACTION[0]: MENU_ACTION[2]})
 DEFAULT_PAD = {a: p for a, _t, _k, p in BUTTON_ACTIONS}
 PAD_BUTTONS = [('a', 'A / Cross'), ('b', 'B / Circle'), ('x', 'X / Square'), ('y', 'Y / Triangle'),
                ('leftshoulder', 'LB / L1'), ('rightshoulder', 'RB / R1'),
@@ -276,7 +208,7 @@ MOUSE_SENSITIVITY = [('0.25', '0.25'), ('0.5', '0.5'), ('0.75', '0.75'), ('1.0',
 TK_KEYS = {'space': 'Space', 'Return': 'Return', 'Escape': 'Escape', 'Tab': 'Tab', 'BackSpace': 'Backspace',
            'Shift_L': 'Left Shift', 'Shift_R': 'Right Shift', 'Control_L': 'Left Ctrl',
            'Control_R': 'Right Ctrl', 'Alt_R': 'Right Alt', 'Caps_Lock': 'CapsLock', 'Up': 'Up',
-           'Down': 'Down', 'Left': 'Left', 'Right': 'Right', 'Delete': 'Delete', 'Home': 'Home',
+           'Down': 'Down', 'Left': 'Left', 'Right': 'Right', 'Delete': 'Delete', 'Insert': 'Insert', 'Home': 'Home',
            'End': 'End', 'Prior': 'PageUp', 'Next': 'PageDown', 'minus': '-', 'equal': '=',
            'Menu': 'Application', '[': '[', ']': ']', 'bracketleft': '[', 'bracketright': ']',
            'semicolon': ';', 'apostrophe': "'", 'comma': ',', 'period': '.', 'slash': '/', 'backslash': '\\', 'grave': '`', 'KP_Enter': 'Keypad Enter',
@@ -295,9 +227,8 @@ MOUSE_RATIO_MIN, MOUSE_RATIO_MAX = 0.25, 4.0
 # drakolordx7's community build, runtime_pad.c BB_AIM_ASSIST).
 AIM_ASSIST_CHOICES = [('on', "On (the game's own)"), ('off', 'Off')]
 CAMERA_VERTICAL_MAX = 8.0   # the normal camera's up / down (its arc is 1.3-5x slower than sideways)
-# Insert opens the in-game settings menu; Left Alt frees the mouse cursor.
-RESERVED_KEYS = {'Insert': 'Insert opens the in-game settings menu.',
-                 'Alt_L': 'Left Alt frees the mouse cursor while held.'}
+# Left Alt frees the mouse cursor. (The in-game menu's key is a binding of its own: MENU_ACTION.)
+RESERVED_KEYS = {'Alt_L': 'Left Alt frees the mouse cursor while held.'}
 
 # Fixes page (drakolordx7's community build): fixes that cost speed, so they run only where they help unless the
 # player picks. key -> (title, hint, {choice: {variable: value}}); 'auto' sets nothing (run.py's and the
@@ -338,10 +269,10 @@ FIX_CHOICES = [('auto', 'Automatic'), ('on', 'On'), ('off', 'Off')]
 BACKUP_KEEP = [(n, n) for n in ('3', '5', '10', '20', '50')]
 
 APP_DEFAULTS = {'game_dir': '', 'game_dir_u1': '', 'game_dir_u2': '', 'game_dir_u3': '', 'user_dir': '', 'portable': False, 'start': 'u1', 'language': '1', 'ui_language': '', 'player_name': '',
-                'fullscreen': False, 'perf_log': False, 'pause_in_background': False, 'present_mode': 'Mailbox', 'frame_rate': '60', 'fps_limit': '0', 'frame_pacing': 'off', 'show_fps': False, 'hdr': 'off', 'hdr_tone': '2', 'hdr_peak_nits': '1000', 'hdr_paper_white': '203', 'bloom': True, 'depth_of_field': '1', 'skip_intro': False, 'job_threads': 'auto', 'unlock_chapters': False, 'unlock_rewards': False, 'prep_unknown_versions': False, 'skip_friends_notice': True, 'anisotropy': '0', 'full_res_textures': False, 'hires_shadows': False, 'character_motion': False,
-                'window_size': '1920x1080', 'render_resolution': '1080', 'ultrawide': 'auto', 'fov': '100', 'scaler': 'fsr1', 'sharpening': '500',
+                'fullscreen': False, 'perf_log': False, 'pause_in_background': False, 'present_mode': 'Mailbox', 'frame_rate': '60', 'fps_limit': '0', 'frame_pacing': 'off', 'show_fps': False, 'hdr': 'off', 'hdr_tone': '2', 'hdr_peak_nits': '1000', 'hdr_paper_white': '203', 'bloom': True, 'depth_of_field': '1', 'skip_intro': False, 'job_threads': 'auto', 'unlock_chapters': False, 'unlock_rewards': False, 'prep_unknown_versions': False, 'skip_friends_notice': True, 'anisotropy': '0', 'full_res_textures': False, 'hires_shadows': False, 'sun_shadows': 'ps4', 'sun_shadow_edges': 'sharp', 'character_motion': False,
+                'window_size': '1920x1080', 'fullscreen_resolution': 'desktop', 'render_resolution': '1080', 'ultrawide': 'auto', 'fov': '100', 'scaler': 'fsr1', 'sharpening': '500',
                 'anti_aliasing': 'off', 'dlss_model': 'default', 'aa_sharpness': 'auto', 'frame_generation': 'off', 'low_latency': '0',
-                'frame_gen_multiplier': '2', 'speakers': 'auto', 'extra_env': '', 'close_on_play': False,
+                'frame_gen_multiplier': '2', 'speakers': 'auto', 'extra_env': '', 'close_on_play': False, 'play_main_menu': False,
                 'shader_preparation': 'before', 'preparation_speed': 'all',
                 'mouse_look': True, 'mouse_sensitivity': '1.0', 'mouse_invert_y': False,
                 'mouse_aim_sensitivity': '1.0', 'mouse_vertical': '1.0', 'mouse_camera_vertical': '2.0',
@@ -375,6 +306,88 @@ UI_LANGUAGE = 'en'
 def _(text):
     """Translate launcher text, keeping English as the fallback."""
     return uncharted_i18n.translate(UI_LANGUAGE, text)
+
+
+# ---------------------------------------------------------------------------------------------
+# Windows shortcuts (.lnk) through the shell's own IShellLinkW and IPersistFile (ctypes), as the C# launcher's
+# ShellLink: the paths are handed over as values, never put into a script or a command line, so no folder name
+# ("$(...)", "Drake’s") can run as code or break the shortcut.
+
+def _com_method(obj, index, *argtypes, restype=None):
+    """Method `index` of a COM object's table (an HRESULT that is a failure raises OSError)."""
+    table = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    return lambda *args: ctypes.WINFUNCTYPE(restype or ctypes.HRESULT, ctypes.c_void_p, *argtypes)(table[index])(obj, *args)
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [('d1', ctypes.c_ulong), ('d2', ctypes.c_ushort), ('d3', ctypes.c_ushort), ('d4', ctypes.c_ubyte * 8)]
+
+
+def _guid(text):
+    g = _GUID()
+    ctypes.oledll.ole32.CLSIDFromString(ctypes.c_wchar_p(text), ctypes.byref(g))
+    return g
+
+
+class _ShellLink:
+    """with _ShellLink() as (link, persist): IShellLinkW and its IPersistFile, released (and COM uninitialised) after."""
+
+    def __enter__(self):
+        ole32 = ctypes.oledll.ole32
+        try:
+            ole32.CoInitializeEx(None, 0x2)   # (S_FALSE, already initialised on this thread, also needs the uninitialise)
+            self.initialised = True
+        except OSError:                       # RPC_E_CHANGED_MODE: initialised otherwise here, which works as well
+            self.initialised = False
+        self.link, self.persist = ctypes.c_void_p(), ctypes.c_void_p()
+        try:
+            ole32.CoCreateInstance(ctypes.byref(_guid('{00021401-0000-0000-C000-000000000046}')), None, 1,
+                                   ctypes.byref(_guid('{000214F9-0000-0000-C000-000000000046}')), ctypes.byref(self.link))
+            _com_method(self.link, 0, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p))(
+                ctypes.byref(_guid('{0000010b-0000-0000-C000-000000000046}')), ctypes.byref(self.persist))
+        except OSError:
+            self.__exit__(None, None, None)
+            raise
+        return self.link, self.persist
+
+    def __exit__(self, *_exc):
+        for obj in (getattr(self, 'persist', None), getattr(self, 'link', None)):
+            if obj:
+                _com_method(obj, 2, restype=ctypes.c_ulong)()
+        if self.initialised:
+            ctypes.windll.ole32.CoUninitialize()
+
+
+def create_shortcut(link, target, arguments, working_dir, icon, icon_index=0):
+    """A .lnk at `link` that starts `target` with `arguments` (a command line) in `working_dir`, with that icon."""
+    w = ctypes.c_wchar_p
+    with _ShellLink() as (sl, persist):
+        _com_method(sl, 20, w)(str(target))                     # SetPath
+        _com_method(sl, 11, w)(str(arguments))                  # SetArguments
+        _com_method(sl, 9, w)(str(working_dir))                 # SetWorkingDirectory
+        _com_method(sl, 17, w, ctypes.c_int)(str(icon), icon_index)  # SetIconLocation
+        _com_method(persist, 6, w, ctypes.c_int)(str(link), 1)  # IPersistFile::Save
+
+
+def read_shortcut(link):
+    """(target, arguments, working folder, icon) of a .lnk (tests)."""
+    w, size = ctypes.c_wchar_p, 32768
+    bufs = [ctypes.create_unicode_buffer(size) for _i in range(4)]
+    index = ctypes.c_int()
+    with _ShellLink() as (sl, persist):
+        _com_method(persist, 5, w, ctypes.c_uint)(str(link), 0)                         # IPersistFile::Load
+        _com_method(sl, 3, w, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint)(bufs[0], size, None, 0x4)  # GetPath, raw
+        _com_method(sl, 10, w, ctypes.c_int)(bufs[1], size)                              # GetArguments
+        _com_method(sl, 8, w, ctypes.c_int)(bufs[2], size)                               # GetWorkingDirectory
+        _com_method(sl, 16, w, ctypes.c_int, ctypes.POINTER(ctypes.c_int))(bufs[3], size, ctypes.byref(index))
+    return tuple(b.value for b in bufs)
+
+
+def desktop_folder():
+    """The player's Desktop folder (CSIDL_DESKTOPDIRECTORY)."""
+    buf = ctypes.create_unicode_buffer(32768)
+    ctypes.oledll.shell32.SHGetFolderPathW(None, 0x10, None, 0, buf)
+    return Path(buf.value)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -431,15 +444,58 @@ def load_json(path, default):
         return default
 
 
+# Why the launcher's settings file could not be read at the start (None: read, or there was none): this session then
+# never writes it, so the defaults it shows are not saved over the player's settings (the C# launcher's
+# LauncherSettings.Unreadable).
+SETTINGS_UNREADABLE = None
+
+
+def read_settings_file(path, tries=10):
+    """settings.json: {} when there is none. One that cannot be read now (held by another program) is tried again for
+    half a second, then OSError; one that is no JSON object: ValueError."""
+    for attempt in range(1, tries + 1):
+        try:
+            text = Path(path).read_text(encoding='utf-8-sig')
+        except (FileNotFoundError, NotADirectoryError):
+            return {}
+        except OSError:
+            if attempt >= tries:
+                raise
+            time.sleep(0.05)
+            continue
+        value = json.loads(text)
+        if not isinstance(value, dict):
+            raise ValueError('not a JSON object')
+        return value
+
+
+def load_settings_file(path):
+    """settings.json as load_settings takes it: unreadable (SETTINGS_UNREADABLE set) or no JSON (kept aside as
+    <file>.broken-<time>, the defaults used) give {}."""
+    global SETTINGS_UNREADABLE
+    try:
+        return read_settings_file(path)
+    except OSError as error:
+        SETTINGS_UNREADABLE = str(error)
+        return {}
+    except ValueError:
+        try:
+            shutil.copy2(path, f"{path}.broken-{time.strftime('%Y%m%d-%H%M%S')}")
+        except OSError:
+            pass
+        return {}
+
+
 def ini_path():
     return Path(os.environ.get('BB_CONFIG', DATA_DIR / 'bbport.ini'))
 
 
 def write_atomic(path, text):
     """Writes a whole file through a temporary file and a rename, so a crash or power loss mid-write leaves
-    the old file, never an empty or half-written one (poncho-ajmv's #605)."""
+    the old file, never an empty or half-written one (poncho-ajmv's #605). The temporary name is the launcher's own
+    (port_options.TEMP_SUFFIX), never the game's <file>.tmp."""
     path = Path(path)
-    tmp = path.with_name(path.name + '.tmp')
+    tmp = path.with_name(path.name + port_options.TEMP_SUFFIX)
     with open(tmp, 'w', encoding='utf-8') as f:  # same newlines as the write_text it replaces
         f.write(text)
         f.flush()
@@ -455,22 +511,21 @@ def write_atomic(path, text):
 
 
 def set_ini(key, value):
-    """bbport.ini (read by the game; the in-game menu edits it): one key rewritten in place."""
-    path = ini_path()
-    try:
-        lines = path.read_text(encoding='utf-8').splitlines()
-    except OSError:
-        lines = []
-    out, found = [], False
-    for line in lines:
-        if '=' in line and not line.lstrip().startswith('#') and line.split('=', 1)[0].strip() == key:
-            out.append(f'{key}={value}')
-            found = True
-        else:
-            out.append(line)
-    if not found:
-        out.append(f'{key}={value}')
-    write_atomic(path, '\n'.join(out) + '\n')
+    """bbport.ini (read by the game; the in-game menu edits it): one key rewritten in place (port_options.write_ini:
+    a file that cannot be read is not written over)."""
+    port_options.write_ini(ini_path(), {key: value})
+
+
+def is_title_id(text):
+    """A title id as the PS4 has them (CUSA02343: four capital letters, five digits). Only that from param.sfo names
+    folders (the shader cache's <id>-<build>, the saves): an edited file cannot name one elsewhere (the game and the
+    C# launcher take the same rule)."""
+    return isinstance(text, str) and re.fullmatch(r'[A-Z]{4}[0-9]{5}', text) is not None
+
+
+def folder_id(name):
+    """The id of a folder without a usable param.sfo: its name with letters, digits, "_" and "-" only."""
+    return re.sub(r'[^A-Za-z0-9_-]', '_', name) or 'UNKNOWN'
 
 
 def saves_user_dir(s):
@@ -521,7 +576,7 @@ def game_info(folder):
     folder = Path(folder or '.')
     if not any((folder / exe).is_file() for _k, _t, _s, exe in GAMES):
         return None
-    info = {'title': 'Uncharted', 'id': folder.name, 'version': '?',
+    info = {'title': 'Uncharted', 'id': folder_id(Path(os.path.abspath(folder)).name), 'version': '?',
             'games': [key for key, _n, _s, exe in GAMES if (folder / exe).is_file()]}
     try:
         from prepare import sfo
@@ -530,7 +585,7 @@ def game_info(folder):
         # A0100-V0102, EU/Russian CUSA02344 1.02 dumps) keeps APP_VER 01.00 and says 01.02 in VERSION.
         versions = [v for v in (values.get('APP_VER'), values.get('VERSION')) if v]
         info.update(title=values.get('TITLE', info['title']).replace('™', '').strip(),
-                    id=values.get('TITLE_ID', info['id']),
+                    id=values['TITLE_ID'] if is_title_id(values.get('TITLE_ID')) else info['id'],
                     version=max(versions, key=lambda v: tuple(int(p) for p in v.split('.') if p.isdigit()))
                     if versions else '?')
     except (OSError, ValueError, ImportError):
@@ -566,22 +621,77 @@ SHADER_PACK = 'shaders.pack'  # the game's shader cache file in each cache folde
 
 # The game's shader cache versions (ShaderBinaryVersion.ShaderMetaVersion.PipelineKeyVersion in
 # vk_pipeline_serialization.cpp); tests/test_shader_cache_version.py fails when they differ.
-SHADER_CACHE_VERSIONS = '27.18.10'
+SHADER_CACHE_VERSIONS = '28.18.10'
 # The port's name in the pack header (bytes 32-47, zero-padded; cache_pack.h PortName). All zero: a pack of this port's
 # test builds before 2026-11-22. Any other name, or another magic: another program's file.
 SHADER_PACK_PORT = b'Uncharted PC'.ljust(16, b'\0')
 
 
+def open_shared(path):
+    """A file the game may be writing, opened for reading ('rb'). On Windows with every share mode (read, write,
+    delete): Python's open() shares no delete, and while the launcher read the pack's header the game's own open of it
+    for writing (at the start, and again after it is made new or compacted) failed with a sharing violation."""
+    if os.name != 'nt':
+        return open(path, 'rb')
+    import msvcrt
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                     wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    # GENERIC_READ; FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE; OPEN_EXISTING; FILE_ATTRIBUTE_NORMAL
+    handle = kernel32.CreateFileW(str(path), 0x80000000, 7, None, 3, 0x80, None)
+    if not handle or handle == ctypes.c_void_p(-1).value:
+        raise OSError(ctypes.get_last_error(), 'the file could not be opened', str(path))
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        kernel32.CloseHandle(wintypes.HANDLE(handle))
+        raise
+    return open(fd, 'rb')
+
+
+# XXH3-64 of 17 to 64 bytes (xxHash's XXH3_len_17to128_64b, default secret, seed 0): the pack header's checksum.
+_XXH3_SECRET = bytes.fromhex('b8fe6c3923a44bbe7c01812cf721ad1cded46de9839097db7240a4a4b7b3671f'
+                             'cb79e64eccc0e578825ad07dccff7221b8084674f743248ee03590e6813a264c')
+
+
+def xxh3_64_short(data):
+    """XXH3-64 (seed 0) of 17 to 64 bytes."""
+    n = len(data)
+    if not 16 < n <= 64:
+        raise ValueError('17 to 64 bytes')
+    mask = (1 << 64) - 1
+
+    def word(b, i):
+        return int.from_bytes(b[i:i + 8], 'little')
+
+    def mix16(at, secret_at):
+        product = (word(data, at) ^ word(_XXH3_SECRET, secret_at)) * \
+            (word(data, at + 8) ^ word(_XXH3_SECRET, secret_at + 8))
+        return (product & mask) ^ (product >> 64)
+    acc = (n * 0x9E3779B185EBCA87) & mask
+    if n > 32:
+        acc = (acc + mix16(16, 32) + mix16(n - 32, 48)) & mask
+    acc = (acc + mix16(0, 0) + mix16(n - 16, 16)) & mask
+    acc ^= acc >> 37
+    acc = (acc * 0x165667919E3779F9) & mask
+    return acc ^ (acc >> 32)
+
+
 def shader_pack_id(folder):
     """The id of a cache folder's shaders.pack (16 hex digits, as the game's prepared marker names it), or None.
-    The header: 8-byte magic BBSHPACK, format version (u32), header size (u32), id (u64), little-endian."""
+    The header: 8-byte magic BBSHPACK, format version (u32), header size (u32), id (u64), creation time (u64), the
+    port's name (16 bytes), 8 reserved, then the XXH3-64 of the 56 bytes before it, little-endian. A header whose
+    checksum fails has no id: the game gives that pack a new one (its markers no longer count)."""
     try:
-        with open(folder / SHADER_PACK, 'rb') as pack:
+        with open_shared(folder / SHADER_PACK) as pack:
             head = pack.read(64)
     except OSError:
         return None
     if len(head) < 64 or head[:8] != b'BBSHPACK' or int.from_bytes(head[8:12], 'little') != 1 or \
-            head[32:48] not in (SHADER_PACK_PORT, bytes(16)):
+            head[32:48] not in (SHADER_PACK_PORT, bytes(16)) or \
+            int.from_bytes(head[56:64], 'little') != xxh3_64_short(head[:56]):
         return None
     return f"{int.from_bytes(head[16:24], 'little'):016x}"
 
@@ -645,6 +755,10 @@ SHADER_INDEXES = {
     ('CUSA02320', '1.02'): 'shader_locations_CUSA02320.txt',
     ('CUSA02344', '1.02'): 'shader_locations_CUSA02344.txt',
     ('CUSA02826', '1.02'): 'shader_locations_CUSA02826.txt',  # Spanish (EP9000), from the 1.02 package
+    # The games sold on their own (Europe, EP9000, from the 1.02 packages): the same 1.02 programs as the collection,
+    # their own u?data (extra voices; U1 also updated texture and weapon files)
+    ('CUSA03280', '1.02'): 'shader_locations_CUSA03280_102.txt',  # Uncharted 1
+    ('CUSA03282', '1.02'): 'shader_locations_CUSA03282_102.txt',  # Uncharted 3
 }
 _executable_hashes = {}
 
@@ -795,9 +909,10 @@ def controller_probe_path():
 
 
 def controller_probe_environment(probe):
-    """Development builds find SDL beside MSYS2; packages already keep it beside bb-probe."""
+    """Development builds find SDL beside MSYS2; the package's own bb-probe keeps it beside it (and never loads anything
+    from C:\\msys64, which any account of the PC can make)."""
     env = dict(os.environ)
-    if not (probe.parent / 'SDL3.dll').is_file():
+    if probe.resolve().parent != (PORT_DIR / 'bin').resolve() and not (probe.parent / 'SDL3.dll').is_file():
         clang64 = Path(env.get('MSYS2_ROOT', r'C:\msys64')) / 'clang64' / 'bin'
         if clang64.is_dir():
             env['PATH'] = f'{clang64}{os.pathsep}{env.get("PATH", "")}'
@@ -852,10 +967,11 @@ def display_refresh_rate():
 
 
 def output_size(s):
-    """The size the frame is shown at: the screen in fullscreen, else the window."""
+    """The size the frame is made at: in fullscreen the screen (or the Fullscreen resolution below it), else the
+    window."""
     mode = display_mode() if s.get('fullscreen') else None
     if mode:
-        return mode[0], mode[1]
+        return port_options.fullscreen_size(s.get('fullscreen_resolution'), mode)
     try:
         width, height = (int(v) for v in str(s.get('window_size') or '1920x1080').split('x'))
         return width, height
@@ -894,50 +1010,22 @@ def small_card():
 def render_sizes(s, start=None):
     """('WxH', 'WxH'): the render size (BB_RENDER_RES) and the output size it is
     upscaled to (BB_OUTPUT_RES), or None for the game's own 1920 x 1080."""
-    choice = str(s.get('render_resolution') or '1080')
-    if choice == 'auto':
-        # Automatic: native, but the game's own 1920 x 1080 on a small card.
-        choice = '1080' if small_card() else 'native'
-        if choice == '1080':
-            return None
-    limit = RENDER_PIXELS_MAX_BIG if choice in RENDER_4K or choice in RENDER_4K_UPSCALED else RENDER_PIXELS_MAX
-    out_w, out_h = output_size(s)
-    if choice in RENDER_4K:
-        # Drawn at that size and output at it too: the presenter scales the frame to the window
-        # (above the window's size, supersampling). Exactly the sizes tested (2160 is not a
-        # multiple of 32, but its bloom chain was fine).
-        return choice, choice
-    if choice in RENDER_4K_UPSCALED:
-        out_w, out_h = (3840, 1600) if out_w / max(1, out_h) > 2.0 else (3840, 2160)
-        scale = RENDER_4K_UPSCALED[choice]
-        width, height = out_w / scale, out_h / scale
-    elif choice in SUPERSAMPLED:
-        screen_w, screen_h = out_w, out_h
-        factor = min(1.5, (SUPERSAMPLED_PIXELS_MAX / (screen_w * screen_h)) ** 0.5)
-        # The screen's shape kept exactly (1080p: 2880 x 1620; a rounder height letterboxed it by a few rows).
-        out_w, out_h = int(screen_w * factor) // 8 * 8, int(round(screen_h * factor / 2)) * 2
-        width, height = screen_w * SUPERSAMPLED[choice], screen_h * SUPERSAMPLED[choice]
-    elif choice in RENDER_SCALES:
-        scale = RENDER_SCALES[choice]
-        width, height = out_w / scale, out_h / scale
-    else:
-        try:
-            width, height = (int(v) for v in choice.split('x'))  # an older fixed size
-        except ValueError:
-            return None
-    if width * height > limit:
-        shrink = (limit / (width * height)) ** 0.5
-        width, height = width * shrink, height * shrink
-    if height < 368 and RENDER_SCALES.get(choice, RENDER_4K_UPSCALED.get(choice, 1.0)) >= 3.0:
-        width, height = width * 384 / height, 384
-    # The game asserts width % 16 == 0; its bloom chain needs a height that halves cleanly
-    # (2016x848: its bloom downsample chain turned treasure glints into big white diamonds,
-    # 2016x864 was fine): nearest multiple of 32.
-    height = 1080 if abs(height - 1080) < 16 else max(32, int(round(height / 32)) * 32)  # 1080: the game's own
-    width = int(width) // 16 * 16
-    if width < 640 or height < 360 or (width, height, out_w, out_h) == (1920, 1080, 1920, 1080):
-        return None
-    return f'{width}x{height}', f'{out_w}x{out_h}'
+    return port_options.render_sizes(s.get('render_resolution'), output_size(s), small_card)
+
+
+def picture_chain(s):
+    """The picture's sizes from the render size to the screen, as the game will make them: '2288 × 960 → 3440 × 1440'
+    (render → output), then '→ screen 3440 × 1440 (scaled)' in fullscreen at a lower Fullscreen resolution."""
+    sizes = render_sizes(s)
+    output = output_size(s)
+    times = lambda text: str(text).replace('x', ' × ')
+    out = f'{output[0]}x{output[1]}'
+    chain = times(sizes[0]) + (' → ' + times(sizes[1]) if sizes[1] != sizes[0] else '') if sizes else \
+        _("1920 × 1080 (the game's own)") + ' → ' + times(out)
+    mode = display_mode() if s.get('fullscreen') else None
+    if mode and tuple(output) != tuple(mode[:2]):
+        chain += ' → ' + _('screen {} (scaled)').format(times(f'{mode[0]}x{mode[1]}'))
+    return chain
 
 
 def render_resolution(s):
@@ -952,10 +1040,13 @@ FSR4_DIR = PORT_DIR / 'fsr4_shaders'
 def fsr4_tools():
     """The folder with spirv-cross.exe and glslangValidator.exe: the package's bin, else (developers) MSYS2's
     CLANG64 or the PATH. The Vulkan SDK's spirv-cross 1.4.341 cannot decompile the passes ('Cannot resolve
-    expression type'); the package ships MSYS2's."""
-    for folder in (PORT_DIR / 'bin', Path('C:/msys64/clang64/bin')):
+    expression type'); the package ships MSYS2's. A package only takes its own bin (C:\\msys64 can be made by any
+    account of the PC)."""
+    for folder in (PORT_DIR / 'bin',) + (() if FROZEN else (Path('C:/msys64/clang64/bin'),)):
         if (folder / 'spirv-cross.exe').is_file() and (folder / 'glslangValidator.exe').is_file():
             return folder
+    if FROZEN:
+        return None
     found = [shutil.which(name) for name in ('spirv-cross', 'glslangValidator')]
     return Path(found[0]).parent if all(found) and Path(found[0]).parent == Path(found[1]).parent else None
 
@@ -980,25 +1071,29 @@ def input_ini_path():
 
 def key_bindings(s):
     """Every action's keys ("A|B"): the player's own, else the defaults; a late action's default key that
-    the player already gave to something else stays theirs (the late action is left unbound)."""
+    the player already gave to something else stays theirs (the late action is left unbound; the in-game
+    menu keeps the other of its two default keys)."""
     saved = s.get('key_bindings') or {}
     keys = {**DEFAULT_KEYS, **saved}
-    taken = {k.strip() for a, v in keys.items() if a not in LATE_ACTIONS or a in saved for k in v.split('|')}
-    for action in LATE_ACTIONS:
-        if action not in saved and DEFAULT_KEYS[action] in taken:
-            keys[action] = ''
+    late = LATE_ACTIONS + (MENU_ACTION[0],)
+    taken = {k.strip() for a, v in keys.items() if a not in late or a in saved for k in v.split('|')}
+    for action in late:
+        if action not in saved:
+            keys[action] = '|'.join(k for k in DEFAULT_KEYS[action].split('|') if k not in taken)
     return keys
 
 
 # The first line of input.ini when the game's in-game menu wrote it (its Controls page, gpu/shim/bbport_overlay.cpp).
 GAME_CONTROLS_HEADER = "# Uncharted controls (written by the game's in-game menu, Controls page)"
-GAME_CONTROLS_VALUES = ('mouse_sensitivity', 'mouse_aim_sensitivity', 'mouse_vertical', 'mouse_camera_vertical', 'walk_speed')
+GAME_CONTROLS_VALUES = ('mouse_sensitivity', 'mouse_aim_sensitivity', 'mouse_vertical', 'mouse_camera_vertical', 'walk_speed',
+                        'pad_vibration_strength')
+GAME_CONTROLS_SWITCHES = ('mouse_look', 'mouse_invert_y', 'pad_invert_y', 'pad_vibration')
 
 
 def import_game_controls(s):
-    """The in-game menu's Controls page writes input.ini itself (keys, mouse settings): those settings are taken into the
-    launcher's, so that the next write_input_ini keeps them. Returns the settings taken ([] when the launcher wrote the
-    file last)."""
+    """The in-game menu's Controls page writes input.ini itself (keys, mouse and controller settings): those settings
+    are taken into the launcher's, so that the next write_input_ini keeps them. Returns the settings taken ([] when
+    the launcher wrote the file last)."""
     try:
         lines = input_ini_path().read_text(encoding='utf-8').splitlines()
     except (OSError, UnicodeDecodeError):
@@ -1006,6 +1101,8 @@ def import_game_controls(s):
     if not lines or lines[0].strip() != GAME_CONTROLS_HEADER:
         return []
     keys = dict(s.get('key_bindings') or {})
+    pad = dict(s.get('pad_bindings') or {})
+    buttons = {name for name, _title in PAD_BUTTONS}
     taken = []
     for line in lines[1:]:
         key, sep, value = line.partition('=')
@@ -1017,14 +1114,20 @@ def import_game_controls(s):
                 keys.pop(key[4:], None)
             else:
                 keys[key[4:]] = value
-        elif key in ('mouse_look', 'mouse_invert_y'):
+        elif key.startswith('pad.') and key[4:] in DEFAULT_PAD and value in buttons:
+            if value == DEFAULT_PAD[key[4:]]:
+                pad.pop(key[4:], None)
+            else:
+                pad[key[4:]] = value
+        elif key in GAME_CONTROLS_SWITCHES:
             s[key] = value == '1'
             taken.append(key)
         elif key in GAME_CONTROLS_VALUES:
             s[key] = value
             taken.append(key)
     s['key_bindings'] = keys
-    return taken + ['key_bindings']
+    s['pad_bindings'] = pad
+    return taken + ['key_bindings', 'pad_bindings']
 
 
 def write_input_ini(s):
@@ -1051,37 +1154,12 @@ def write_input_ini(s):
     return path
 
 
-def game_environment_frame_rate(s):
-    """The rate the games run at (BB_VBLANK_HZ)."""
-    try:
-        return max(1, int(s.get('frame_rate') or 60))
-    except ValueError:
-        return 60
 
 
-def game_frame_cap(s):
-    """BB_FPS_LIMIT for the Frame rate limit, or 0 to leave it unset. The port's limit counts the
-    game's own frames and lets them through as soon as they are ready, apart from the vblank: the
-    option counts the frames shown, generated ones included, and only ever lowers the rate."""
-    try:
-        limit = int(s.get('fps_limit') or 0)
-    except ValueError:
-        return 0
-    if limit <= 0:
-        return 0
-    multiplier = 1
-    if str(s.get('frame_generation') or 'off') != 'off':
-        try:
-            multiplier = max(1, int(s.get('frame_gen_multiplier') or 2))
-        except ValueError:
-            multiplier = 2
-    cap = max(1, round(limit / multiplier))
-    return cap if cap < game_environment_frame_rate(s) else 0
 
 
 # The characters' own motion vectors (bbport.ini character_motion; the in-game menu has the same checkbox).
-CHARACTER_MOTION_HINT = ('With DLSS or FSR: more accurate motion for characters, so moving characters smear less. '
-                         'A small CPU cost; applies at the next start.')
+CHARACTER_MOTION_HINT = port_options.CHARACTER_MOTION_HINT
 
 
 def game_environment(s, start=None):
@@ -1105,104 +1183,15 @@ def game_environment(s, start=None):
         env['BB_SKIP_COLLECTION_MENU'] = '1'
     if s['user_dir']:
         env['BB_USER_DIR'] = s['user_dir']
-    env['BB_LANGUAGE'] = s['language']
-    if str(s['player_name']).strip():
-        env['BB_USER_NAME'] = str(s['player_name']).strip()
-    if s.get('perf_log', False):
-        env['BB_FRAME_STATS'] = '1'
-    env['BB_FULLSCREEN'] = '1' if s['fullscreen'] else '0'
-    # The game stands still while its window is minimized or out of focus and opens its pause menu on return
-    # (an option, off by default).
-    env['BB_PAUSE_ON_FOCUS_LOST'] = '1' if s.get('pause_in_background') else '0'
-    env['BB_PRESENT_MODE'] = s['present_mode']
-    env['BB_VBLANK_HZ'] = str(s.get('frame_rate') or '60')
-    cap = game_frame_cap(s)
-    if cap:
-        env['BB_FPS_LIMIT'] = str(cap)
-    pacing = FRAME_PACING_ENV.get(str(s.get('frame_pacing') or 'off'))
-    for key, value in pacing or ():
-        env[key] = value
-    env['BB_WINDOW_SIZE'] = str(s.get('window_size') or '1920x1080')
-    sizes = render_sizes(s, start)
-    if sizes:
-        # The upscaling hooks (BB_OUTPUT_RES) work in all three games: Uncharted 1 and 2 draw
-        # their final composite, HUD-less frame and HUD with Uncharted 3's shaders. They are
-        # also what runs the anti-aliasing at native: without BB_OUTPUT_RES the older path
-        # only works at the games' own 1920x1080, so at any other size it never ran (U1 and U2
-        # at Native had no anti-aliasing at all, only the sub-pixel jitter).
-        env['BB_RENDER_RES'], env['BB_OUTPUT_RES'] = sizes
-    env['BB_ULTRAWIDE'] = str(s.get('ultrawide') or 'auto')
-    env['BB_FOV'] = str(s.get('fov') or '100')
-    if not s.get('bloom', True):
-        env['BB_BLOOM'] = '0'
-    # HDR10 output (the renderer falls back to SDR, and logs why, without an HDR10 display).
-    if str(s.get('hdr') or 'off') == 'on':
-        env['BB_HDR'] = '1'
-        env['BB_HDR_PEAK_NITS'] = str(s.get('hdr_peak_nits') or '1000')
-        env['BB_HDR_PAPER_WHITE'] = str(s.get('hdr_paper_white') or '203')
-        tone = str(s.get('hdr_tone') or '2')
-        env['BB_HDR_SCENE_MODE'] = tone if tone in ('0', '1', '2') else '2'
-    env['BB_DOF'] = str(s.get('depth_of_field') or '1')
-    # The logo movie (off by default). The faster boot (the vblank runs fast from the shader preparation's end until
-    # the title, paused while the logos play) is on for everyone in the port itself (BB_FAST_BOOT=0: off).
-    if s.get('skip_intro', False):
-        env['BB_SKIP_INTRO'] = '1'
-    if s.get('unlock_chapters', False):
-        env['BB_UNLOCK_CHAPTERS'] = '1'
-    if s.get('unlock_rewards', False):
-        env['BB_UNLOCK_REWARDS'] = '1'
-    if s.get('skip_friends_notice', True):
-        env['BB_OFFLINE_NPID'] = '1'
-    job_threads = str(s.get('job_threads') or 'auto')
-    if job_threads != 'auto':
-        env['BB_JOB_SLEEP'] = '0' if job_threads == 'spin' else '1'
-    env['BB_ANISO'] = str(s.get('anisotropy') or '0')
-    if s.get('full_res_textures', False):
-        env['BB_FULL_RES_TEXTURES'] = '1'
-    if s.get('hires_shadows', False):
-        env['BB_HIRES_SHADOWS'] = '1'
-    env['BB_FSR1'] = '1' if s.get('scaler', 'fsr1') == 'fsr1' else '0'
-    sharpening = str(s.get('sharpening') or 'off')
-    env['BB_RCAS'] = '0' if sharpening == 'off' else '1'
-    if sharpening != 'off':
-        env['BB_RCAS_ATTENUATION'] = sharpening
-    env['BB_UPSCALER'] = str(s.get('anti_aliasing') or 'off')
-    if str(s.get('dlss_model') or 'default') != 'default':
-        env['BB_DLSS_PRESET'] = str(s.get('dlss_model'))
-    env['BB_FSR_SHARPNESS'] = str(s.get('aa_sharpness') or '0')
-    env['BB_FRAME_GEN'] = str(s.get('frame_generation') or 'off')
-    env['BB_FRAME_GEN_MULTIPLIER'] = str(s.get('frame_gen_multiplier') or '2')
-    env['BB_LOW_LATENCY'] = str(s.get('low_latency') or '0')
-    if str(s.get('speakers') or 'auto') != 'auto':
-        env['BB_SPEAKERS'] = str(s['speakers'])
-    env['BB_BUTTON_PROMPTS'] = str(s.get('button_prompts') or 'auto')
-    env['BB_XBOX_STYLE'] = 'bilal' if s.get('xbox_style') == 'bilal' else 'antik'
-    # The controller also while another window is in front (runtime_pad.c; keyboard and mouse never).
-    if s.get('pad_background', False):
-        env['BB_PAD_BACKGROUND'] = '1'
-    if str(s.get('aim_assist') or 'on') == 'off':
-        env['BB_AIM_ASSIST'] = '0'
-    if s.get('key_icons', False):
-        env['BB_KEY_ICONS'] = '1'
-    # The in-game menu (Insert) speaks the launcher's language.
-    env['BB_UI_LANGUAGE'] = uncharted_i18n.language_code(str(s.get('ui_language') or ''))
-    env['BB_CHEATS'] = ','.join([f'{game}:{cheat}' for game, _t, _s, _e in GAMES for cheat in ('health', 'ammo')
-                                 if s.get(f'{game}_infinite_{cheat}')] +
-                                # without its debug text: devmode_quiet (the same flags, the text block skipped)
-                                [f'{game}:devmode' + ('' if s.get(f'{game}_devmode_text', True) else '_quiet')
-                                 for game, _t, _s, _e in GAMES if s.get(f'{game}_devmode')] +
-                                [f'{game}:{cheat}' for game, cheats in SWITCH_CHEATS.items() for cheat in cheats
-                                 if s.get(f'{game}_{cheat}')])
-    # Developer mode also opens Naughty Dog's menus, which the games build but never open: F11 the Dev Menu, F8 the
-    # Quick Menu (runtime_pad.c).
-    if any(s.get(f'{game}_devmode') for game, _t, _s, _e in GAMES):
-        env['BB_DEV_MENU'] = '1'
+    # The options (language, display, graphics, cheats, ...) are not set here: run.py reads them from bbport.ini at
+    # every start of the game, also after the in-game menu's "Apply and restart" (scripts/port_options.py).
+    if GPU_VRAM_MIB:
+        env['BB_GPU_VRAM_MIB'] = str(GPU_VRAM_MIB)   # (Render resolution: Automatic needs the card's memory)
     # Shader preparation: the game builds its shader list once, before play (a full-screen page) or behind it.
+    # The lists are passed whatever the Shader preparation options say: run.py drops them for "Off" and sets the
+    # page and speed (those are options of the store, which the in-game menu can change before a restart).
     lists = shader_list(start)
-    preparation = str(s.get('shader_preparation') or 'before')
-    if unsupported_version(s, start):
-        preparation = 'off'
-    if lists and preparation != 'off':
+    if lists and not unsupported_version(s, start):
         env['BB_VARIANT_SHIP'] = str(lists[0])
         if lists[1].is_file():
             env['BB_KEY_LIST'] = str(lists[1])
@@ -1218,22 +1207,22 @@ def game_environment(s, start=None):
         compute = lists[0].with_name(f'{start}_compute_keys.txt')
         if compute.is_file():
             env['BB_COMPUTE_LIST'] = str(compute)
-        if preparation == 'background':
-            env['BB_PREP_SCREEN'] = '0'
-        elif str(s.get('preparation_speed') or 'all') == 'half':
-            env['BB_SHIP_THREADS'] = str(max(1, (os.cpu_count() or 2) // 2))
+    # Custom build: the launcher-only settings (not options of the store): the frame log, the Controls page's aim
+    # assist and opt-in key pictures, and the Fixes page.
+    if s.get('perf_log', False):
+        env['BB_FRAME_STATS'] = '1'
+    if str(s.get('aim_assist') or 'on') == 'off':
+        env['BB_AIM_ASSIST'] = '0'
+    if s.get('key_icons', False):
+        env['BB_KEY_ICONS'] = '1'
     for key, (_title, _hint, choices) in FIXES.items():
         env.update(choices.get(str(s.get(key) or 'auto'), {}))
     for item in str(s['extra_env']).split():
         if '=' in item:
             key, value = item.split('=', 1)
             env[key] = value
-    # drakolordx7's render size (BB_GAME_RES=WxH, with BB_UPSCALE_PRESET and BB_VELOCITY_SCALE=1 for DLSS/FSR
-    # upscaling and run.py's 4K memory budget), given in the extra environment, replaces the Render resolution
-    # setting: the two never run together.
-    if env.get('BB_GAME_RES'):
-        env.pop('BB_RENDER_RES', None)
-        env.pop('BB_OUTPUT_RES', None)
+    # drakolordx7's render size (BB_GAME_RES=WxH) in the extra environment replaces the Render resolution setting:
+    # run.py (port_options.environment) then leaves out BB_RENDER_RES / BB_OUTPUT_RES.
     env['PYTHONUNBUFFERED'] = '1'
     env['PYTHONIOENCODING'] = 'utf-8'
     env['PYTHONUTF8'] = '1'  # open() and the pipes must not fall back to the ANSI code page (GBK, ...)
@@ -1262,10 +1251,21 @@ def load_settings():
     """The saved settings over the defaults. (Custom build: the mouse camera is the community build's, runtime_pad.c,
     whose sensitivities keep their meaning; Mevlock's 0.3.6.51 rescaling of old settings, x2.8 look and x0.6 aim for
     his new mouse look, is not applied. A missing 'mouse_camera_vertical' takes its default, 2.0.)"""
-    saved = load_json(CONFIG_FILE, {})
-    settings = {**APP_DEFAULTS, **saved}
+    saved = load_settings_file(CONFIG_FILE)
+    # The options live in bbport.ini (the store): once, what settings.json held becomes the store's values
+    # (port_options.migrate); from then on the store's values are the ones shown and used.
+    try:
+        if not SETTINGS_UNREADABLE:   # (an empty one would mark the store migrated without the player's settings)
+            port_options.migrate(ini_path(), saved)
+    except OSError:
+        pass
+    try:
+        stored = port_options.to_launcher(port_options.load(ini_path()), APP_DEFAULTS)
+    except port_options.StoreUnreadable:   # the saved copies stand; write_store changes only what is changed here
+        stored = {}
+    settings = {**APP_DEFAULTS, **saved, **stored}
     settings['portable'] = CONFIG_FILE == PORTABLE_FILE
-    if import_game_controls(settings):   # the in-game menu's Controls page changed them in the last game
+    if import_game_controls(settings) and not SETTINGS_UNREADABLE:   # the in-game menu's Controls page changed them
         try:
             CONFIG_DIR.mkdir(parents=True, exist_ok=True)
             write_atomic(CONFIG_FILE, json.dumps(settings, indent=2) + '\n')
@@ -1281,6 +1281,8 @@ class Launcher:
         self.tk, self.ttk, self.filedialog, self.messagebox = tk, ttk, filedialog, messagebox
         self.root = root
         self.app = load_settings()
+        # The options as the store had them when the launcher last read or wrote it (write_store, read_store).
+        self.store_seen = port_options.from_launcher(self.app)
         UI_LANGUAGE = uncharted_i18n.language_code(self.app.get('ui_language', ''))
         self.vars = {}
         self.process = self.job = None
@@ -1298,6 +1300,7 @@ class Launcher:
         self.update_box = None
         self.update_offer = self.update_text = None  # shown again after a language change
         self.updating = False
+        self.game_lease = self.switch_lease = None
         self.releases, self.releases_loading = None, False  # GitHub's release list (Advanced > Version), once loaded
         self.backups_mb = None  # the size of versions/ in MB, measured when the Advanced page first shows
         self.reader = None
@@ -1334,11 +1337,15 @@ class Launcher:
         if note is None:
             return
         s = dict(self.app)
-        for key in ('render_resolution', 'window_size', 'fullscreen'):
+        for key in ('render_resolution', 'window_size', 'fullscreen', 'fullscreen_resolution'):
             s[key] = self.var(key).get()
         sizes = render_sizes(s)
         width, height = (int(v) for v in sizes[0].split('x')) if sizes else (1920, 1080)
-        text = ''
+        text = _('Picture: {}').format(picture_chain(s))
+        chain = getattr(self, 'chain_note', None)
+        if chain is not None:
+            chain.configure(text=text)
+            text = ''
         if small_card() and width * height > 1920 * 1080:
             text = _('Your graphics card has {} GB of video memory: above 1920 × 1080 the game may not '
                      'fit in it and can run at half speed or stutter. 1920 × 1080, Automatic or '
@@ -1470,7 +1477,14 @@ class Launcher:
         values = [v for v, _t in options]
         box = self.ttk.Combobox(parent, values=[_(t) for _v, t in options], state='readonly', width=width)
         if var.get() not in values:
-            var.set(values[0])
+            if key in port_options.BY_LAUNCHER and var.get():
+                # An option's value from the store that this list does not name (set in the in-game menu: a slider's
+                # value, an anti-aliasing whose files are not here): shown as it is, not replaced.
+                options = [*options, (var.get(), var.get())]
+                values.append(var.get())
+                box.configure(values=[_(t) for _v, t in options])
+            else:
+                var.set(values[0])
 
         def show(*_args):
             box.current(values.index(var.get()) if var.get() in values else 0)
@@ -2140,14 +2154,13 @@ class Launcher:
                      'and their music (they cannot be skipped with a button). All three games.'))
         self.check(f, 'unlock_chapters', _('Unlock all chapters'),
                    _('Every chapter in Chapter Select and the Brutal difficulty from the start, in all three '
-                     'games. Saves and progress are not changed; turned off, the menus show your own progress. '
-                     'By BilalReloaded.'))
+                     'games. Saves and progress are not changed; turned off, the menus show your own progress.'))
         self.check(f, 'unlock_rewards', _('Unlock all rewards'),
                    _('Every reward in Bonuses (skins, weapons, render modes, art galleries, gameplay tweaks such as '
                      'Slow Motion or Mirror World) and every story cutscene, in all three games; rewards that '
                      'normally need the game finished first can be turned on right away. Nothing is written to the '
                      'save: turned off, the menus show your own progress again. Treasures, medals and trophies are '
-                     'not touched. By BilalReloaded.'))
+                     'not touched.'))
         self.check(f, 'skip_friends_notice', _("Skip the friends' stats notice"),
                    _("Continue and New Game go straight into the game: the game gets a local player name "
                      "instead of 'signed out' and does not stop on the notice that friends' stats are not "
@@ -2172,13 +2185,16 @@ class Launcher:
                    'lowers the rate: a limit at or above what the frame rate (and frame generation) give '
                    'changes nothing. Lower it for a steadier picture on a slower PC or to save power.'))
         self.row(f, _('Frame pacing'), self.choice(f, 'frame_pacing', FRAME_PACING, 34),
-                 _("Shows frames at even intervals for smoother motion. Off: as before. Balanced: a small extra "
-                   "GPU load. Smoothest: the smoothest, but keeps the GPU busy and uses more power; best on "
-                   "desktop PCs."))
+                 _("Shows frames at even intervals for smoother motion. For now only on NVIDIA RTX 50-series desktop cards: on other cards and on laptops it stays off. Off: as before. Balanced: a small extra GPU load. Smoothest: the smoothest, but keeps the graphics card busy and uses more power; when the card cannot keep up, Balanced is used instead."))
         self.row(f, _('Idle game threads'), self.choice(f, 'job_threads', JOB_THREADS, 34),
                  _('Spinning keeps several CPU cores busy while the game waits for work. Sleeping saves them '
                    '(best for 4-8 thread CPUs) and is just as smooth.'))
         self.section(f, _('Resolution'))
+        self.row(f, _('Fullscreen resolution'),
+                 self.choice(f, 'fullscreen_resolution', port_options.fullscreen_resolutions(), 34),
+                 _("Fullscreen is borderless at your desktop's resolution. A lower one makes the whole picture (menus "
+                   'and HUD too) at that size and scales it to the screen, keeping its shape: no display mode change, '
+                   'so Alt+Enter and Alt+Tab stay instant. Desktop: the screen itself.'))
         self.row(f, _('Window size'), self.choice(f, 'window_size', WINDOW_SIZES, 34),
                  _('The window\'s size in windowed mode. With Render resolution at 1920 × 1080, a larger '
                    'window, or fullscreen on a 1440p or 4K screen, gets the image upscaled to fit.'))
@@ -2192,10 +2208,13 @@ class Launcher:
         # Small cards: a note when the chosen size is above 1920 x 1080 (filled in once the card
         # is known and whenever the size, window or fullscreen changes).
         parent = self.target(f)
+        # The picture's sizes, render -> output (-> screen), as the game will make them (picture_chain).
+        self.chain_note = self.ttk.Label(parent, text='', wraplength=self.px(560), justify='left')
+        self.chain_note.grid(row=self.next_row(parent), column=1, sticky='w', pady=(0, 2))
         self.vram_note = self.ttk.Label(parent, text='', style='Warn.TLabel', wraplength=self.px(560),
                                         justify='left')
         self.vram_note.grid(row=self.next_row(parent), column=1, sticky='w', pady=(0, 4))
-        for key in ('render_resolution', 'window_size', 'fullscreen'):
+        for key in ('render_resolution', 'window_size', 'fullscreen', 'fullscreen_resolution'):
             self.var(key).trace_add('write', lambda *_a: self.update_vram_note())
         self.row(f, _('Wide screens'), self.choice(f, 'ultrawide', ULTRAWIDE, 34),
                  _('On a screen or window wider than 16:9 (21:9, 32:9) gameplay shows more at the sides '
@@ -2210,10 +2229,14 @@ class Launcher:
         self.check(f, 'full_res_textures', _('Full resolution textures'),
                    _('Uncharted 2 and 3: every texture at its full size from the start, as the developers’ '
                      'debug switch does, instead of the smaller versions the games stream in first: trees, leaves and far '
-                     'buildings stay sharp. Uses more video memory; about 1% slower. From BilalReloaded’s port.'))
+                     'buildings stay sharp. Uses more video memory; about 1% slower.'))
         self.check(f, 'hires_shadows', _('Hi-res lamp and flashlight shadows'),
                    _('Uncharted 2 and 3: a bigger shadow map for lamps and the flashlight, sharper shadow '
-                     'edges (the developers’ debug switch). From BilalReloaded’s port.'))
+                     'edges (the developers’ debug switch).'))
+        self.row(f, _('Sun shadows'), self.choice(f, 'sun_shadows', SUN_SHADOWS, 34),
+                 _('High draws the sun’s shadows at twice the resolution in each direction (four maps of 4096 x 4096 instead of 2048 x 2048) and puts more of that detail close to the camera: finer, steadier shadows nearby, most visible at 1440p and above. Uses about 100 MB more video memory and some graphics card time; stays off on cards with little video memory.'))
+        self.row(f, _('Sun shadow edges'), self.choice(f, 'sun_shadow_edges', SUN_SHADOW_EDGES, 34),
+                 _('Soft gives the sun’s shadows wider, softer edges, like sunlight through leaves; Sharp is the games’ own. Soft costs a little graphics card time. Game version 1.02 only.'))
         self.check(f, 'bloom', _('Bloom'),
                    _('The soft glow around bright lights and glints (all three games share the effect); '
                      'turn it off for a crisper, flatter picture.'))
@@ -2286,7 +2309,7 @@ class Launcher:
         self.row(f, _('Multiplier'), self.choice(f, 'frame_gen_multiplier', FRAME_GEN_MULTIPLIERS, 34),
                  _('FSR 3 makes one frame (2×). DLSS makes up to three on a GeForce RTX 50 (4×), '
                    'one on an RTX 40.'))
-        self.row(f, _('Low latency'), self.choice(f, 'low_latency', LOW_LATENCY, 34),
+        self.row(f, _('Low latency (NVIDIA Reflex / AMD Anti-Lag 2)'), self.choice(f, 'low_latency', LOW_LATENCY, 34),
                  _('NVIDIA Reflex on GeForce cards, AMD Anti-Lag 2 on Radeon cards (with a recent driver). '
                    'The game waits to read the controller until the GPU is ready for the next frame, so '
                    'what you press shows sooner. It helps most when the GPU is the limit; the FPS '
@@ -2355,7 +2378,8 @@ class Launcher:
         card = self.target(f)
         table = self.tk.Frame(card, bg=CARD)
         table.grid(row=self.next_row(card), column=0, columnspan=2, sticky='w', pady=(10, 0))
-        rows = [(a, t) for a, t, _k, _p in BUTTON_ACTIONS] + [(a, t) for a, t, _k in STICK_ACTIONS]
+        rows = ([(a, t) for a, t, _k, _p in BUTTON_ACTIONS] + [(a, t) for a, t, _k in STICK_ACTIONS] +
+                [MENU_ACTION[:2]])
         for r, (action, title) in enumerate(rows):
             self.ttk.Label(table, text=_(title)).grid(row=r, column=0, sticky='w', padx=(0, 24), pady=3)
             for slot in (0, 1):
@@ -2524,11 +2548,13 @@ class Launcher:
     def show_imported_controls(self):
         """After game_environment took the in-game menu's controls in (import_game_controls): the Controls page shows
         them, so a later collect() keeps them."""
-        for key in ('mouse_look', 'mouse_invert_y') + GAME_CONTROLS_VALUES:
+        for key in GAME_CONTROLS_SWITCHES + GAME_CONTROLS_VALUES:
             if key in self.vars:
                 self.vars[key].set(self.app[key])
         if getattr(self, 'key_buttons', None):
             self.show_keys()
+        for action, var in (getattr(self, 'pad_vars', None) or {}).items():
+            var.set((self.app.get('pad_bindings') or {}).get(action, DEFAULT_PAD[action]))
 
     def reset_keys(self):
         self.app['key_bindings'] = {}
@@ -3085,6 +3111,9 @@ class Launcher:
         """Deletes versions/ (the kept releases) after a confirmation that says the space it frees."""
         if self.updating or self.refuse_player_folders([VERSIONS_DIR]):
             return
+        if switch_stuck():
+            self.messagebox.showerror(NAME, _(STUCK_TEXT))
+            return
         if self.backups_mb is None:
             self.backups_mb = round(folder_size(VERSIONS_DIR) / (1 << 20))
         if not self.messagebox.askyesno(NAME, _('Delete the kept versions? This frees {} MB. The installed version '
@@ -3101,6 +3130,26 @@ class Launcher:
         self.version_backup_buttons, self.remove_backups_button = [], None
         self.version_note.configure(text=_('Backups removed: {} MB freed.').format(self.backups_mb), fg=MUTED)
         self.backups_mb = 0
+
+    def claim_update(self):
+        """A version change or an update claimed: no game runs (here or started elsewhere), and the installation's
+        switch role is held from the download on (nothing else cleans UPDATE_DIR or repairs meanwhile)."""
+        if self.updating:
+            return False
+        if self.process or held('game'):
+            self.messagebox.showinfo(NAME, _('Close the game first.'))
+            return False
+        self.switch_lease = claim('switch')
+        if self.switch_lease is None:
+            self.messagebox.showinfo(NAME, _('A version change or an update is already in progress.'))
+            return False
+        self.updating = True
+        return True
+
+    def release_update(self):
+        if self.switch_lease:
+            self.switch_lease.release()
+        self.switch_lease, self.updating = None, False
 
     def refresh_backups(self):
         """The Back to buttons and the size on Remove backups from versions/ as it is now: after a Remove backups that
@@ -3173,15 +3222,18 @@ class Launcher:
         """Changes the installed release to version: downloaded from url (as an update is), or moved back from
         backup (a release kept in versions/). A copy of this launcher in UPDATE_DIR does the switch once this window
         has closed (switch_version): this release goes into versions/<VERSION>, the other one in, and it starts."""
-        if self.process:
+        if self.process or held('game'):   # (also a game this window did not start: a shortcut's, another launcher's)
             self.messagebox.showinfo(NAME, _('Close the game before changing the version.'))
             return
         if self.updating:
             return
         if not FROZEN:  # a source tree changes versions with git
-            webbrowser.open(page or RELEASES_PAGE)
+            open_page(page or RELEASES_PAGE)
             return
         if self.refuse_player_folders([PORT_DIR / name for name in PROGRAM_FILES] + [PORT_DIR / 'versions']):
+            return
+        if switch_stuck():
+            self.messagebox.showerror(NAME, _(STUCK_TEXT))
             return
         question = _('Change to version {}? The launcher closes, changes the version and opens again. Saves, '
                      'settings and the shader cache are kept. Version {} is kept in the versions folder, so you can '
@@ -3192,7 +3244,8 @@ class Launcher:
                                     'version.').format(version)
         if not self.messagebox.askyesno(NAME, question):
             return
-        self.updating = True
+        if not self.claim_update():
+            return
         # Update too: a second download would share UPDATE_DIR with this one.
         buttons = [self.version_button, *self.version_backup_buttons]
         if self.update_box and self.update_box.winfo_exists():
@@ -3207,7 +3260,7 @@ class Launcher:
             self.status.configure(text=text, fg=GOLD)
 
         def failed(error):
-            self.updating = False
+            self.release_update()
             for button in buttons:
                 if button.winfo_exists():
                     button.configure(state='normal')
@@ -3218,16 +3271,20 @@ class Launcher:
         def start(helper, source):
             """On the window's thread: the game started during the download (Play stays usable) would hold the
             installation's files, and this launcher would stay open for it, so the switcher would wait in vain."""
-            if self.process:
+            if self.process or held('game'):
                 failed(_('Close the game before changing the version.'))
                 return
+            ready = ReadySignal('switch')
             try:
                 subprocess.Popen([str(helper / 'Uncharted.exe'), '--switch-version', str(PORT_DIR), str(source),
                                   installed_release(), str(os.getpid())], cwd=str(helper), stdin=subprocess.DEVNULL,
                                  creationflags=NO_WINDOW)
             except OSError as error:
+                ready.close()
                 failed(error)
                 return
+            ready.wait(READY_WAIT)   # the switcher holds the switch role too: this window may close (the role stays held)
+            ready.close()
             self.close()
 
         def work():
@@ -3384,14 +3441,40 @@ class Launcher:
             self.app[key] = v.get()
         if getattr(self, 'pad_vars', None):
             self.app['pad_bindings'] = {a: v.get() for a, v in self.pad_vars.items()}
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        write_atomic(CONFIG_FILE, json.dumps(self.app, indent=2) + '\n')
         try:
-            set_ini('show_fps', '1' if self.app['show_fps'] else '0')
-            # Read by the game at start (bbport.ini); the in-game menu's checkbox is the same setting.
-            set_ini('character_motion', '1' if self.app.get('character_motion') else '0')
+            self.write_store()   # (the store is its own file: written also when settings.json is not)
         except OSError:
             pass
+        if SETTINGS_UNREADABLE:
+            raise OSError(f'the launcher settings were not read at the start, so they are not written over: '
+                          f'{SETTINGS_UNREADABLE}')
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        write_atomic(CONFIG_FILE, json.dumps(self.app, indent=2) + '\n')
+
+    def write_store(self):
+        """The options changed here go to the store (bbport.ini). The others stay as the store has them: the
+        in-game menu may have changed them while the launcher was open."""
+        now = port_options.from_launcher(self.app)
+        changed = {key: value for key, value in now.items() if self.store_seen.get(key) != value}
+        if changed:
+            port_options.write_ini(ini_path(), changed)
+            self.store_seen.update(changed)
+
+    def read_store(self):
+        """What the in-game menu changed in the store since the launcher last looked: taken over and shown."""
+        try:
+            fresh = port_options.to_launcher(port_options.load(ini_path()), APP_DEFAULTS)
+        except port_options.StoreUnreadable:   # not read now: the next look takes the changes
+            return
+        seen = port_options.from_launcher(fresh)
+        for key, value in fresh.items():
+            option = port_options.BY_LAUNCHER[key]
+            if self.store_seen.get(option.key) == seen.get(option.key):
+                continue
+            self.store_seen[option.key] = seen[option.key]
+            self.app[key] = value
+            if key in self.vars:
+                self.vars[key].set(value)
 
     def detect_controller(self, test=False):
         """Detect or briefly rumble the first SDL gamepad without starting the game renderer."""
@@ -3525,6 +3608,12 @@ class Launcher:
     def play(self, prepare=False, collection=False):
         if self.process:
             return
+        if self.updating:
+            return
+        if held('game'):   # started by a shortcut's --play or another launcher on this installation
+            self.messagebox.showinfo(NAME, _('The game is already running (started from a shortcut or another '
+                                             'launcher).'))
+            return
         if collection:  # Uncharted 1's executable with its collection menu (the skip stays off this once)
             self.var('start').set('u1')
         if prepare and not shader_list(self.current()['start']):
@@ -3575,6 +3664,13 @@ class Launcher:
                 output = log
             except OSError:
                 output = subprocess.DEVNULL
+        self.game_lease = claim('game')
+        if self.game_lease is None:
+            if log:
+                log.close()
+            self.messagebox.showinfo(NAME, _('The game is already running (started from a shortcut or another '
+                                             'launcher).'))
+            return
         try:
             self.process = subprocess.Popen(run_command(), cwd=PORT_DIR, env=env,
                                             stdin=subprocess.DEVNULL, stdout=output,
@@ -3582,6 +3678,7 @@ class Launcher:
         except OSError as error:
             self.append(_('Could not start: {}').format(error) + '\n')
             self.process = None
+            self.game_lease.release()
             return
         finally:
             if log:
@@ -3619,7 +3716,7 @@ class Launcher:
         except OSError:
             pass
         for raw in iter(process.stdout.readline, b''):
-            text = raw.decode('utf-8', errors='replace')
+            text = privacy.clean(raw.decode('utf-8', errors='replace'))
             if not self.closed:  # nobody shows it once the window is closed (close())
                 self.output.put(text)
             # PREP lines (4 a second while shaders are prepared) feed the bar, not the log file.
@@ -3651,6 +3748,8 @@ class Launcher:
                     code = item[0]
                     self.append(_('\n— the game exited (code {}) —\n').format(code))
                     self.process = None
+                    if self.game_lease:
+                        self.game_lease.release()
                     if self.job:
                         self.job.close()
                     self.play_button.configure(state='normal')
@@ -3659,6 +3758,7 @@ class Launcher:
                     if prepared:
                         self.prep_bar.pack_forget()
                     self.refresh()
+                    self.read_store()   # options changed in the game's menu: shown here, kept
                     if import_game_controls(self.app):   # changed in the game's menu: shown here, kept
                         self.show_imported_controls()
                         self.save_settings()
@@ -3815,12 +3915,19 @@ class Launcher:
         self.root.clipboard_append(self.log.get('1.0', 'end'))
 
     def open_path(self, path, key=None):
+        """A folder row's Open: the folder in Explorer. A setting that names a file (a hand-edited settings file) shows
+        it selected in its folder: Open never starts a program."""
         if key == 'user_dir' and not path:
             path = DATA_DIR / 'user'
-        path = Path(path or DATA_DIR)
-        if not path.exists():
+        path = Path(str(path or '').strip() or DATA_DIR)
+        try:
+            if path.is_file():
+                subprocess.Popen(f'explorer /select,"{path.resolve()}"')   # (no file name holds a quote)
+                return
             path.mkdir(parents=True, exist_ok=True)
-        os.startfile(str(path))
+            os.startfile(str(path))
+        except OSError as error:
+            self.messagebox.showerror(NAME, str(error))
 
     # ---- release notes -------------------------------------------------------------------------
     def show_notes(self, notes=None, title=None):
@@ -3961,7 +4068,7 @@ class Launcher:
         if self.updating:
             self.update_button.configure(state='disabled')
         self.pill(buttons, _("What's new"),
-                  lambda: self.show_notes([(version, body)]) if body else webbrowser.open(page),
+                  lambda: self.show_notes([(version, body)]) if body else open_page(page),
                   padding=(12, 6)).pack(
             side='left', padx=(6, 0))
         box.pack(fill='x', padx=18, pady=(0, 14), before=self.side_note)
@@ -3972,41 +4079,47 @@ class Launcher:
     def install_update(self, version, url, page):
         if self.updating:  # a version change (or this update) is downloading into UPDATE_DIR
             return
-        if self.process:
+        if self.process or held('game'):   # (also a game this window did not start: a shortcut's, another launcher's)
             self.messagebox.showinfo(NAME, _('Close the game before updating.'))
             return
         if not FROZEN or not url:  # a source tree updates with git
-            webbrowser.open(page)
+            open_page(page)
             return
         if not self.messagebox.askyesno(NAME, _(
                 'Install version {} now? The launcher closes, installs it and opens again. Saves and settings '
                 'are kept.').format(version)):
             return
+        if not self.claim_update():
+            return
         self.update_button.configure(state='disabled')
-        self.updating = True
 
         def progress(percent):
             self.update_text = _('Downloading version {}… {}%').format(version, percent)
             self.update_label.configure(text=self.update_text)
 
         def failed(error):
-            self.updating, self.update_text = False, None
+            self.release_update()
+            self.update_text = None
             self.update_button.configure(state='normal')
             self.update_label.configure(text=_('Version {} is available.').format(version))
             self.messagebox.showerror(NAME, _('Update failed: {}').format(error))
 
         def start(new):
             """On the window's thread: not over a game started during the download (as in change_version)."""
-            if self.process:
+            if self.process or held('game'):
                 failed(_('Close the game before updating.'))
                 return
             # The new launcher copies itself over this installation once this one has closed.
+            ready = ReadySignal('switch')
             try:
                 subprocess.Popen([str(new / 'Uncharted.exe'), '--install-update', str(PORT_DIR), str(os.getpid())],
                                  cwd=str(new), stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
             except OSError as error:
+                ready.close()
                 failed(error)
                 return
+            ready.wait(READY_WAIT)   # (an installer of an older release does not say so: closed after READY_WAIT)
+            ready.close()
             self.close()
 
         def work():
@@ -4035,23 +4148,19 @@ class Launcher:
         self.messagebox.showinfo(NAME, _('Shader cache cleared. The next start stutters for a while as it is rebuilt.'))
 
     def shortcut(self):
-        """Uncharted.lnk on the desktop."""
+        """Uncharted.lnk on the desktop (create_shortcut: the paths are values, never script text)."""
         if FROZEN:
-            target, arguments, icon = sys.executable, '', f'{sys.executable},0'
+            target, arguments, icon = sys.executable, '', sys.executable
         else:
             pythonw = Path(sys.executable).with_name('pythonw.exe')
             target = str(pythonw if pythonw.exists() else sys.executable)
-            arguments, icon = Path(__file__).resolve(), PORT_DIR / 'launcher' / 'uncharted.ico'
-        script = ('$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath("Desktop")'
-                  '+"\\Uncharted.lnk");'
-                  f'$s.TargetPath="{target}";$s.WorkingDirectory="{PORT_DIR}";$s.IconLocation="{icon}";'
-                  + (f"$s.Arguments='\"{arguments}\"';" if arguments else '') + '$s.Save()')
-        result = subprocess.run(['powershell', '-NoProfile', '-Command', script], capture_output=True,
-                                creationflags=NO_WINDOW)
-        if result.returncode == 0:
-            self.messagebox.showinfo(NAME, _('Shortcut created on the desktop.'))
-        else:
-            self.messagebox.showerror(NAME, result.stderr.decode(errors='replace')[:400])
+            arguments, icon = f'"{Path(__file__).resolve()}"', PORT_DIR / 'launcher' / 'uncharted.ico'
+        try:
+            create_shortcut(desktop_folder() / 'Uncharted.lnk', target, arguments, PORT_DIR, icon)
+        except OSError as error:
+            self.messagebox.showerror(NAME, str(error)[:400])
+            return
+        self.messagebox.showinfo(NAME, _('Shortcut created on the desktop.'))
 
     def add_to_steam(self):
         """The collection in the Steam library (a non-Steam game that starts Uncharted.exe --play)."""
@@ -4216,11 +4325,26 @@ def release_choices(releases, test_builds=False, oldest=OLDEST_SWITCH_VERSION):
     return sorted(found, key=lambda r: (version_tuple(r[0]), not r[3]), reverse=True)
 
 
+# Where the port's release files are (the GitHub API's browser_download_url of each): no other address is downloaded.
+RELEASE_DOWNLOADS = RELEASES_PAGE[:RELEASES_PAGE.rindex('/releases/')] + '/releases/download/'
+MAX_DOWNLOAD = 2 << 30   # a release's zip is about 190 MB
+MAX_UNPACKED = 4 << 30
+
+
+def open_page(url):
+    """A web page in the player's browser: https only (the GitHub API's html_url, the releases page)."""
+    if str(url or '').lower().startswith('https://'):
+        webbrowser.open(url)
+
+
 def download_release(url, progress):
     """Downloads a release's zip into UPDATE_DIR and unpacks it there; returns the folder that holds its
     Uncharted.exe. progress(percent) is called on this thread as the download goes on. Every failure is an OSError
     (a cut connection, a damaged zip: zlib.error, EOFError and http.client errors are not) and leaves nothing in
-    UPDATE_DIR."""
+    UPDATE_DIR. Only a file of the port's releases (RELEASE_DOWNLOADS) is fetched, at most MAX_DOWNLOAD bytes, and
+    unpacked only when its files come to at most MAX_UNPACKED."""
+    if not str(url).startswith(RELEASE_DOWNLOADS):
+        raise OSError(f'{url} is not a file of the port\'s releases')
     shutil.rmtree(UPDATE_DIR, ignore_errors=True)
     try:
         UPDATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -4232,6 +4356,8 @@ def download_release(url, progress):
             while chunk := response.read(1 << 20):
                 out.write(chunk)
                 done += len(chunk)
+                if done > MAX_DOWNLOAD:
+                    raise OSError(f'the download is larger than {MAX_DOWNLOAD >> 30} GB: no release is')
                 percent = done * 100 // total if total else 0
                 if percent != shown:
                     shown = percent
@@ -4240,6 +4366,8 @@ def download_release(url, progress):
             raise OSError(f'the download stopped after {done >> 20} of {total >> 20} MB')
         try:
             with zipfile.ZipFile(archive) as package:
+                if sum(member.file_size for member in package.infolist()) > MAX_UNPACKED:
+                    raise ValueError(f'its files come to more than {MAX_UNPACKED >> 30} GB')
                 package.extractall(UPDATE_DIR / 'new')
         except (zipfile.BadZipFile, zlib.error, EOFError, ValueError, NotImplementedError, RuntimeError) as error:
             # NotImplementedError: a compression method zipfile has not; RuntimeError: an encrypted member
@@ -4316,6 +4444,8 @@ def whole_release(folder):
 def prune_backups(folder=None, keep=KEEP_BACKUPS):
     """Deletes all but the keep most recent backups in versions/, and anything else in it that is no backup."""
     folder = Path(folder or VERSIONS_DIR)
+    if (folder / SWITCH_JOURNAL).exists():   # (a stopped switch not undone: nothing in versions/ deleted)
+        return
     kept = {path for _v, path in version_backups(folder)[:keep]}
     try:
         entries = list(folder.iterdir())
@@ -4380,10 +4510,132 @@ def folder_size(folder):
 
 
 def remove_backups(folder=None):
-    """Deletes versions/ with every release kept in it; raises when something in it could not be deleted."""
+    """Deletes versions/ with every release kept in it; raises when something in it could not be deleted. Refused
+    while a version change that stopped halfway is not undone (the C# launcher's journal): versions/ then holds the
+    only copy of the old release's files."""
     folder = Path(folder or VERSIONS_DIR)
+    if (folder / SWITCH_JOURNAL).exists():
+        raise OSError(STUCK_TEXT)
     if folder.exists():
         remove_tree(folder)
+
+
+# The C# launcher's record of a version change under way (Logic/Versions.cs JournalName): while it is there, a switch
+# stopped halfway and is not undone yet; nothing then switches again or deletes a backup.
+SWITCH_JOURNAL = '.switch-journal.json'
+STUCK_TEXT = ('A version change that stopped halfway has not been undone yet: the versions folder holds files of the '
+              'version you had. Close what may hold them and try the undo again.')
+
+
+def switch_stuck(target=None):
+    return (Path(target or installation_dir()) / 'versions' / SWITCH_JOURNAL).exists()
+
+
+# ---------------------------------------------------------------------------------------------
+# One installation, several processes: named mutexes per installation folder, the C# launcher's Logic/Instances (the
+# same names, so the two launchers see each other). 'window': the launcher's window; 'game': a game started by a
+# launcher; 'switch': a version change or an update installing (no clean-up, repair, window or game meanwhile). A role
+# is held while a process has the mutex open.
+
+def installation_dir(port_dir=None):
+    """The installation a launcher in port_dir belongs to: port_dir, or two folders up for one in versions/<release>."""
+    port_dir = Path(os.path.abspath(str(port_dir or PORT_DIR)))
+    return port_dir.parent.parent if port_dir.parent.name.lower() == 'versions' else port_dir
+
+
+def instance_name(role, port_dir=None):
+    folder = os.path.abspath(str(port_dir or installation_dir())).rstrip('\\/').replace('/', '\\').lower()
+    return f"Local\\Uncharted-{role}-{hashlib.sha256(folder.encode('utf-8')).hexdigest()[:16]}"
+
+
+def _kernel32():
+    if os.name != 'nt':
+        return None
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    handle, text = ctypes.c_void_p, ctypes.c_wchar_p
+    for name, args, result in (('CreateMutexW', (handle, ctypes.c_int, text), handle),
+                               ('OpenMutexW', (ctypes.c_uint32, ctypes.c_int, text), handle),
+                               ('CreateEventW', (handle, ctypes.c_int, ctypes.c_int, text), handle),
+                               ('OpenEventW', (ctypes.c_uint32, ctypes.c_int, text), handle),
+                               ('SetEvent', (handle,), ctypes.c_int),
+                               ('WaitForSingleObject', (handle, ctypes.c_uint32), ctypes.c_uint32),
+                               ('CloseHandle', (handle,), ctypes.c_int)):
+        function = getattr(k, name)
+        function.argtypes, function.restype = args, result
+    return k
+
+
+class Lease:
+    """A role held: the mutex open until release()."""
+    def __init__(self, handle):
+        self.handle = handle
+
+    def release(self):
+        handle, self.handle = self.handle, None
+        if handle:
+            _kernel32().CloseHandle(handle)
+
+
+def claim(role, port_dir=None):
+    """The role for this process alone: None when another process holds it."""
+    k = _kernel32()
+    if not k:
+        return Lease(None)
+    handle = k.CreateMutexW(None, False, instance_name(role, port_dir))
+    error = ctypes.get_last_error()
+    if not handle:
+        return None if error == 5 else Lease(None)   # (access denied: it exists in another context, so it is held)
+    if error == 183:   # ERROR_ALREADY_EXISTS
+        k.CloseHandle(handle)
+        return None
+    return Lease(handle)
+
+
+def join(role, port_dir=None):
+    """The role held as well (the switcher and the installer: opened while their parent still holds it)."""
+    k = _kernel32()
+    return Lease(k.CreateMutexW(None, False, instance_name(role, port_dir)) if k else None)
+
+
+def held(role, port_dir=None):
+    k = _kernel32()
+    if not k:
+        return False
+    handle = k.OpenMutexW(0x00100000, False, instance_name(role, port_dir))   # SYNCHRONIZE
+    if handle:
+        k.CloseHandle(handle)
+        return True
+    return ctypes.get_last_error() == 5
+
+
+class ReadySignal:
+    """The parent's side of a hand-over: made before the child starts; wait() for the child's signal_ready."""
+    def __init__(self, role, port_dir=None):
+        k = _kernel32()
+        self.handle = k.CreateEventW(None, True, False, f'{instance_name(role, port_dir)}-ready-{os.getpid()}') if k else None
+
+    def wait(self, seconds):
+        return bool(self.handle) and _kernel32().WaitForSingleObject(self.handle, int(seconds * 1000)) == 0
+
+    def close(self):
+        handle, self.handle = self.handle, None
+        if handle:
+            _kernel32().CloseHandle(handle)
+
+
+def signal_ready(role, port_dir, parent_pid):
+    """The child's side, once it holds the role: the parent may go."""
+    k = _kernel32()
+    if not k:
+        return
+    handle = k.OpenEventW(0x0002, False, f'{instance_name(role, port_dir)}-ready-{parent_pid}')   # EVENT_MODIFY_STATE
+    if handle:
+        k.SetEvent(handle)
+        k.CloseHandle(handle)
+
+
+SWITCH_BUSY = ('A version change or an update of the port is in progress. The launcher opens by itself when it is '
+               'done.')
 
 
 def same_drive(a, b):
@@ -4394,14 +4646,14 @@ def same_drive(a, b):
         return False
 
 
-def stage_release(source, versions):
+def stage_release(source, versions, copy=False):
     """The release in source on the installation's drive, for switch_files (which only renames): source itself when
     it is there already (a kept backup, a download with %TEMP% on the same drive), else a copy of its program files in
-    versions/INCOMING_DIR (%TEMP% on C:, the port on D:). A failed copy is removed and raised; the installation is not
-    touched either way."""
+    versions/INCOMING_DIR (%TEMP% on C:, the port on D:). copy: always the copy (the installer runs from source, whose
+    files it cannot move). A failed copy is removed and raised; the installation is not touched either way."""
     source, versions = Path(source), Path(versions)
     versions.mkdir(parents=True, exist_ok=True)
-    if same_drive(source, versions):
+    if not copy and same_drive(source, versions):
         return source
     staged = versions / INCOMING_DIR
     remove_tree(staged, ignore_errors=True)  # what a switch stopped partway left
@@ -4450,6 +4702,11 @@ def switch_files(target, source, backup):
     is raised, so target holds one whole release either way; when a move back fails too, SwitchIncomplete says where
     each release's files are, and nothing is deleted. source is removed once empty."""
     target, source, backup = Path(target), Path(source), Path(backup)
+    # (a switch that stopped halfway and is not undone: its journal and backup are the only record of the old files)
+    if switch_stuck(target):
+        raise OSError(STUCK_TEXT)
+    if os.path.normcase(os.path.abspath(source)) == os.path.normcase(os.path.abspath(backup)):
+        raise OSError(f'{source} is the folder the installed version would be kept in')
     if not whole_release(source):
         missing = [name for name in WHOLE_RELEASE if not (source / name).exists()]
         raise OSError(f"{', '.join(missing) or 'Uncharted.exe'} is missing from {source}")
@@ -4499,19 +4756,46 @@ def switch_version(target, source, version, wait_pid):
     the launcher in TARGET. The saves, settings and shader cache are not touched. A download on another drive is
     copied next to the installation first (stage_release), so that the switch itself only renames."""
     target = Path(target)
+    lease = join('switch', target)   # (from the window that started this: never a moment without the role)
+    signal_ready('switch', target, wait_pid)
     wait_for_process(wait_pid)
+    return switch_into(target, source, version, lease)
+
+
+def switch_into(target, source, version, lease, update=False):
+    """switch_version's and install_update's work, the switch role held (lease): the release installed in target
+    (version) into target/versions/<version>, the one in source into target, by renames only (switch_files), the most
+    recent backup kept, the launcher in target started. update: install_update's (source is the folder the installer
+    runs from: always copied, never moved; its own messages). Refused while a game of this installation runs (a
+    shortcut's --play, a close_on_play start, another launcher: its files are in use) or a stopped switch is not
+    undone. 0 done, 1 not (target holds the release it had)."""
+    def refuse(text):
+        ctypes.windll.user32.MessageBoxW(None, text, NAME, 0x10)
+        if update:
+            webbrowser.open(RELEASES_PAGE)
+        start_launcher(target, lease)
+        return 1
+
+    def failure_text(error):
+        return (_('Could not install the update. Download it from the releases page.') + '\n\n' + str(error) if update
+                else _('Could not change the version: {}').format(error))
+    if switch_stuck(target):   # (nothing staged: .incoming may hold the stopped switch's files)
+        return refuse(failure_text(_(STUCK_TEXT)))
+    if held('game', target):
+        return refuse(_('Close the game before updating.') if update else
+                      _('Close the game before changing the version.'))
     backup = target / 'versions' / backup_folder_name(version)
     error = None
     try:
-        staged = stage_release(source, target / 'versions')
+        staged = stage_release(source, target / 'versions', copy=update)
     except OSError as failure:  # the copy to the installation's drive (a full disk): nothing was changed
         staged, error = None, failure
     for _attempt in range(30 if staged else 0):
         try:
             switch_files(target, staged, backup)
             error = None
-            if Path(staged) != Path(source):
-                shutil.rmtree(source, ignore_errors=True)  # the download, copied in
+            if Path(staged) != Path(source) and not update:
+                shutil.rmtree(source, ignore_errors=True)  # the download, copied in (the installer's: at the next start)
             break
         except SwitchIncomplete as failure:  # the files are split: not tried again, nothing deleted, nothing started
             ctypes.windll.user32.MessageBoxW(None, incomplete_message(failure, version, target), NAME, 0x10)
@@ -4525,15 +4809,13 @@ def switch_version(target, source, version, wait_pid):
     if error:
         if staged and Path(staged) != Path(source):
             shutil.rmtree(staged, ignore_errors=True)
-        ctypes.windll.user32.MessageBoxW(None, _('Could not change the version: {}').format(error), NAME, 0x10)
-        start_launcher(target)
-        return 1
+        return refuse(failure_text(error))
     # The switch is done: what fails from here on is logged and changes neither the restart nor the result.
     try:
         prune_backups(target / 'versions')
     except OSError as error:
         switch_log(f'could not remove the older backups: {error}')
-    start_launcher(target)
+    start_launcher(target, lease)
     return 0
 
 
@@ -4546,8 +4828,10 @@ def switch_log(text):
         pass
 
 
-def start_launcher(target):
-    """The switcher's last step: the launcher in target started (a failure only logged)."""
+def start_launcher(target, lease=None):
+    """The switcher's last step: the switch role let go, the launcher in target started (a failure only logged)."""
+    if lease:
+        lease.release()
     try:
         subprocess.Popen([str(target / 'Uncharted.exe')], cwd=str(target))
     except OSError as error:
@@ -4566,30 +4850,18 @@ def incomplete_message(failure, version, target):
 
 
 def install_update(target, wait_pid):
-    """--install-update TARGET PID, run by the downloaded version from its temporary folder:
-    waits for the old launcher to close, copies this version over TARGET (never the saves,
-    settings or art) and starts it."""
+    """--install-update TARGET PID, run by the downloaded version from its temporary folder (both launchers' Update):
+    waits for the old launcher to close, then installs this version as a version change does (switch_into): the
+    installed release moves whole into versions/ (kept as the backup, so Advanced > Version can go back to it) and this
+    one, copied to the installation's drive first, is renamed into place. Every step is a rename, so a file in use (a
+    game this launcher did not start) or a kill leaves one whole release, never a mix of two copied over each other;
+    the saves, settings and art are not touched. Starts the launcher in TARGET either way."""
     target = Path(target)
+    lease = join('switch', target)   # (from the launcher that started this: never a moment without the role)
+    signal_ready('switch', target, wait_pid)
     wait_for_process(wait_pid)
-    ignore = shutil.ignore_patterns(*USER_FILES)
-    if not (PORT_DIR / RELEASE_FILE).exists():  # the copy-over would leave the old release's one
-        try:
-            (target / RELEASE_FILE).unlink(missing_ok=True)
-        except OSError:
-            pass  # installed_release() still checks it against VERSION
-    for attempt in range(30):
-        try:
-            shutil.copytree(PORT_DIR, target, dirs_exist_ok=True, ignore=ignore)
-            break
-        except OSError:  # a file still in use: the old launcher is closing
-            time.sleep(1)
-    else:
-        ctypes.windll.user32.MessageBoxW(None, _('Could not install the update. Download it from the '
-                                                 'releases page.'), NAME, 0x10)
-        webbrowser.open(RELEASES_PAGE)
-        return 1
-    subprocess.Popen([str(target / 'Uncharted.exe')], cwd=str(target))
-    return 0
+    # The backup's name: the installed release's own (a release without RELEASE_FILE, older than 0.3.6.65: 'previous').
+    return switch_into(target, PORT_DIR, release_name(target) or 'previous', lease, update=True)
 
 
 def log_header(settings, start=None):
@@ -4608,7 +4880,12 @@ def log_header(settings, start=None):
         code = game_code(settings, start)
         lists = shader_list(start)
         locations = shader_locations(lists, settings, start) if lists else None
-        game += f' (game code {code})' if code else ' (game code unknown)' if code == '' else ''
+        if code == '':
+            # an executable none of the known builds matches: its hash in the log answers which file it is
+            exe = game_executable(settings, start)
+            game += f" (game code unknown, executable {exe.name if exe else '?'} sha1 {executable_hash(exe) if exe else '?'})"
+        elif code:
+            game += f' (game code {code})'
         game += (f'; shader locations {locations.name}' if locations
                  else '; no shipped shader index: the game files are scanned once (Advanced override)'
                  if needs_index_scan(settings, start)
@@ -4619,8 +4896,9 @@ def log_header(settings, start=None):
     for item in str(settings.get('extra_env') or '').split():
         if item.startswith('BB_GPU_CACHE_DIR='):
             cache = item.split('=', 1)[1]
-    return (f'Port: {NAME} {build} in {PORT_DIR}, starting {start}\n'
-            f'Folders: saves {saves}, shader cache {cache}\n{game}\n')
+    # (players post this log: the Windows user name and the home folder out)
+    return privacy.clean(f'Port: {NAME} {build} in {PORT_DIR}, starting {start}\n'
+                         f'Folders: saves {saves}, shader cache {cache}\n{game}\n')
 
 
 def log_location(settings):
@@ -4642,13 +4920,32 @@ def open_run_log(log_dir, keep=5):
                 older.replace(log_dir / f'last_run.{n}.log')
         except OSError:
             pass
-    return open(log_dir / 'last_run.log', 'w', encoding='utf-8', buffering=1)
+    # A last_run.log that could not move (held without delete sharing: a game still shutting down, an antivirus) is
+    # kept: the new run goes on after it instead of truncating the log it was meant to keep.
+    log = log_dir / 'last_run.log'
+    if log.exists():
+        f = open(log, 'a', encoding='utf-8', buffering=1)
+        f.write('\n---- the previous log could not be moved to last_run.1.log: a new run starts here ----\n')
+        return f
+    return open(log, 'w', encoding='utf-8', buffering=1)
 
 
 def play_without_window(settings):
     """--play [u1|u2|u3]: the game with the saved settings (shortcuts, Steam); output to the console
     when there is one and to <saves folder>/last_run.log."""
     attach_stdio()
+    lease = claim('game')
+    if lease is None:
+        ctypes.windll.user32.MessageBoxW(None, _('The game is already running (started from a shortcut or another '
+                                                 'launcher).'), NAME, 0x40)
+        return 1
+    try:
+        return _play_without_window(settings)
+    finally:
+        lease.release()
+
+
+def _play_without_window(settings):
     with open_run_log(log_location(settings)[0]) as log:
         log.write(log_header(settings))
         try:
@@ -4661,7 +4958,7 @@ def play_without_window(settings):
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
         for raw in iter(process.stdout.readline, b''):
-            text = raw.decode('utf-8', errors='replace')
+            text = privacy.clean(raw.decode('utf-8', errors='replace'))
             if not text.startswith('PREP '):  # the bar's lines, 4 a second while preparing
                 log.write(text)
             try:
@@ -4669,6 +4966,95 @@ def play_without_window(settings):
             except (OSError, ValueError):
                 pass
         return process.wait()
+
+
+def place_game_folder(settings, folder, key):
+    """A folder chosen for game `key` goes where the Game page would keep it: the collection's folder (or any folder
+    with that game's own executable) as the Game folder, a game dumped on its own (its executable named eboot.bin,
+    not the collection) as that game's own folder. True when the game is then there (game_available); the settings
+    are left as they were otherwise."""
+    folder = str(folder or '').strip()
+    if not folder:
+        return False
+    for name in ('game_dir', f'game_dir_{key}'):
+        tried = {**settings, 'game_dir': '', f'game_dir_{key}': '', name: folder}
+        if game_available(tried, key):
+            settings[name] = folder
+            if name == 'game_dir':
+                settings[f'game_dir_{key}'] = ''   # (an own folder would win over the Game folder, game_folder)
+            return True
+    return False
+
+
+def ask_game_folder(settings, key):
+    """--play without the game where the settings say (no Game folder yet: the game was never started from the
+    launcher, or the folder moved): a folder picker instead of the launcher's window. The choice is checked as the
+    Game page does and kept in the launcher's settings, so the launcher and the next start know it. False when the
+    picker was cancelled."""
+    global UI_LANGUAGE
+    UI_LANGUAGE = uncharted_i18n.language_code(settings.get('ui_language', ''))
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except (AttributeError, OSError):
+        pass
+    import tkinter as tk
+    from tkinter import filedialog, messagebox
+    root = tk.Tk()
+    root.withdraw()   # only the dialogs show
+    try:
+        start = game_folder(settings, key) or str(PORT_DIR)
+        while True:
+            chosen = filedialog.askdirectory(parent=root, title=f"{NAME}: {_('The folder with eboot.bin')}",
+                                             initialdir=start, mustexist=True)
+            if not chosen:
+                return False
+            if place_game_folder(settings, chosen, key):
+                return True
+            messagebox.showerror(NAME, _('Choose the game folder with eboot.bin.'), parent=root)
+            start = chosen
+    finally:
+        root.destroy()
+
+
+NEW_LAUNCHER = 'UnchartedLauncher.exe'
+
+
+def hand_over_to_new_launcher(args):
+    """A package with the new launcher (launcher-cs): opening this one's window starts that one instead, so a version
+    switch or an update made by an older launcher (which starts Uncharted.exe afterwards) lands in the new launcher
+    at once. The roles (--run, --script, --play, the switcher and the installer) stay here. The way back, for checks:
+    --python-launcher, or UNCHARTED_PYTHON_LAUNCHER=1. True when the new launcher was started."""
+    if '--python-launcher' in args or os.environ.get('UNCHARTED_PYTHON_LAUNCHER') == '1':
+        return False
+    new = PORT_DIR / NEW_LAUNCHER
+    if not (FROZEN or os.environ.get('UNCHARTED_TEST_HANDOVER') == '1') or not new.is_file():
+        return False
+    # It says when its window is up (UNCHARTED_HANDOVER_PID: the 'window' role's ready signal). Until then this one
+    # waits: an exit 3 or 4 (no WebView2, or it could not start) opens this launcher's window instead, so a PC without
+    # the runtime still gets a launcher. Any other exit (a window already open was brought forward) ends this one.
+    ready = ReadySignal('window')
+    try:
+        child = subprocess.Popen([str(new)], cwd=str(PORT_DIR), creationflags=NO_WINDOW,
+                                 env={**os.environ, 'UNCHARTED_HANDOVER_PID': str(os.getpid())})
+    except OSError:
+        ready.close()
+        return False   # (it could not start: this launcher opens as before)
+    try:
+        until = time.monotonic() + HANDOVER_WAIT
+        while time.monotonic() < until:
+            if ready.wait(0.2):
+                return True
+            code = child.poll()
+            if code is not None:
+                return code not in (3, 4)
+        return True   # (still starting after that long: it is running, this one is not needed)
+    finally:
+        ready.close()
+
+
+HANDOVER_WAIT = 60
+# How long a window that started the switcher or the installer waits for it to hold the switch role before closing.
+READY_WAIT = 15
 
 
 def main():
@@ -4679,8 +5065,19 @@ def main():
         sys.exit(install_update(args[1], args[2]))
     if args[:1] == ['--switch-version'] and len(args) == 5:
         sys.exit(switch_version(*args[1:]))
+    if held('switch') and ('--play' in args or not held('window')):
+        # A version change or an update works on the installation (its switcher has no window): nothing here touches
+        # it, no game starts from its files. (A window still downloading it holds both: the hand-over below brings
+        # that window forward.)
+        ctypes.windll.user32.MessageBoxW(None, _(SWITCH_BUSY), NAME, 0x40)
+        sys.exit(1 if '--play' in args else 0)
     if FROZEN and UPDATE_DIR not in PORT_DIR.parents:
-        shutil.rmtree(UPDATE_DIR, ignore_errors=True)  # what a finished update left behind
+        lease = claim('switch')   # (only with the role: never under a download or an installer running from it)
+        if lease:
+            shutil.rmtree(UPDATE_DIR, ignore_errors=True)  # what a finished update left behind
+            lease.release()
+    if '--play' not in args and hand_over_to_new_launcher(args):
+        sys.exit(0)
     settings = load_settings()
     # The community build's shortcuts: Uncharted.exe --u1/--u2/--u3 (or --game u2) also starts that game
     # without the window.
@@ -4691,19 +5088,47 @@ def main():
         # /u2, -u2 and --u2 work as well.
         chosen = [arg.lstrip('/-').lower() for arg in args[args.index('--play') + 1:]]
         game = next((arg for arg in chosen if arg in (key for key, *_rest in GAMES)), None)
+        saved_start = settings['start']
         if game:
             settings['start'] = game
-    if '--play' in args and game_available(settings, settings['start']):
+        if not game_available(settings, settings['start']):
+            # The game is not where the settings say (or they name no folder yet): ask for the folder, without
+            # the launcher's window. Cancelled: nothing starts.
+            if not ask_game_folder(settings, settings['start']):
+                sys.exit(0)
+            # The folders kept, merged into the file as it is now (a window open meanwhile keeps its changes); never
+            # over a file that could not be read.
+            try:
+                if SETTINGS_UNREADABLE:
+                    raise OSError(SETTINGS_UNREADABLE)
+                current = read_settings_file(CONFIG_FILE)
+                for name in ('game_dir', f"game_dir_{settings['start']}"):
+                    current[name] = settings.get(name, '')
+                CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+                write_atomic(CONFIG_FILE, json.dumps({**current, 'start': current.get('start', saved_start)},
+                                                     indent=2) + '\n')
+            except (OSError, ValueError):   # (a locked settings file: this start has the folder, the next one asks again)
+                pass
         sys.exit(play_without_window(settings))
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except (AttributeError, OSError):
         pass
+    window = claim('window')   # (one launcher window per installation, this one or the C# one)
+    if window is None:
+        ctypes.windll.user32.MessageBoxW(None, _('The launcher is already open.'), NAME, 0x40)
+        sys.exit(0)
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
     root = tk.Tk()
     launcher = Launcher(root, tk, ttk, filedialog, messagebox)
+    if SETTINGS_UNREADABLE:
+        root.after(500, lambda: messagebox.showerror(NAME, _("The launcher's settings could not be read ({}): they "
+                                                             'are not saved this time, so nothing is written over '
+                                                             'them. Close the launcher and start it again.'
+                                                             ).format(SETTINGS_UNREADABLE)))
     root.mainloop()
+    window.release()
     launcher.wait_for_game()
 
 

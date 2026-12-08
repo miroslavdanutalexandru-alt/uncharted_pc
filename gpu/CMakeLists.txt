@@ -286,9 +286,15 @@ target_sources(bbgpu PRIVATE third_party/imgui/imgui.cpp third_party/imgui/imgui
     third_party/imgui/backends/imgui_impl_vulkan.cpp)
 target_include_directories(bbgpu PRIVATE third_party/imgui third_party/imgui/backends)
 # Japanese: a Noto Sans JP subset (tools/make_overlay_font_ja.py), loaded only when the menu speaks Japanese.
+# The menu's text fonts: subsets of Source Sans 3, Fira Sans, EB Garamond and Crimson Pro
+# (tools/make_menu_body_fonts.py), each loaded when the menu first shows text in it.
 target_compile_definitions(bbgpu PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES
     BB_FONT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/DejaVuSans.ttf"
     BB_FONT_JA_PATH="${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/NotoSansJP-overlay.ttf"
+    BB_FONT_SOURCE_SANS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/MenuBody-SourceSans3.ttf"
+    BB_FONT_FIRA_SANS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/MenuBody-FiraSans.ttf"
+    BB_FONT_EB_GARAMOND_PATH="${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/MenuBody-EBGaramond.ttf"
+    BB_FONT_CRIMSON_PRO_PATH="${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/MenuBody-CrimsonPro.ttf"
     BB_KEYASSETS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/shim/assets/bbport_key_assets.bin"
     BB_XBOXASSETS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/shim/assets/bbport_xbox_assets.bin")
 # antikmewzik's key and Xbox prompt pictures (shim/bbport_keyicons.cpp): the templates of the keys and mice and the
@@ -296,7 +302,7 @@ target_compile_definitions(bbgpu PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES
 set_source_files_properties(shim/bbport_keyicons.cpp PROPERTIES
     OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shim/assets/bbport_key_assets.bin;${CMAKE_CURRENT_SOURCE_DIR}/shim/assets/bbport_xbox_assets.bin")
 set_source_files_properties(shim/bbport_overlay.cpp PROPERTIES
-    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/DejaVuSans.ttf;${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/NotoSansJP-overlay.ttf")
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/DejaVuSans.ttf;${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/NotoSansJP-overlay.ttf;${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/MenuBody-SourceSans3.ttf;${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/MenuBody-FiraSans.ttf;${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/MenuBody-EBGaramond.ttf;${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/MenuBody-CrimsonPro.ttf")
 target_include_directories(bbgpu PRIVATE shim shadps4 ${SHADER_INCLUDE} third_party/gcn/include third_party/half/include)
 target_compile_definitions(bbgpu PRIVATE BOOST_ASIO_STANDALONE NDEBUG)
 target_compile_options(bbgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
@@ -341,6 +347,13 @@ if (WIN32)
     # The PS4 range (64 GiB - 1 TiB) must stay free: no high-entropy ASLR for heaps and stacks.
     # The guest main thread runs on the process stack: 16 MiB, committed (no stack probes).
     target_link_options(bb-probe PRIVATE -Wl,--disable-high-entropy-va "SHELL:-Xlinker --stack -Xlinker 16777216,16777216")
+    # The save commit (runtime_file.c, compiled into the test) under a failing write, a held target, delete sharing:
+    # ninja -C out/gpu file-commit-test && out/gpu/file-commit-test <scratch folder>
+    add_executable(file-commit-test EXCLUDE_FROM_ALL ../tests/test_file_commit.c ../src/compat_win.c)
+    set_target_properties(file-commit-test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+    target_compile_options(file-commit-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_include_directories(file-commit-test PRIVATE .. ../src)
+    target_link_libraries(file-commit-test PRIVATE bcrypt -pthread)
     add_executable(bb-gpu-capabilities ../tools/gpu_capabilities.c ../packaging/windows/bb-gpu-capabilities.rc)
     target_link_libraries(bb-gpu-capabilities PRIVATE Vulkan::Vulkan)
     # "Play Bloodborne.exe": the game with the launcher's saved settings, no launcher window.
@@ -356,6 +369,26 @@ target_include_directories(motion-history-test PRIVATE ..)
 add_executable(motion-shader-test EXCLUDE_FROM_ALL ../tests/test_motion_shaders.cpp ../tests/test_gpu_runtime_stubs.cpp)
 target_include_directories(motion-shader-test PRIVATE shim shadps4 third_party/gcn/include)
 target_link_libraries(motion-shader-test PRIVATE bbgpu)
+add_executable(cache-pack-test EXCLUDE_FROM_ALL ../tests/test_cache_pack.cpp shadps4/video_core/cache_pack.cpp)
+target_compile_options(cache-pack-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(cache-pack-test PRIVATE shadps4)
+target_link_libraries(cache-pack-test PRIVATE PkgConfig::XXHASH)
+add_executable(ndpak-test EXCLUDE_FROM_ALL ../tests/test_ndpak.cpp shim/bbport_ndpak.cpp)
+target_compile_options(ndpak-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(ndpak-test PRIVATE ..)
+add_executable(psarc-test EXCLUDE_FROM_ALL ../tests/test_psarc.cpp shim/bbport_psarc.cpp)
+target_compile_options(psarc-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(psarc-test PRIVATE ..)
+target_link_libraries(psarc-test PRIVATE miniz::miniz)
+add_executable(settings-file-test EXCLUDE_FROM_ALL ../tests/test_settings_file.cpp shim/bbport_settings.cpp
+    shim/bbport_live.cpp)
+target_compile_options(settings-file-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(settings-file-test PRIVATE shim)
+# The overlay's save code against steps cut short and repeated picks (its game-side calls stubbed in the test).
+add_executable(saves-safety-test EXCLUDE_FROM_ALL ../tests/test_saves_safety.cpp shim/bbport_saves.cpp)
+target_compile_options(saves-safety-test PRIVATE -UNDEBUG)  # (bbport_saves.cpp is built without -Werror in the game too)
+target_include_directories(saves-safety-test PRIVATE shim shadps4)
+target_link_libraries(saves-safety-test PRIVATE fmt::fmt OpenSSL::Crypto)
 add_executable(ui-composition-test EXCLUDE_FROM_ALL ../tests/test_ui_composition.cpp)
 target_compile_options(ui-composition-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(ui-composition-test PRIVATE ..)

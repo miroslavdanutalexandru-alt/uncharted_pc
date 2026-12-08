@@ -69,6 +69,8 @@ MINGW*|MSYS*)
         echo 'Build failed (full log: out/gpu-build.log)' >&2; exit 1
     fi
     cp out/gpu/bb-probe.exe out/gpu/bb-gpu-capabilities.exe out/gpu/bb-play.exe out/
+    # (the in-game menu's Journal paper: bb-probe reads it from its own folder)
+    cp gpu/shim/assets/journal_paper.png out/
     if [[ $pgo == use ]]; then
         # How far the code has moved from the profile: clang's per-file counts of functions
         # changed since it was recorded (out of date) or added (no data). Only the files
@@ -164,22 +166,39 @@ fi
 # The ISA emulator runs inside guest code and must not touch XMM/YMM registers.
 "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -mgeneral-regs-only -Isrc -c src/isa_emulate.c -o out/isa_emulate.o
 "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -no-pie "${includes[@]}" -I. -Isrc src/probe.c "${runtime[@]}" src/vulkan_smoke.c src/cpu_check.c src/isa_rewrite.c out/isa_emulate.o out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" -o out/bb-probe
+cp gpu/shim/assets/journal_paper.png out/ # (the in-game menu's Journal paper, read from bb-probe's folder)
 echo "Built $PWD/out/bb-probe"
 # GPU check for run.sh (live_resolution=auto): links only the Vulkan loader.
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror tools/gpu_capabilities.c "${libraries[@]}" -o out/bb-gpu-capabilities
 if [[ ${1:-} == --test ]]; then
-    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread "${includes[@]}" -I. -Isrc tests/test_pad.c "${libraries[@]}" -o out/pad-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread "${includes[@]}" -I. -Isrc tests/test_pad.c "${libraries[@]}" -Wl,--unresolved-symbols=ignore-all -o out/pad-test
     out/pad-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_runtime.c "${runtime[@]}" out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" -o out/runtime-test
     out/runtime-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_file_mods.c -o out/file-mods-test
     out/file-mods-test
+    # The save commit (runtime_file.c) under a failing write, a held target and a reader with delete sharing.
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_file_commit.c -o out/file-commit-test
+    out/file-commit-test out/file-commit-scratch
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_sema.c "${runtime[@]}" out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" -o out/sema-test
     out/sema-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_ajm.c "${runtime[@]}" out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" -o out/ajm-test
     out/ajm-test
+    # Uncharted 3's first-start language list: the row for the system language, from the game's language manager.
+    "$CC" -std=c11 -O1 -g -Wall -Wextra -Werror -I. -Isrc tests/test_start_language.c -o out/start-language-test
+    out/start-language-test
+    python3 -m unittest tests/test_game_languages.py
     "$CC" -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -I. -Isrc tests/test_content.c src/runtime_content.c -o out/content-test
     out/content-test
+    # The patched size rule and the scaled / native decision bb-probe, the scene size and the upscaler share.
+    "$CC" -std=c11 -O1 -g -Wall -Wextra -Werror -I. tests/test_sizes.c -o out/sizes-test
+    out/sizes-test
+    # The AudioOut queue level control (silence only when the device ran dry, the adaptive cushion, backlog drops).
+    "$CC" -std=c11 -O1 -g -Wall -Wextra -Werror -I. -Isrc tests/test_audio_level.c -o out/audio-level-test
+    out/audio-level-test
+    # The cheats' table and their switching in a running image (one locked write, the gate, a detour, kept switches).
+    "$CC" -std=c11 -O1 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_cheats_live.c src/runtime_cheats.c -o out/cheats-live-test
+    out/cheats-live-test
     # U1's ultrawide camera check (the flashlight's square camera kept, mirrored reflections widened): runs the emitted stubs.
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror tests/test_ultrawide_u1_guard.c -o out/ultrawide-u1-test
     out/ultrawide-u1-test

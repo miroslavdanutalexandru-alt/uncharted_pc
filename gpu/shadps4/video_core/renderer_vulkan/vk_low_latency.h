@@ -16,8 +16,12 @@
 // BB_LOW_LATENCY: 0 off (default), 1 on, 2 on with NVIDIA's boost (GPU clocks stay up),
 // m: markers only (the driver's timings for A/B, no sleep).
 // BB_REFLEX_LOG=1: about once a second, the id sequence of each stage, its gaps and repeats.
+// NVIDIA: the same markers and ids also go out as NVIDIA's PC Latency Stats ETW events through
+// bbport_dlss.dll's optional exports (PresentMon's MsPCLatency, the NVIDIA overlay's PC latency);
+// BB_PCLSTATS=0: not.
 #pragma once
 
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -38,6 +42,16 @@ void OnDevice(vk::Device device);
 const void* SwapchainNext();
 void OnSwapchain(vk::SwapchainKHR swapchain);
 void OnSwapchainDestroy();
+/// Swapchain::AcquireNextImage and Present, around the call: the swapchain is externally
+/// synchronized there, and NVIDIA Reflex's sleep, markers and timings use it from other threads
+/// (the game's frame start, the GPU thread). Their lock (none without Reflex); take it last.
+/// Never held across a wait for the display: with it the acquire is tried with timeout 0 and the
+/// lock let go between tries (Swapchain::AcquireNextImage). The present call keeps it (it holds
+/// the submit lock as well, which every submission waits for anyway).
+[[nodiscard]] std::unique_lock<std::mutex> LockSwapchain();
+/// How long a call held that lock (for the 5 s Reflex line): which one (HoldSite), its time.
+enum class HoldSite { Acquire, Present, Sleep, Count };
+void NoteSwapchainHold(HoldSite site, u64 ns);
 
 /// The runtime, once after its code patches (before the game runs): whether the game's frame
 /// start was found. Not found: the low latency mode switches itself off (no correct place for the
@@ -108,6 +122,10 @@ void EvenPresentsOff(const char* why);
 /// releases them (host-timed; the gate and the GPU-bound check as for 1), 4 as 1 but submitted
 /// just before the target (short spin; the gate holds the next frame's work until then).
 void SetGpuHolds(int mode);
+/// The presenter, every frame: true once when the full GPU hold (mode 1, Smoothest) should give way
+/// to the short spin (mode 4, Balanced) for the session: the GPU-bound state (paced frames not
+/// held) lasted BB_EVEN_STEP_DOWN_S seconds (default 20; 0: never) within about two minutes.
+bool TakeStepDown();
 /// Reflex: the release queue presents beside the game's queue (out of band, not its frames' work).
 void MarkOutOfBandPresentQueue(vk::Queue queue);
 bool GpuRelease();

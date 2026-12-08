@@ -7,9 +7,14 @@
 #include <cstdlib>
 #include <limits>
 #include <string>
+#include <thread>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include "bbport_hdr.h"
+#include "bbport_live.h"
+#include "bbport_perfmon.h"
 #include "bbport_settings.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -22,6 +27,13 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_present_release.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
+#ifdef _WIN32
+#include <windows.h>
+#undef MemoryBarrier // winnt.h's macro, not vk::MemoryBarrier
+#endif
+
+// bbport: the crash report's recent events (shim/bbport_crash_events.cpp)
+extern "C" void bb_crash_event(const char* what, unsigned long long a, unsigned long long b);
 
 namespace Vulkan {
 
@@ -32,6 +44,8 @@ static constexpr vk::SurfaceFormatKHR SURFACE_FORMAT_HDR = {
 
 Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& window_)
     : instance{instance_}, window{window_}, surface{CreateSurface(instance.GetInstance(), window)} {
+    // bbport: frame pacing on this card or not (off: the swapchain is made as with the Off setting).
+    PresentRelease::DecideForDevice(instance);
     // bbport even presents (vk_present_release.h): the release queue must present to this surface.
     if (PresentRelease::Wanted(instance)) {
         const auto [result, supported] = instance.GetPhysicalDevice().getSurfaceSupportKHR(
@@ -55,12 +69,31 @@ Swapchain::~Swapchain() {
     instance.GetInstance().destroySurfaceKHR(surface);
 }
 
-void Swapchain::Create(u32 width_, u32 height_) {
+bool Swapchain::Create(u32 width_, u32 height_) {
+    // bbport (review 2026-11-27b window C1): a window minimised between the presenter's size check and the acquire
+    // has a 0x0 surface on Windows while the window thread still reports its old size: a swapchain of that extent is
+    // invalid (the create failed, an assert). The old one is kept until the surface has pixels again (its acquires
+    // answer out of date, so nothing is shown; the size stays the old one, so a restore to another size recreates).
+    if (swapchain && SurfaceHasNoPixels()) {
+        needs_recreation = true;
+        no_pixels = true;
+        return false;
+    }
+    no_pixels = false;
     width = width_;
     height = height_;
     needs_recreation = false;
 
     Destroy();
+    // bbport (review M5): a lost surface (a display unplugged, a TV's HDMI re-handshake, a driver reset of the
+    // display) is made again for the same window before the swapchain.
+    if (surface_lost) {
+        surface_lost = false;
+        instance.GetInstance().destroySurfaceKHR(surface);
+        surface = CreateSurface(instance.GetInstance(), window);
+        std::printf("Swapchain: the window's surface was lost; made again\n");
+        std::fflush(stdout);
+    }
     // RefreshSemaphores sizes the semaphores to the new image count: a smaller count left
     // frame_index past their end (from BilalReloaded's port 0.8.0).
     image_index = frame_index = 0;
@@ -109,6 +142,20 @@ void Swapchain::Create(u32 width_, u32 height_) {
 
     SetupImages();
     RefreshSemaphores();
+    return true;
+}
+
+bool Swapchain::SurfaceHasNoPixels() {
+    const auto [result, capabilities] = instance.GetPhysicalDevice().getSurfaceCapabilitiesKHR(surface);
+    if (result == vk::Result::eErrorSurfaceLostKHR) {
+        surface_lost = true; // made again in Create
+        return false;
+    }
+    if (result != vk::Result::eSuccess) {
+        return false; // SetSurfaceProperties reports it
+    }
+    const vk::Extent2D current = capabilities.currentExtent;
+    return current.width != std::numeric_limits<u32>::max() && (current.width == 0 || current.height == 0);
 }
 
 void Swapchain::UpdateHdrMetadata() {
@@ -147,8 +194,56 @@ void Swapchain::UpdateHdrMetadata() {
 
 void Swapchain::Recreate(u32 width_, u32 height_) {
     LOG_DEBUG(Render_Vulkan, "Recreate the swapchain: width={} height={} HDR={}", width_, height_,
-              needs_hdr);
+              needs_hdr.load());
+    // bbport: each remake in the log (the first 20, then every 100th): a remake during play is
+    // when queue-wide waits run, so a crash report can be matched against them.
+    static u32 remakes = 0;
+    if (++remakes <= 20 || remakes % 100 == 0) {
+        std::printf("Swapchain: remade (%u so far), %ux%u%s\n", remakes, width_, height_,
+                    needs_hdr.load() ? ", HDR" : "");
+    }
+    bb_crash_event("swapchain remade %llux%llu", width_, height_);
+    if (PresentModeChanged() || present_modes_unknown) {
+        // bbport: the Presentation chosen in the in-game menu since the swapchain was made (or
+        // the modes could not be queried last time: FIFO meanwhile).
+        FindPresentMode();
+        std::printf("Swapchain: presentation mode %s from here\n", vk::to_string(present_mode).c_str());
+    }
+    FollowHdrFormat();
     Create(width_, height_);
+}
+
+void Swapchain::FollowHdrFormat() {
+    // bbport (review 2026-11-27b window C2): the HDR10 format was chosen once, at start, and every recreate made the
+    // swapchain in it again. When the display stops offering it (Windows HDR turned off, the window moved to an SDR
+    // monitor, a display or driver leaving HDR when the window loses focus) that create is invalid: an assert, or a
+    // PQ signal shown as SDR. The formats are asked again here (only at a recreate): the swapchain is SDR while
+    // HDR10 is gone (the presenter skips its HDR10 encode and HDR overlay then: GetHDR) and HDR10 again when it
+    // comes back (Create sends the metadata again). A session that started in SDR stays SDR (its pipelines are SDR).
+    if (!hdr_session || surface_lost) {
+        return;
+    }
+    const auto [result, formats] = instance.GetPhysicalDevice().getSurfaceFormatsKHR(surface);
+    if (result != vk::Result::eSuccess) {
+        if (result == vk::Result::eErrorSurfaceLostKHR) {
+            surface_lost = true; // made again in Create; asked again at the next recreate
+        }
+        return;
+    }
+    const bool offered = std::ranges::find(formats, hdr_format) != formats.end();
+    if (offered == needs_hdr.load(std::memory_order_relaxed)) {
+        return;
+    }
+    needs_hdr.store(offered, std::memory_order_release);
+    std::printf(offered ? "HDR: the display offers HDR10 again: the swapchain is %s, %s from here\n"
+                        : "HDR: the display no longer offers %s, %s (Windows HDR off, an SDR display?): SDR output "
+                          "from here, HDR10 again once it is offered\n",
+                vk::to_string(hdr_format.format).c_str(), vk::to_string(hdr_format.colorSpace).c_str());
+    std::fflush(stdout);
+}
+
+bool Swapchain::PresentModeChanged() const {
+    return BbLive::Present().present_mode != requested_present_mode;
 }
 
 void Swapchain::SetHDR(bool hdr) {
@@ -163,11 +258,82 @@ void Swapchain::SetHDR(bool hdr) {
                                                  : surface_format.format);
 }
 
+namespace {
+/// bbport: the wait between two tries of a polled acquire (AcquireNextImage): ~0.2 ms (a
+/// high-resolution timer wakes within ~0.1-0.5 ms of its time; Windows 10 1803 on).
+void AcquirePollWait() {
+#ifdef _WIN32
+    static const HANDLE timer = [] {
+        HANDLE t = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */,
+                                          TIMER_ALL_ACCESS);
+        return t ? t : CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+    }();
+    LARGE_INTEGER due;
+    due.QuadPart = -2'000; // 100 ns units, relative
+    if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+        WaitForSingleObject(timer, INFINITE);
+        return;
+    }
+#endif
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+}
+} // namespace
+
 bool Swapchain::AcquireNextImage() {
     vk::Device device = instance.GetDevice();
-    vk::Result result =
-        device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
-                                   image_acquired[frame_index], VK_NULL_HANDLE, &image_index);
+    vk::Result result;
+    {
+        auto reflex_lk = LowLatency::LockSwapchain(); // Reflex uses the swapchain too
+        // BB_REFLEX_ACQUIRE=block (A/B only): the blocking acquire under the lock, as before.
+        static const bool block = [] {
+            const char* env = std::getenv("BB_REFLEX_ACQUIRE");
+            return env && !std::strcmp(env, "block");
+        }();
+        if (!reflex_lk.owns_lock() || block) {
+            const auto call = std::chrono::steady_clock::now();
+            result = device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
+                                                image_acquired[frame_index], VK_NULL_HANDLE,
+                                                &image_index);
+            if (reflex_lk.owns_lock()) {
+                LowLatency::NoteSwapchainHold(LowLatency::HoldSite::Acquire,
+                                              u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                      std::chrono::steady_clock::now() - call)
+                                                      .count()));
+            }
+        } else {
+            // bbport: with Reflex the swapchain lock is not held across a blocking acquire (up to a
+            // refresh with FIFO or a full swapchain): the game's frame start and flip take it for
+            // their sleep and markers, and would wait for the display. No image yet: the lock is
+            // let go and the acquire tried again (timeout 0 never blocks).
+            u32 tries = 0;
+            for (;;) {
+                const auto call = std::chrono::steady_clock::now();
+                result = device.acquireNextImageKHR(swapchain, 0, image_acquired[frame_index],
+                                                    VK_NULL_HANDLE, &image_index);
+                LowLatency::NoteSwapchainHold(LowLatency::HoldSite::Acquire,
+                                              u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                      std::chrono::steady_clock::now() - call)
+                                                      .count()));
+                if (result != vk::Result::eNotReady && result != vk::Result::eTimeout) {
+                    break;
+                }
+                ++tries;
+                reflex_lk.unlock();
+                AcquirePollWait();
+                reflex_lk.lock();
+            }
+            if (tries) {
+                static bool noted = false;
+                if (!noted) {
+                    noted = true;
+                    std::printf("Swapchain: an acquire waited for an image (Reflex: tried again without "
+                                "the swapchain lock, %u tries)\n",
+                                tries);
+                    std::fflush(stdout);
+                }
+            }
+        }
+    }
 
     switch (result) {
     case vk::Result::eSuccess:
@@ -175,8 +341,11 @@ bool Swapchain::AcquireNextImage() {
     case vk::Result::eErrorDeviceLost:
         DeviceLost(device); // bbport: GPU crash report, not an UNREACHABLE
         break;
-    case vk::Result::eSuboptimalKHR:
     case vk::Result::eErrorSurfaceLostKHR:
+        surface_lost = true; // Create makes the surface again
+        needs_recreation = true;
+        break;
+    case vk::Result::eSuboptimalKHR:
     case vk::Result::eErrorOutOfDateKHR:
     case vk::Result::eErrorUnknown:
         needs_recreation = true;
@@ -240,7 +409,16 @@ bool Swapchain::Present(u64 latency_id, bool released, u64 async_up_to) {
         const vk::Queue queue = !use_release                         ? instance.GetPresentQueue()
                                 : instance.GetReleasePresentQueue() ? instance.GetReleasePresentQueue()
                                                                     : instance.GetReleaseQueue();
-        result = queue.presentKHR(present_info);
+        {
+            const auto reflex_lk = LowLatency::LockSwapchain(); // Reflex uses the swapchain too
+            const auto call = Clock::now();
+            result = queue.presentKHR(present_info);
+            if (reflex_lk.owns_lock()) {
+                LowLatency::NoteSwapchainHold(
+                    LowLatency::HoldSite::Present,
+                    u64(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - call).count()));
+            }
+        }
         const auto t3 = Clock::now();
         last_async_ms = ms(t0, t1);
         last_queue_lock_ms = ms(t1, t2);
@@ -251,6 +429,11 @@ bool Swapchain::Present(u64 latency_id, bool released, u64 async_up_to) {
         DeviceLost(instance.GetDevice()); // bbport: GPU crash report, not a bare assert
     }
     if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR) {
+        needs_recreation = true;
+    } else if (result == vk::Result::eErrorSurfaceLostKHR) {
+        // bbport (review M5): as the acquire treats it: the surface and the swapchain are made again (it ended the
+        // game before).
+        surface_lost = true;
         needs_recreation = true;
     } else {
         ASSERT_MSG(result == vk::Result::eSuccess, "Swapchain presentation failed: {}",
@@ -296,6 +479,7 @@ void Swapchain::FindPresentFormat() {
             hdr_format = *found;
             supports_hdr = true;
             needs_hdr = true; // the swapchain is HDR10 from its creation on
+            hdr_session = true;
             std::printf("HDR: swapchain %s, %s\n", vk::to_string(hdr_format.format).c_str(),
                         vk::to_string(hdr_format.colorSpace).c_str());
             BbHdr::SetOutput(true);
@@ -342,25 +526,24 @@ void Swapchain::FindPresentMode() {
         LOG_ERROR(Render, "Failed to query available present modes, falling back to Fifo as "
                           "guaranteed supported option.");
         present_mode = vk::PresentModeKHR::eFifo;
+        // bbport: the mode it was chosen for all the same (as a mode the GPU lacks): else
+        // PresentModeChanged() stayed true and every present made the swapchain again (a device
+        // wait each). The next Recreate (a resize, a mode change) asks again.
+        requested_present_mode = BbLive::Present().present_mode;
+        present_modes_unknown = true;
+        BbPerfMon::SetPresentMode("FIFO");
         return;
     }
+    present_modes_unknown = false;
 
-    const auto requested_mode = EmulatorSettings.GetPresentMode();
-    if (requested_mode == "Mailbox") {
-        present_mode = vk::PresentModeKHR::eMailbox;
-    } else if (requested_mode == "Fifo") {
-        present_mode = vk::PresentModeKHR::eFifo;
-    } else if (requested_mode == "FifoRelaxed") {
-        // bbport: the launcher's "FIFO Relaxed" (from spacepepperoni's Linux port, fd92c745); without
-        // this it logged "Unknown present mode" and used Mailbox. A GPU without it falls back to Fifo.
-        present_mode = vk::PresentModeKHR::eFifoRelaxed;
-    } else if (requested_mode == "Immediate") {
-        present_mode = vk::PresentModeKHR::eImmediate;
-    } else {
-        LOG_ERROR(Render_Vulkan, "Unknown present mode {}, defaulting to Mailbox.",
-                  EmulatorSettings.GetPresentMode());
-        present_mode = vk::PresentModeKHR::eMailbox;
-    }
+    // bbport: the Presentation of the launcher and the in-game menu (BbLive: BB_PRESENT_MODE at start, Mailbox when
+    // it is not set or not a mode). "FIFO Relaxed" from spacepepperoni's Linux port (fd92c745); a GPU without it
+    // falls back to Fifo.
+    requested_present_mode = BbLive::Present().present_mode;
+    present_mode = requested_present_mode == BbLive::PresentFifo          ? vk::PresentModeKHR::eFifo
+                   : requested_present_mode == BbLive::PresentFifoRelaxed ? vk::PresentModeKHR::eFifoRelaxed
+                   : requested_present_mode == BbLive::PresentImmediate   ? vk::PresentModeKHR::eImmediate
+                                                                           : vk::PresentModeKHR::eMailbox;
 
     if (std::ranges::find(modes, present_mode) == modes.cend()) {
         // FIFO is guaranteed to be supported by the Vulkan spec.
@@ -369,6 +552,11 @@ void Swapchain::FindPresentMode() {
                     vk::to_string(present_mode), vk::to_string(fallback));
         present_mode = fallback;
     }
+    // bbport: the performance display names the mode in use.
+    BbPerfMon::SetPresentMode(present_mode == vk::PresentModeKHR::eMailbox        ? "Mailbox"
+                              : present_mode == vk::PresentModeKHR::eFifoRelaxed ? "FIFO Relaxed"
+                              : present_mode == vk::PresentModeKHR::eImmediate   ? "Immediate"
+                                                                                 : "FIFO");
 }
 
 void Swapchain::SetSurfaceProperties() {
@@ -412,12 +600,11 @@ void Swapchain::SetSurfaceProperties() {
 void Swapchain::Destroy() {
     LowLatency::OnSwapchainDestroy();
     vk::Device device = instance.GetDevice();
-    // bbport: vkDeviceWaitIdle needs the queues externally synchronized: the GPU command thread
-    // submits under submit_mutex while the presenter recreates the swapchain (a window resize, a
-    // display mode change). From moistman7's PR #156 to BilalReloaded's port (display changes
-    // with DLSS lost the device). Callers must not hold submit_mutex.
-    std::scoped_lock submit_lock{Scheduler::submit_mutex};
-    const auto wait_result = device.waitIdle();
+    // bbport: vkDeviceWaitIdle needs every queue externally synchronized while the presenter
+    // recreates the swapchain (a window resize, Alt+Enter, a display mode change); the submit
+    // lock alone (moistman7's PR #156 to BilalReloaded's port) left the recording thread's
+    // submissions free. Callers must hold no submit or queue lock.
+    const auto wait_result = Scheduler::WaitDeviceIdle(device);
     if (wait_result != vk::Result::eSuccess) {
         LOG_WARNING(Render_Vulkan, "Failed to wait for device to become idle: {}",
                     vk::to_string(wait_result));

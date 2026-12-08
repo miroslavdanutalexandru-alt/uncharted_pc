@@ -21,6 +21,8 @@
 #include <unordered_set>
 #include <boost/container/small_vector.hpp>
 #include <queue>
+#include <source_location>
+#include <span>
 #include <tsl/robin_map.h>
 
 #include "common/lru_cache.h"
@@ -34,6 +36,7 @@
 #include "video_core/texture_cache/retired_htiles.h"
 #include "video_core/texture_cache/tile_manager.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
+#include "video_core/renderer_vulkan/vk_vram.h"
 
 namespace AmdGpu {
 struct Liverpool;
@@ -121,6 +124,15 @@ public:
         slot_images[image_id].tick_accessed_last = scheduler.CurrentTick();
     }
 
+    /// fix/mip-evict: a low image (top mip levels dropped under memory pressure, ShrinkImage) gets
+    /// all its levels back, exact, at once: for any use but normalized sampling (texel loads, size
+    /// queries, targets, storage, copies). Nothing for an image with all its levels.
+    void EnsureFullMips(ImageId image_id) {
+        if (slot_images[image_id].IsLow()) [[unlikely]] {
+            RestoreFullMipsNow(image_id, MipRestoreWhy::Native);
+        }
+    }
+
     TileManager& GetTileManager() noexcept {
         return tile_manager;
     }
@@ -155,7 +167,8 @@ public:
     /// Retrieves the image handle of the image with the provided attributes.
     [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
     /// BB_PERF_DIAG: counts the images FindImage creates (texture_cache.cpp).
-    void NoteImageCreate(const ImageInfo& info, BindingType binding);
+    /// fix/similar-uploads: true when the image comes back after an eviction (NoteRecreated).
+    bool NoteImageCreate(const ImageInfo& info, BindingType binding);
 
     /// Retrieves image whose address matches provided
     [[nodiscard]] ImageId FindImageFromRange(VAddr address, size_t size, bool ensure_valid = true);
@@ -176,8 +189,18 @@ public:
     /// Retrieves the render target with specified properties
     [[nodiscard]] ImageView& FindRenderTarget(ImageId image_id, const ImageDesc& desc);
 
-    /// Retrieves the depth target with specified properties
-    [[nodiscard]] ImageView& FindDepthTarget(ImageId image_id, const ImageDesc& desc);
+    /// fix/upload-wait: what the bind about to use a depth target knows about its HTILE: the
+    /// address the draw's clear test reads (Rasterizer: IsMetaCleared) and the clear value.
+    struct DepthBindClear {
+        VAddr htile_address;
+        float clear_depth;
+    };
+
+    /// Retrieves the depth target with specified properties. With bind_clear, a depth image
+    /// whose contents are still to be loaded and whose every slice the HTILE marks as cleared
+    /// is cleared to that value on the GPU instead of loaded from guest memory.
+    [[nodiscard]] ImageView& FindDepthTarget(ImageId image_id, const ImageDesc& desc,
+                                             const DepthBindClear* bind_clear = nullptr);
 
     /// bbport: whether UpdateImage has nothing to do for this image (its fast path).
     [[nodiscard]] bool IsUpToDate(ImageId image_id) const {
@@ -192,7 +215,7 @@ public:
     }
 
     /// Updates image contents if it was modified by CPU.
-    void UpdateImage(ImageId image_id) {
+    void UpdateImage(ImageId image_id, const float* cleared_depth = nullptr) {
         // bbport: a clean image already tracked and touched in this GC period needs nothing.
         // Every texture binding comes here; the mutex (shared with the fault handlers of the
         // guest threads) was ~3% of the GPU thread. Flags are read atomically: an invalidation
@@ -209,12 +232,18 @@ public:
                 return;
             }
         }
-        std::scoped_lock lock{mutex};
+        CacheLock lock{*this};
         Image& image = slot_images[image_id];
         TrackImage(image_id);
         TouchImage(image);
-        RefreshImage(image);
+        RefreshImage(image, cleared_depth);
     }
+
+    /// fix/similar-uploads: UpdateImage for a colour target about to be bound: when its contents
+    /// are still to be loaded and its CMASK (cmask_address, the draw's clear test) marks every
+    /// slice cleared, it is cleared to clear_value on the GPU instead.
+    void UpdateColorTarget(ImageId image_id, const ImageDesc& desc, VAddr cmask_address,
+                           const vk::ClearValue& clear_value);
 
     /// Resolves overlap between existing cache image and pending merged image
     [[nodiscard]] std::tuple<ImageId, int, int> ResolveOverlap(const ImageInfo& info,
@@ -230,7 +259,9 @@ public:
     [[nodiscard]] ImageId ExpandImage(const ImageInfo& info, ImageId image_id);
 
     /// Reuploads image contents.
-    void RefreshImage(Image& image);
+    /// cleared_depth (fix/upload-wait, FindDepthTarget): the image's contents are that depth
+    /// value everywhere (its HTILE marks every slice cleared): cleared on the GPU, not loaded.
+    void RefreshImage(Image& image, const float* cleared_depth = nullptr);
 
     /// Retrieves the sampler that matches the provided S# descriptor.
     /// extra_lod_bias: bbport, added to the S#'s bias (reduced scene rendering).
@@ -377,7 +408,7 @@ public:
         }
         std::scoped_lock lock{meta_mutex};
         auto it = surface_metas.find(address);
-        if (it != surface_metas.end()) {
+        if (it != surface_metas.end() && !it->second.orphan) {
             return it->second.type;
         }
         return std::nullopt;
@@ -414,6 +445,11 @@ public:
         if (it != surface_metas.end()) {
             it.value().clear_mask = u32(-1);
             meta_clears.fetch_add(1, std::memory_order_relaxed);
+            if (it->second.orphan) {
+                // An evicted image's record: the clear is remembered for the image made again
+                // there, but the write is not taken for a metadata clear (see MetaDataInfo).
+                return false;
+            }
             if (HtileLogOn()) {
                 static std::unordered_set<VAddr> seen_matched;
                 if (seen_matched.insert(address).second) {
@@ -468,7 +504,7 @@ public:
             } else {
                 it.value().clear_mask &= ~(1u << slice);
             }
-            return true;
+            return !it->second.orphan;
         }
         return false;
     }
@@ -545,6 +581,9 @@ private:
 
     /// Copies image memory back to CPU.
     void DownloadImageMemory(ImageId image_id, bool sync = false);
+    /// fix/review-vram: write-backs of several GPU-written images with one wait for the GPU (the
+    /// copies recorded, one scheduler.Finish(), then each written to guest memory).
+    void DownloadImagesSync(std::span<const ImageId> image_ids);
 
     /// bbport: BB_TEX_DUMP debug export of an uploaded texture (mip 0) as a DDS file.
     void DumpImage(Image& image);
@@ -587,7 +626,9 @@ private:
     /// Touch the image in the LRU cache.
     void TouchImage(const Image& image);
 
-    void FreeImage(ImageId image_id) {
+    void FreeImage(ImageId image_id,
+                   std::source_location where = std::source_location::current()) {
+        NoteBigFree(image_id, where); // fix/upload-wait diagnosis (BB_HITCH_MS)
         UntrackImage(image_id);
         UnregisterImage(image_id);
         DeleteImage(image_id);
@@ -595,6 +636,15 @@ private:
 
     void GarbageCollectImages();
     void GarbageCollectSamplers();
+
+    /// fix/upload-wait diagnosis (BB_HITCH_MS): images of 16 MiB or more freed, with the caller's line.
+    void NoteBigFree(ImageId image_id, const std::source_location& where);
+
+    /// fix/upload-wait: FreeImage for an image that a new image at the same guest memory replaces
+    /// (ResolveOverlap): its memory is kept for that image (memory_handoff) where it can be.
+    void FreeImageForReplacement(ImageId image_id);
+    /// fix/upload-wait: frees memory_handoff once the GPU is done with it (no image took it).
+    void ReleaseMemoryHandoff();
 
 private:
     const Vulkan::Instance& instance;
@@ -614,6 +664,10 @@ private:
     bool tight_budget = false;                  ///< bbport: card under 8 GB (budget-relative marks)
     std::atomic<u64> pending_free_bytes{0};     ///< bbport: deleted, not yet destroyed
     u64 registered_image_bytes = 0; ///< bbport: guest bytes of registered images (diagnostics)
+    /// fix/upload-wait: memory of a replaced image for the image FindImage makes next at
+    /// memory_handoff_address (released at the end of FindImage when none took it).
+    std::optional<UniqueImage::MemoryHandoff> memory_handoff;
+    VAddr memory_handoff_address = 0;
     u64 gc_evictions = 0, gc_downloads = 0; ///< bbport: pressure report
     std::chrono::steady_clock::time_point gc_report_time{};
     u64 gc_kept = 0, gc_kept_bytes = 0; ///< bbport: old GPU-written tiled images kept by one walk
@@ -622,13 +676,81 @@ private:
     u64 gc_second = 0;
     /// bbport: gc_tick at the start of each 50 ms slot (BB_GC_MIN_AGE_MS: images used within
     /// that time stay under memory pressure).
-    std::array<u64, 128> gc_tick_at_slot{};
+    std::array<u64, 256> gc_tick_at_slot{};
     u64 gc_slot = 0;
+    // feature/low-vram (texture_cache.cpp, "low VRAM" section).
+    /// Keys of images the collector evicted (two generations of up to 4096: the last minutes),
+    /// to count the images made again after their eviction (Vram::recreated).
+    /// fix/review-vram: each key maps to a hash of the image's first guest page at its eviction, so
+    /// a streaming pool slot loaded with another texture (same key) is not counted as made again.
+    std::mutex evicted_keys_mutex;
+    /// fix/upload-wait: what an eviction left: the first page's hash, and (the made-again report)
+    /// the collector's clock then, how long the image had not been used, its bytes.
+    struct EvictedImage {
+        u64 page = 0;
+        u64 evicted_us = 0;
+        u64 idle_us = 0;
+        u64 bytes = 0;
+    };
+    std::unordered_map<u64, EvictedImage> evicted_keys, evicted_keys_old;
+    /// fix/upload-wait diagnosis (BB_HITCH_MS): images made again, by how long after their
+    /// eviction (back) and how long they had been unused when evicted (idle); count and bytes
+    /// per bucket (< 1 s, 1-3 s, 3-10 s, 10-30 s, 30 s or more), reported every 5 s.
+    std::array<u64, 5> made_again_back{}, made_again_back_bytes{}, made_again_idle{},
+        made_again_idle_bytes{};
+    std::chrono::steady_clock::time_point made_again_report{};
+    void ReportMadeAgain();
+    /// fix/cut-thrash: the smart collector's protect window (microseconds of the collector's
+    /// clock), corrected every 5 s from the images made again soon after their eviction.
+    u64 gc_protect_us = 0, gc_protect_updated_us = 0;
+    u64 comeback_soon_bytes = 0; ///< guarded by evicted_keys_mutex
+    u64 gc_holes = 0; ///< fix/cut-thrash: free space inside VMA's blocks at the last collection
+    static u64 ProtectBaseUs();
+    void UpdateProtectWindow();
+    u64 gc_budget_now = 0; ///< the driver's budget at the last collection (0: not known)
+    /// BB_GC_LOAD_CLEAN: guest memory moved (mapped + unmapped) at the last sample, the next
+    /// sample, and until when a level or area load counts as going on.
+    u64 load_moved_seen = 0;
+    std::chrono::steady_clock::time_point load_next_sample{}, load_until{};
+    /// BB_GC_SMART: a walk found nothing to evict; the next one waits until then.
+    std::chrono::steady_clock::time_point gc_smart_quiet_until{};
+    /// Evicts by the smart rules (BB_GC_SMART) above the pressure mark; false: not its case.
+    bool GarbageCollectSmart(bool urgent_pass);
+    /// BB_GC_LOAD_CLEAN: while a level or area loads, images unused for a while go down to a mark.
+    void GarbageCollectAtLoad();
+    /// The evictions' bookkeeping (counters, keys) and the eviction itself (with a write-back).
+    void EvictImage(ImageId image_id, bool download);
+    bool NoteRecreated(const ImageInfo& info);
+    /// The "VRAM:" line (every 5 s while textures move, else every 30 s) and the priorities.
+    void ReportVram();
+    /// BB_VRAM_PRIORITY: render targets high, textures unused for a while low (dedicated memory).
+    void UpdateMemoryPriorities();
+    void SetImagePriority(Image& image, float priority, bool count = true);
+    /// The "memory pressure" line (at most every 5 s), for both rule sets.
+    void ReportPressure(bool pressured);
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
     u64 critical_gc_memory = 0;
-    /// bbport: the marks computed at startup (cards of 8 GB and up lift them from the live budget).
-    u64 base_trigger_gc_memory = 0, base_pressure_gc_memory = 0, base_critical_gc_memory = 0;
+    /// fix/review-vram: the marks the constructor set (each pass starts from them, then caps them
+    /// at the live budget, so a budget that shrank for a while does not lower them for good).
+    u64 static_trigger_gc_memory = 0, static_pressure_gc_memory = 0, static_critical_gc_memory = 0;
+    /// fix/review-vram: the collector's clock (microseconds): it advances by the time between two
+    /// collections, at most 100 ms each, so a hitch (no submissions for seconds) does not age every
+    /// image at once. Ages in seconds and 50 ms slots (gc_tick_at_second, gc_tick_at_slot) use it.
+    u64 gc_clock_us = 0;
+    std::chrono::steady_clock::time_point gc_clock_last{};
+    /// Bytes an image counts for in total_used_memory: its Vulkan memory where the usage comes from
+    /// the driver, its guest size otherwise.
+    u64 UsageBytes(const Image& image) const;
+    /// fix/review-vram (Vram::reclaimer): FindImage's emergency eviction for an image allocation
+    /// that failed even over the budget. Images in the request's guest range stay (FindImage and
+    /// the overlap code below it hold them).
+    struct AllocationReclaimer final : Vulkan::Vram::Reclaimer {
+        TextureCache* cache = nullptr;
+        VAddr protect_begin = 0, protect_end = 0;
+        u64 Reclaim(u64 bytes) override;
+    };
+    u64 ReclaimForAllocation(u64 bytes, VAddr protect_begin, VAddr protect_end);
     u64 total_used_samplers = 0;
     u64 trigger_gc_samplers = 0;
     u64 pressure_gc_samplers = 0;
@@ -639,6 +761,46 @@ private:
     const bool readback_linear_images;
     PageTable page_table;
     std::mutex mutex;
+    /// fix/mip-evict: how often this thread holds `mutex` (a restore from inside a Runtime image
+    /// operation runs with it held or not; it takes it only when not).
+    static thread_local u32 lock_depth;
+    struct CacheLock {
+        explicit CacheLock(TextureCache& owner) : cache{owner} {
+            cache.mutex.lock();
+            ++lock_depth;
+        }
+        ~CacheLock() {
+            --lock_depth;
+            cache.mutex.unlock();
+        }
+        CacheLock(const CacheLock&) = delete;
+        CacheLock& operator=(const CacheLock&) = delete;
+        TextureCache& cache;
+    };
+    // ---- fix/mip-evict (texture_cache.cpp, "partial eviction" section) ----
+    enum class MipRestoreWhy : u8 { Background, Dirty, Native, Operation };
+    /// The image can lose its top levels (sampled-only, CPU-uploaded, colour 2D, big enough).
+    bool CanShrink(const Image& image) const;
+    /// Drops the top levels of an image the collector picked (GPU copy of the rest into a smaller
+    /// image; the old one goes once the GPU is past it). False: not done (evict it instead).
+    bool ShrinkImage(ImageId image_id);
+    /// Puts a low image on a new backing with all levels and marks it CPU-dirty (the next refresh
+    /// uploads them from guest memory). The low backing goes once the GPU is past it.
+    void SwitchToFullMips(Image& image);
+    /// SwitchToFullMips and the upload, now (takes `mutex` unless this thread holds it).
+    void RestoreFullMipsNow(ImageId image_id, MipRestoreWhy why);
+    static void FullMipsHook(void* cache, Image* image);
+    /// A retired backing: its Vulkan image and views go once the GPU is past the current work.
+    void RetireBacking(Image& image, Image::BackingImage& retired);
+    /// Every collection: low images bound lately get their levels back while there is room, at
+    /// most BB_MIP_RESTORE_MBPS of uploads a second.
+    void RestoreWantedMips();
+    void ReportMipEvict();
+    std::vector<std::pair<ImageId, u64>> low_images; ///< (id, image_uid), guarded by `mutex`
+    u64 mip_restore_tokens = 0, mip_restore_clock_us = 0;
+    std::array<u64, 4> mip_restores{}, mip_restore_bytes{};
+    u64 mip_shrinks = 0, mip_shrink_freed = 0, mip_shrink_fails = 0, mip_low_evicted = 0;
+    std::chrono::steady_clock::time_point mip_report{};
     // bbport: FindImage results for unchanged image registrations (guarded by `mutex`).
     struct FindImageCacheEntry {
         VAddr address = 0;
@@ -692,6 +854,7 @@ private:
         std::vector<u8> data;
         VAddr address;
         u32 guest_size;
+        bool ahead = false; ///< a stick frame painted ahead from a blank texture (no guest texture yet: hash = canonical)
     };
     std::deque<KeyIconJob> key_icon_jobs;
     std::vector<std::pair<VAddr, u32>> key_icon_landed;
@@ -725,6 +888,12 @@ private:
         /// bbport: the depth image that last bound this HTILE surface; only it erases the record
         /// when deleted (an older image over the same memory doesn't).
         ImageId owner{};
+        /// fix/4gall-review: kept for an evicted image (DeleteImage) so the image made again there
+        /// loads its contents; no image owns the address meanwhile, so IsMeta does not answer
+        /// for it and ClearMeta/TouchMeta update the clear mask but report no metadata surface
+        /// (an ordinary buffer written there was skipped as a metadata clear). The next
+        /// registration of the address clears the flag; UnmapMemory erases orphans in its range.
+        bool orphan = false;
     };
     tsl::robin_map<VAddr, MetaDataInfo> surface_metas;
     RetiredHtiles retired_htiles;
@@ -737,9 +906,16 @@ private:
     std::atomic<u64> meta_clears{0}; ///< see MetaClears ///< a deletion since the last rebuild (NoteMeta)
     /// bbport: most layers, and most bytes, a request for a depth array at an address asked for
     /// (PadDepthLayers).
+    /// fix/arena-limit: a depth array shape at the address and its true layer count (its HTILE).
+    struct DepthArrayShape {
+        u32 width, height;
+        vk::Format format;
+        u32 layers;
+    };
     struct DepthArraySeen {
         u32 layers = 0;
         u64 bytes = 0;
+        boost::container::small_vector<DepthArrayShape, 4> shapes;
     };
     tsl::robin_map<VAddr, DepthArraySeen> depth_array_layers;
     void PadDepthLayers(ImageInfo& info, const ImageInfo& requested);

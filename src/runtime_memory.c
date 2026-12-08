@@ -690,9 +690,9 @@ static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t size,
     /* Claimed before the commit: host_commit may drop the lock while the page file grows. */
     blocks[slot] = (Block){start, size, type, 1};
     if (host_commit(start, size)) { blocks[slot].used = 0; write_unlock(); return NO_MEMORY; }
-    *out = (int64_t)start;
     ++allocations; live_bytes += size;
     write_unlock();
+    *out = (int64_t)start; /* guest memory: after unlocking (a GPU-tracked page faults; see the lock above) */
     printf("Runtime: direct allocation offset=0x%" PRIx64 ", size=%" PRIu64 " bytes, type=%d\n", start, size, type);
     return 0;
 }
@@ -895,14 +895,16 @@ static ABI int32_t release_flexible(void *address, uint64_t size) { return direc
 static ABI int32_t reserve_range(void **inout, uint64_t size, int flags, uint64_t alignment) {
     if (!alignment) alignment=PAGE;
     if (!inout || !size || size%PAGE || !valid_alignment(alignment)) return INVALID;
+    /* The guest's address in and out around the lock (as direct_map). */
+    void *where=*inout;
+    if (memory_log()) printf("Memory: reserve want=%p size=0x%" PRIx64 " flags=0x%x align=0x%" PRIx64 "\n",where,size,flags,alignment);
     write_lock();
-    if ((flags & MAP_FIXED_FLAG) && overlaps((uintptr_t)*inout,(uintptr_t)*inout+size,0)) {
+    if ((flags & MAP_FIXED_FLAG) && overlaps((uintptr_t)where,(uintptr_t)where+size,0)) {
         write_unlock(); return NO_MEMORY;
     }
-    if (memory_log()) printf("Memory: reserve want=%p size=0x%" PRIx64 " flags=0x%x align=0x%" PRIx64 "\n",*inout,size,flags,alignment);
-    int32_t result=place(inout,size,0,flags,alignment,KIND_RESERVED,0,0);
+    int32_t result=place(&where,size,0,flags,alignment,KIND_RESERVED,0,0);
     write_unlock();
-    if (!result) printf("Runtime: reserved virtual range %p, size=%" PRIu64 "\n", *inout, size);
+    if (!result) { *inout=where; printf("Runtime: reserved virtual range %p, size=%" PRIu64 "\n", where, size); }
     return result;
 }
 static int32_t protect_locked(uintptr_t start, uint64_t size, int prot, int type) {
@@ -977,11 +979,15 @@ static ABI int32_t direct_memory_type(uint64_t phys, int *type, void **start, vo
 }
 static ABI int32_t batch_map2(BatchEntry *entries, int count, int *processed, int flags) {
     if (!entries || count<0) return INVALID;
+    /* The entries are guest memory: read before the lock, their results written after it (as direct_map). */
+    BatchEntry *copy=count ? malloc((size_t)count*sizeof(*copy)) : NULL;
+    if (count && !copy) return NO_MEMORY;
+    if (count) memcpy(copy,entries,(size_t)count*sizeof(*copy));
     int32_t result=0; int done=0;
     const int per_entry=unmap_v2();
     if (!per_entry) write_lock();
     for (; done<count; ++done) {
-        BatchEntry *e=&entries[done];
+        BatchEntry *e=&copy[done];
         const uintptr_t first=(uintptr_t)e->start, last=first+align_up(e->length,PAGE);
         int announced=0;
         if (per_entry) {
@@ -1007,10 +1013,12 @@ static ABI int32_t batch_map2(BatchEntry *entries, int count, int *processed, in
         }
         if (result && announced) reannounce_locked(first,last);
         if (per_entry) write_unlock();
-        if (!result) e->start=where; /* after unlocking in the default mode */
+        if (!result) e->start=where;
         if (result) break;
     }
     if (!per_entry) write_unlock();
+    for (int i=0;i<done;++i) entries[i].start=copy[i].start;
+    free(copy);
     flush_hooks();
     if (processed) *processed=done;
     return result;
@@ -1146,6 +1154,10 @@ void runtime_near_image_reserve(const unsigned char *image, uint64_t size) {
     (void)image; (void)size;
 #endif
 }
+/* The hooks' thunk pool holds `address` (for the reports: probe.c describe_address). */
+int runtime_near_image_owns(uintptr_t address) {
+    return near_pool && address-(uintptr_t)near_pool<NEAR_POOL_SIZE;
+}
 void *runtime_near_image_alloc(size_t size) {
     size=size ? (size+4095)&~(size_t)4095 : 4096;   /* whole pages: a hook may change its page's protection */
     size_t used=__atomic_load_n(&near_pool_used,__ATOMIC_RELAXED);
@@ -1236,6 +1248,20 @@ int runtime_memory_read_backing(uintptr_t address, void *out, uint64_t size) {
     read_unlock();
     return ok;
 }
+/* Every guest-visible byte of a small write stored once (God of War III port 6f5aa50, DarkIzuku, GPL-2.0): a small
+ * memcpy may use two overlapping stores (4-7 bytes as two 4-byte stores); a thread writing a GPU fence label that is
+ * preempted between them stored part of the label again after the guest had seen it and freed the block that held it
+ * (guest heap corruption). Up to 64 bytes go as aligned single stores; larger copies stay memcpy. */
+static void store_once(unsigned char *dst, const unsigned char *src, uint64_t n) {
+    if (n>64) { memcpy(dst,src,n); return; }
+    while (n) {
+        const uintptr_t at=(uintptr_t)dst;
+        if (n>=8 && !(at&7)) { uint64_t v; memcpy(&v,src,8); __atomic_store_n((uint64_t *)dst,v,__ATOMIC_RELEASE); dst+=8; src+=8; n-=8; }
+        else if (n>=4 && !(at&3)) { uint32_t v; memcpy(&v,src,4); __atomic_store_n((uint32_t *)dst,v,__ATOMIC_RELEASE); dst+=4; src+=4; n-=4; }
+        else if (n>=2 && !(at&1)) { uint16_t v; memcpy(&v,src,2); __atomic_store_n((uint16_t *)dst,v,__ATOMIC_RELEASE); dst+=2; src+=2; n-=2; }
+        else { __atomic_store_n(dst,*src,__ATOMIC_RELEASE); ++dst; ++src; --n; }
+    }
+}
 int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t size) {
     read_lock();
     int ok=1;
@@ -1243,7 +1269,7 @@ int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t s
         size_t i=vma_index(at);
         if (i==vma_count || vmas[i].start>at || vmas[i].kind==KIND_RESERVED) { ok=0; break; }
         uint64_t n=(vmas[i].end<end ? vmas[i].end : end)-at;
-        memcpy(backing_base+vmas[i].phys+(at-vmas[i].start),(const unsigned char *)data+(at-address),n);
+        store_once(backing_base+vmas[i].phys+(at-vmas[i].start),(const unsigned char *)data+(at-address),n);
         at+=n;
     }
     read_unlock();

@@ -11,6 +11,9 @@
 #include <cpuid.h>
 #include "runtime.h"
 #include "gpu/bbgpu.h"
+#include "runtime_cheats.h"
+#include "gpu/shim/bbport_upscaler_order.h"
+#include "gpu/shim/bbport_sizes.h"
 /* BB_TIME_SCALE: rdtsc instructions of the game patched to ud2 (patch_rdtsc). */
 static int is_patched_rdtsc(uintptr_t rip);
 uint64_t runtime_guest_tsc(void);
@@ -27,6 +30,8 @@ uint64_t runtime_guest_tsc(void);
 #ifdef _WIN32
 #include <windows.h>
 #include <tlhelp32.h>
+#include <io.h>
+#include <fcntl.h>
 #else
 #include <sys/mman.h>
 #include <malloc.h>
@@ -57,7 +62,15 @@ static IsaTable *isa_table;
 static unsigned isa_sets;
 int vulkan_smoke(void);
 
-static void fail(const char *message) { fprintf(stderr, "ERROR: %s\n", message); exit(1); }
+/* The boot file (run.py's out/<game>/boot-linked.bin) while it is read: a fault in it says how to get a new one. */
+static const char *boot_file_reading;
+static void fail(const char *message) {
+    fprintf(stderr, "ERROR: %s\n", message);
+    if (boot_file_reading)
+        fprintf(stderr, "The prepared boot file %s is damaged or was made by another version of the port: delete "
+                "the folder it is in (the next start prepares it again).\n", boot_file_reading);
+    exit(1);
+}
 static uint64_t read64(FILE *f) {
     unsigned char b[8];
     if (fread(b, 1, 8, f) != 8) fail("truncated boot file");
@@ -155,11 +168,17 @@ static ABI __attribute__((noreturn)) void unresolved(uint32_t id, uintptr_t argu
 void runtime_quit(int code) {
     static volatile long quitting;
     fflush(NULL);
-    if (!__atomic_exchange_n(&quitting,1,__ATOMIC_ACQ_REL) && gpu_enabled) bbgpu_prepare_exit();
+    /* (the first quit: a save being written finishes first, runtime_savedata.c; then bbgpu_prepare_exit freezes the
+     * game while the shader files are saved) */
+    if (!__atomic_exchange_n(&quitting,1,__ATOMIC_ACQ_REL)) {
+        runtime_savedata_finish_for_exit();
+        if (gpu_enabled) bbgpu_prepare_exit();
+    }
     /* even presents: no present left behind a host-released GPU wait (else a zombie process) */
     if (gpu_enabled) bbgpu_release_presents();
     fflush(NULL);
 #ifdef _WIN32
+    runtime_output_flush();
     TerminateProcess(GetCurrentProcess(),(UINT)code);
 #endif
     _exit(code);
@@ -228,13 +247,25 @@ static unsigned check_cpu(char *names_out, size_t names_size) {
     const int forced=getenv("BB_FORCE_LEGACY_CPU") && strcmp(getenv("BB_FORCE_LEGACY_CPU"),"0");
     return cpu_missing_rewritable(forced ? none : cpu_feature_words(),names_out,names_size);
 }
+static uint64_t guest_image_size;   /* the loaded segments' end (install_game_callbacks) */
 #ifdef _WIN32
 static void describe_address(char *out, size_t size, uintptr_t address) {
     HMODULE module=NULL;
     char name[MAX_PATH]="?";
-    if (image && address-(uintptr_t)image<0x20000000) { snprintf(out,size,"guest offset 0x%" PRIxPTR,address-(uintptr_t)image); return; }
+    /* The port's own code near the image first (the red-zone thunks 64 MiB above it, the hooks' thunk pool 32 MiB
+     * above it, the ISA stubs right after it): inside the 512 MiB window below, but not the game's code (review
+     * 2026-11-27 B3: a fault in a thunk was named as a guest offset that holds no code). */
     uint64_t site;
     if (red_zone_site(address,&site)) { snprintf(out,size,"red-zone thunk for guest offset %#" PRIx64,site); return; }
+    if (runtime_near_image_owns(address)) {
+        snprintf(out,size,"port thunk (hooks' pool) near the image, image+0x%" PRIxPTR,address-(uintptr_t)image); return;
+    }
+    if (image && guest_image_size && address-(uintptr_t)image<guest_image_size) {
+        snprintf(out,size,"guest offset 0x%" PRIxPTR,address-(uintptr_t)image); return;
+    }
+    if (image && address-(uintptr_t)image<0x20000000) {
+        snprintf(out,size,"port code past the guest image, image+0x%" PRIxPTR,address-(uintptr_t)image); return;
+    }
     if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,(LPCSTR)address,&module) && module) {
         GetModuleFileNameA(module,name,sizeof(name));
         const char *base=strrchr(name,'\\');
@@ -365,7 +396,9 @@ static DWORD WINAPI crash_dump_thread(void *unused) {
     HANDLE file=CreateFileA(crash_dump_path,GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
     if (file==INVALID_HANDLE_VALUE) return 1;
     /* MiniDumpWithIndirectlyReferencedMemory | WithUnloadedModules | WithProcessThreadData | WithThreadInfo */
-    const BOOL ok=crash_dump_write(GetCurrentProcess(),GetCurrentProcessId(),file,0x40|0x20|0x100|0x1000,&crash_exception,NULL,NULL);
+    /* (no exception for a dump without a fault: the graphics card lost, runtime_crash_dump_now) */
+    const BOOL ok=crash_dump_write(GetCurrentProcess(),GetCurrentProcessId(),file,0x40|0x20|0x100|0x1000,
+                                   crash_exception.pointers ? (const void *)&crash_exception : NULL,NULL,NULL);
     CloseHandle(file);
     return ok ? 0 : 2;
 }
@@ -377,6 +410,11 @@ static void write_crash_dump(EXCEPTION_POINTERS *info) {
     if (helper && WaitForSingleObject(helper,15000)==WAIT_OBJECT_0) GetExitCodeThread(helper,&code);
     if (code==0) fprintf(stderr,"Crash dump: %s\n",crash_dump_path);
     else fprintf(stderr,"Crash dump: not written (%s)\n",code==1 ? "cannot create the file" : code==2 ? "dbghelp failed" : "timed out");
+}
+/* The same dump without a fault: the GPU library's device-lost report (vk_semaphore.cpp DeviceLost) calls it
+ * before the game ends, so every thread's stack at the loss is in user/crash.dmp (the report zip takes it). */
+void runtime_crash_dump_now(void) {
+    write_crash_dump(NULL);
 }
 static int fatal_reported;
 static LONG fatal_exception(EXCEPTION_POINTERS *info) {
@@ -391,12 +429,14 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
     if (fiber) snprintf(thread,sizeof(thread),"thread %lu '%s', fiber '%s'",GetCurrentThreadId(),guest ? guest : "?",fiber);
     else if (guest) snprintf(thread,sizeof(thread),"thread %lu '%s'",GetCurrentThreadId(),guest);
     else snprintf(thread,sizeof(thread),"thread %lu, host",GetCurrentThreadId());
+    char game_frame[96]; /* the last game frame started, submitted and presented (loads only) */
+    bbgpu_game_frame_text(game_frame,sizeof(game_frame),1);
     if (record->ExceptionCode==EXCEPTION_ACCESS_VIOLATION && record->NumberParameters>=2)
-        fprintf(stderr,"Fault: %s access to %p at %s (%s)\n",
+        fprintf(stderr,"Fault: %s access to %p at %s (%s; %s)\n",
                 record->ExceptionInformation[0]==1 ? "write" : record->ExceptionInformation[0]==8 ? "execute" : "read",
-                (void *)record->ExceptionInformation[1],where,thread);
+                (void *)record->ExceptionInformation[1],where,thread,game_frame);
     else
-        fprintf(stderr,"Fault: exception 0x%08lx at %s (%s)\n",record->ExceptionCode,where,thread);
+        fprintf(stderr,"Fault: exception 0x%08lx at %s (%s; %s)\n",record->ExceptionCode,where,thread,game_frame);
     fprintf(stderr,"  rax=%016llx rbx=%016llx rcx=%016llx rdx=%016llx\n  rsi=%016llx rdi=%016llx rbp=%016llx rsp=%016llx\n"
             "  r8=%016llx  r9=%016llx  r10=%016llx r11=%016llx\n  r12=%016llx r13=%016llx r14=%016llx r15=%016llx\n",
             c->Rax,c->Rbx,c->Rcx,c->Rdx,c->Rsi,c->Rdi,c->Rbp,c->Rsp,
@@ -481,6 +521,7 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
     write_crash_dump(info);
     fflush(NULL);
     if (gpu_enabled) bbgpu_release_presents(); /* even presents: else a zombie process */
+    runtime_output_flush();
     TerminateProcess(GetCurrentProcess(),3);
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -615,6 +656,37 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 static LONG WINAPI unhandled_fault(EXCEPTION_POINTERS *info) { return fatal_exception(info); }
+/* abort() (an uncaught C++ exception, a failed library check), the C runtime's invalid-parameter check and a pure virtual
+ * call end the process with 0xC0000409 and no message any handler sees: the same report as a crash first (registers,
+ * host call stack, crash.dmp), then exit 22. (After the DriveClub port f82ae29, OverkillLabs3, GPL-2.0.) */
+static void report_runtime_check(const char *why) {
+    CONTEXT context;
+    EXCEPTION_RECORD record;
+    EXCEPTION_POINTERS pointers;
+    memset(&context,0,sizeof context);
+    memset(&record,0,sizeof record);
+    RtlCaptureContext(&context);
+    record.ExceptionCode=0xC0000409;
+    record.ExceptionAddress=(PVOID)(uintptr_t)context.Rip;
+    pointers.ExceptionRecord=&record;
+    pointers.ContextRecord=&context;
+    fprintf(stderr,"Fatal: %s\n",why);
+    fatal_exception(&pointers);
+    fflush(NULL);
+    _exit(22);
+}
+static void on_abort_signal(int sig) {
+    (void)sig;
+    report_runtime_check("abort() was called (a failed check in the runtime or a library, or an uncaught C++ exception)");
+}
+static void on_invalid_parameter(const wchar_t *expression, const wchar_t *function, const wchar_t *file,
+                                 unsigned line, uintptr_t reserved) {
+    (void)expression; (void)function; (void)file; (void)line; (void)reserved;
+    report_runtime_check("the C runtime stopped on an invalid parameter");
+}
+static void on_pure_call(void) {
+    report_runtime_check("a pure virtual function was called");
+}
 /* Guest code reads its TCB with `mov rax, gs:[0]` (link_*.py rewrote fs:[0]); on Windows
  * the displacement becomes the TEB TLS slot that holds the guest TCB (runtime_thread.c). */
 uint32_t runtime_thread_tcb_offset(void);
@@ -730,11 +802,15 @@ static int sfo_value(const char *path, const char *key, char *text, size_t text_
     if (n<20 || memcmp(data,"\0PSF",4)) return 0;
     uint32_t keys, values, count;
     memcpy(&keys,data+8,4); memcpy(&values,data+12,4); memcpy(&count,data+16,4);
-    for (uint32_t i=0;i<count && 20+i*16+16<=n;++i) {
+    size_t key_size=strlen(key)+1;
+    for (uint32_t i=0;i<count && 20+(uint64_t)i*16+16<=n;++i) {
         const unsigned char *e=data+20+i*16;
         uint16_t key_offset, format; uint32_t length, offset;
         memcpy(&key_offset,e,2); memcpy(&format,e+2,2); memcpy(&length,e+4,4); memcpy(&offset,e+12,4);
-        if (keys+key_offset>=n || values+offset+length>n || strcmp((const char *)data+keys+key_offset,key)) continue;
+        /* (64-bit sums: an edited file's offsets must not wrap round into a read outside the data; the key compared
+         * only within it, with its end) */
+        uint64_t at=(uint64_t)keys+key_offset;
+        if (at+key_size>n || (uint64_t)values+offset+length>n || memcmp(data+at,key,key_size)) continue;
         if (format==0x0404 && number && length>=4) { memcpy(number,data+values+offset,4); return 1; }
         if (text && text_size) {
             size_t copy=length<text_size-1 ? length : text_size-1;
@@ -801,36 +877,6 @@ static int image_ready;
 int runtime_image_ready(void) { return __atomic_load_n(&image_ready, __ATOMIC_ACQUIRE); }
 uintptr_t runtime_image_base(void) { return (uintptr_t)image; }
 size_t runtime_image_size(void) { return (size_t)guest_image_size; }
-#ifdef _WIN32
-/* BB_KEEP_BYTES=offset=value,... (cheats.py, from BB_CHEATS and BB_UNLOCK_REWARDS): guest image bytes kept at a
- * value (hex offsets), written every 100 ms: Naughty Dog's debug-menu switches ("No Reload", "One Hit Kills",
- * "Give all Store Items", "Give All Movies") live in memory the games create and may reset; their menu is
- * unreachable, so the runtime holds them. Offsets past the image are ignored. */
-static DWORD WINAPI keep_bytes_thread(void *argument) {
-    struct { uint64_t offset; unsigned char value; } keep[16];
-    int count=0;
-    for (const char *p=argument; p && *p && count<16; ) {
-        char *end; uint64_t offset=strtoull(p,&end,16);
-        if (*end!='=') break;
-        unsigned long value=strtoul(end+1,&end,0);
-        if (offset<guest_image_size) {
-            keep[count].offset=offset;
-            keep[count].value=(unsigned char)value;
-            ++count;
-        }
-        p=*end==',' ? end+1 : NULL;
-    }
-    printf("Debug switches kept set (cheats, unlock all rewards): %d\n", count);
-    for (;;) {
-        for (int i=0; i<count; ++i) {
-            volatile unsigned char *at=image+keep[i].offset;
-            if (*at!=keep[i].value) *at=keep[i].value;
-        }
-        Sleep(100);
-    }
-    return 0;
-}
-#endif
 /* A pointer argument into the image (or guest memory the tracker knows) shown as text. */
 static void print_hook_string(const char *name, uint64_t value) {
     const unsigned char *p=(const unsigned char *)(uintptr_t)value;
@@ -1015,10 +1061,24 @@ static size_t find_pattern(Segment *segments, uint64_t ns, const char *pattern, 
 _Thread_local volatile uint64_t guest_callback_rsp;
 static void __attribute__((ms_abi)) set_guest_callback_rsp(uint64_t rsp) { guest_callback_rsp=rsp; }
 volatile int runtime_u3_game;           /* 1 once a U3 callback was installed: the U3 menus mark their selected row differently */
+/* A thunk inside a guest function that calls host code keeps all of ymm0-15 whole: under the Microsoft x64
+ * convention xmm6-15 keep only their low halves across a call and every upper half is free to change (a vzeroupper
+ * in host code clears them all), while the guest may hold 256-bit values in any of them there (review 2026-11-27
+ * guest_patches A2; the game's job worker loop moves ymm data). vmovdqu [rsp+base+32x], ymmx (store) or back
+ * (load); 16 x 9 bytes. AVX is required at start (cpu_check.c). */
+static size_t emit_ymm_spill(unsigned char *t, uint32_t base, int store) {
+    size_t k=0;
+    for (int x=0;x<16;++x) {
+        const uint32_t disp=base+32u*(uint32_t)x;
+        t[k++]=0xc5; t[k++]=x<8 ? 0xfe : 0x7e; t[k++]=store ? 0x7f : 0x6f; t[k++]=(unsigned char)(0x84|(x&7)<<3); t[k++]=0x24;
+        memcpy(t+k,&disp,4); k+=4;
+    }
+    return k;
+}
 /* A thunk that calls `callback` (Microsoft x64: rdi, rsi, the image base, r14) with the guest's
  * registers and flags kept, runs the `moved` bytes of position-independent instructions from `f`
  * and jumps back; `f` jumps to it. 0 without thunk memory. */
-#define CALLBACK_THUNK_BYTES 16384 /* ~170 bytes per thunk (saves, red-zone step, xmm spills): about 90 hooks */
+#define CALLBACK_THUNK_BYTES 32768 /* ~310 bytes per thunk (saves, red-zone step, ymm spills): about 100 hooks */
 static unsigned char *callback_thunks;
 static size_t callback_thunks_used;
 /* `resume` (or NULL: f + moved): where the thunk jumps back to. */
@@ -1027,7 +1087,7 @@ static int callback_thunk_to(unsigned char *f, size_t moved, const void *callbac
         printf("Callbacks: no thunk memory\n");
         return 0;
     }
-    if (callback_thunks_used+256>CALLBACK_THUNK_BYTES) {
+    if (callback_thunks_used+512>CALLBACK_THUNK_BYTES) {
         printf("Callbacks: thunk memory full\n");
         return 0;
     }
@@ -1035,19 +1095,15 @@ static int callback_thunk_to(unsigned char *f, size_t moved, const void *callbac
     size_t k=0;
     /* lea rsp, [rsp-0x80] (a hook inside a leaf function must not touch the 128 bytes below rsp
      * it keeps locals in; after drakolordx7, upstream PR #396); pushfq; push rax rcx rdx r8-r11 rbx;
-     * mov rbx, rsp; and rsp, -16; sub rsp, 0xb0; mov [rsp+0x20], rbx (works at a function's start
+     * mov rbx, rsp; and rsp, -16; sub rsp, 0x230; mov [rsp+0x20], rbx (works at a function's start
      * and inside it). The callback's 5th argument is rbx: the saved registers rbx r11 r10 r9 r8
      * rdx rcx rax rflags (Umar-Qayyum-dev's raw mouse), then the 128-byte red-zone step, then (at
-     * a function's start) the return address: regs[9 + 16]. */
+     * a function's start) the return address: regs[9 + 16]. ymm0-15 whole at +0x30 (emit_ymm_spill). */
     static const unsigned char save[]={0x48,0x8d,0x64,0x24,0x80,0x9c,0x50,0x51,0x52,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53,0x53,
-                                       0x48,0x89,0xe3,0x48,0x83,0xe4,0xf0,0x48,0x81,0xec,0xb0,0x00,0x00,0x00,
+                                       0x48,0x89,0xe3,0x48,0x83,0xe4,0xf0,0x48,0x81,0xec,0x30,0x02,0x00,0x00,
                                        0x48,0x89,0x5c,0x24,0x20};
     memcpy(t+k,save,sizeof(save)); k+=sizeof(save);
-    for (int x=0;x<8;++x) {                                     /* movdqu [rsp+0x30+16x], xmmx */
-        const uint32_t disp=0x30u+16u*(uint32_t)x;
-        t[k++]=0xf3; t[k++]=0x0f; t[k++]=0x7f; t[k++]=(unsigned char)(0x84|x<<3); t[k++]=0x24;
-        memcpy(t+k,&disp,4); k+=4;
-    }
+    k+=emit_ymm_spill(t+k,0x30,1);
     t[k++]=0x48; t[k++]=0x89; t[k++]=0xf9;                      /* mov rcx, rdi */
     t[k++]=0x48; t[k++]=0x89; t[k++]=0xf2;                      /* mov rdx, rsi */
     const uintptr_t base=(uintptr_t)image, host=(uintptr_t)callback;
@@ -1055,11 +1111,7 @@ static int callback_thunk_to(unsigned char *f, size_t moved, const void *callbac
     t[k++]=0x4d; t[k++]=0x89; t[k++]=0xf1;                      /* mov r9, r14 */
     t[k++]=0x48; t[k++]=0xb8; memcpy(t+k,&host,8); k+=8;        /* movabs rax, callback */
     t[k++]=0xff; t[k++]=0xd0;                                   /* call rax */
-    for (int x=0;x<8;++x) {                                     /* movdqu xmmx, [rsp+0x30+16x] */
-        const uint32_t disp=0x30u+16u*(uint32_t)x;
-        t[k++]=0xf3; t[k++]=0x0f; t[k++]=0x6f; t[k++]=(unsigned char)(0x84|x<<3); t[k++]=0x24;
-        memcpy(t+k,&disp,4); k+=4;
-    }
+    k+=emit_ymm_spill(t+k,0x30,0);
     /* mov rsp, rbx; pop rbx r11-r8 rdx rcx rax; popfq; lea rsp, [rsp+0x80] */
     static const unsigned char restore[]={0x48,0x89,0xdc,0x5b,0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,
                                           0x5a,0x59,0x58,0x9d,0x48,0x8d,0xa4,0x24,0x80,0x00,0x00,0x00};
@@ -1073,11 +1125,11 @@ static int callback_thunk_to(unsigned char *f, size_t moved, const void *callbac
     callback_thunks_used+=(k+15)&~(size_t)15;
     return 1;
 }
-/* The guest's xmm0-7 as the thunk saved them (and restores them after the callback): a callback may change them.
- * `regs` is the callback's 5th argument (the thunk's rsp after its pushes); the thunk aligned it down to 16, took
- * 0xb0 off and stored xmm x at +0x30 + 16 x. */
+/* The guest's xmm0-15 (the low halves of its ymm registers) as the thunk saved them (and restores them after the
+ * callback): a callback may change them. `regs` is the callback's 5th argument (the thunk's rsp after its pushes);
+ * the thunk aligned it down to 16, took 0x230 off and stored ymm x at +0x30 + 32 x. */
 float *runtime_callback_xmm(const uint64_t *regs, int x) {
-    return (float *)(((uintptr_t)regs & ~(uintptr_t)15) - 0xb0 + 0x30 + 16u * (unsigned)x);
+    return (float *)(((uintptr_t)regs & ~(uintptr_t)15) - 0x230 + 0x30 + 32u * (unsigned)x);
 }
 static int callback_thunk(unsigned char *f, size_t moved, const void *callback) {
     return callback_thunk_to(f,moved,callback,NULL);
@@ -1089,10 +1141,6 @@ static void install_game_callbacks(Segment *segments, uint64_t ns, uint64_t imag
     size_t used=0;
     /* Sized from the table, so no entry is dropped for room (a fixed 32 used to cut the table's end
      * without a word, and 8 KiB of thunks about 25 hooks). */
-    const size_t thunk_bytes=(count ? count : 1)*320;
-    uint8_t installed[count ? count : 1];
-    uint64_t hook_offsets[count ? count : 1], hook_ends[count ? count : 1]; size_t hooks_done=0;
-    memset(installed,0,sizeof(installed));
     guest_image_size=image_size;
     /* A/B tests: BB_CALLBACKS=0 installs none, BB_CALLBACKS_SKIP=<text> none whose name contains the text */
     const char *off=getenv("BB_CALLBACKS"), *skip=getenv("BB_CALLBACKS_SKIP");
@@ -1119,12 +1167,29 @@ static void install_game_callbacks(Segment *segments, uint64_t ns, uint64_t imag
     size_t scene_count=0;
     runtime_scenesize_prepare(image,image_size);
     const RuntimeGuestCallback *scene=runtime_scenesize_callbacks(&scene_count);
+    /* The sun shadow cascades (runtime_sunshadow.c, BB_SUN_SHADOW_CASCADES=four|tight, BB_SUN_SHADOW_LOG=1): the fit's start. */
+    size_t sun_count=0;
+    runtime_sunshadow_prepare(image,image_size);
+    const RuntimeGuestCallback *sun=runtime_sunshadow_callbacks(&sun_count);
+    /* U1's visibility bits guard (runtime_u1visguard.c): a bits pointer that is not game memory is read as none. */
+    size_t vis_count=0;
+    const RuntimeGuestCallback *vis=runtime_u1visguard_callbacks(&vis_count);
+    /* Sized for every list (the extra lists follow the table: installed[i] and the hooks go past count). */
+    const size_t total=count+look_count+menu_count+scene_count+sun_count+vis_count;
+    const size_t thunk_bytes=(total ? total : 1)*512;
+    uint8_t installed[total ? total : 1];
+    uint64_t hook_offsets[total ? total : 1], hook_ends[total ? total : 1]; size_t hooks_done=0;
+    memset(installed,0,sizeof(installed));
     /* A patch in two parts (a stub in a dead path, ", stub)", then the jump or call to it, ", jump)" or ", call)",
      * the next entry): the jump goes in only after its stub did. */
     int stub_in=0;
-    for (size_t i=0;i<count+look_count+menu_count+scene_count;++i) {
+    for (size_t i=0;i<count+look_count+menu_count+scene_count+sun_count+vis_count;++i) {
         const RuntimeGuestCallback *c=i<count ? &callbacks[i] : i<count+look_count ? &look[i-count] :
-                                      i<count+look_count+menu_count ? &menu[i-count-look_count] : &scene[i-count-look_count-menu_count];
+                                      i<count+look_count+menu_count ? &menu[i-count-look_count] :
+                                      i<count+look_count+menu_count+scene_count ? &scene[i-count-look_count-menu_count] :
+                                      i<count+look_count+menu_count+scene_count+sun_count ?
+                                          &sun[i-count-look_count-menu_count-scene_count] :
+                                          &vis[i-count-look_count-menu_count-scene_count-sun_count];
         const int is_stub=strstr(c->name,", stub)")!=NULL;
         const int needs_stub=strstr(c->name,", jump)")!=NULL || strstr(c->name,", call)")!=NULL;
         if (is_stub) stub_in=0;
@@ -1202,23 +1267,19 @@ static void install_game_callbacks(Segment *segments, uint64_t ns, uint64_t imag
             printf("Callbacks: no thunk memory near the image: %s and the ones after it not installed\n",c->name);
             return;
         }
-        if (used+320>thunk_bytes) { printf("Callbacks: thunk memory full at %s, the rest not installed\n",c->name); break; }
+        if (used+512>thunk_bytes) { printf("Callbacks: thunk memory full at %s, the rest not installed\n",c->name); break; }
         unsigned char *t=thunks+used, *f=image+offset;
         size_t k=0;
         /* lea rsp, [rsp-0x80] (a hook inside a leaf function must not touch the 128 bytes below rsp that the compiler uses as scratch);
          * pushfq; push rax rcx rdx r8-r11 rbx r12 r13 r15 (the RuntimeGuestRegs block); mov rbx, rsp;
-         * and rsp, -16; sub rsp, 0xb0 (shadow space, the fifth argument, 8 xmm saves): works at a
+         * and rsp, -16; sub rsp, 0x230 (shadow space, the fifth argument, ymm0-15 whole): works at a
          * function's start and inside it */
         static const unsigned char save[]={0x48,0x8d,0x64,0x24,0x80,                 /* lea rsp, [rsp-0x80]: the red zone of a leaf function */
                                            0x9c,0x50,0x51,0x52,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53,0x53,
                                            0x41,0x54,0x41,0x55,0x41,0x57,
-                                           0x48,0x89,0xe3,0x48,0x83,0xe4,0xf0,0x48,0x81,0xec,0xb0,0x00,0x00,0x00};
+                                           0x48,0x89,0xe3,0x48,0x83,0xe4,0xf0,0x48,0x81,0xec,0x30,0x02,0x00,0x00};
         memcpy(t+k,save,sizeof(save)); k+=sizeof(save);
-        for (int x=0;x<8;++x) {                                     /* movdqu [rsp+0x30+16x], xmmx */
-            const uint32_t disp=0x30u+16u*(uint32_t)x;
-            t[k++]=0xf3; t[k++]=0x0f; t[k++]=0x7f; t[k++]=(unsigned char)(0x84|x<<3); t[k++]=0x24;
-            memcpy(t+k,&disp,4); k+=4;
-        }
+        k+=emit_ymm_spill(t+k,0x30,1);                              /* ymm0-15 whole at +0x30 (as callback_thunk_to; runtime_callback_xmm) */
         /* the guest's rsp before the thunk (12 pushes below rbx) goes to this thread's guest_callback_rsp (rdi, rsi, r14 and rbx survive the call) */
         const uintptr_t setter=(uintptr_t)set_guest_callback_rsp;
         t[k++]=0x48; t[k++]=0x8d; t[k++]=0x4b; t[k++]=0x60;         /* lea rcx, [rbx+0x60] */
@@ -1237,11 +1298,7 @@ static void install_game_callbacks(Segment *segments, uint64_t ns, uint64_t imag
         }
         t[k++]=0x48; t[k++]=0xb8; memcpy(t+k,&host,8); k+=8;        /* movabs rax, callback */
         t[k++]=0xff; t[k++]=0xd0;                                   /* call rax */
-        for (int x=0;x<8;++x) {                                     /* movdqu xmmx, [rsp+0x30+16x] */
-            const uint32_t disp=0x30u+16u*(uint32_t)x;
-            t[k++]=0xf3; t[k++]=0x0f; t[k++]=0x6f; t[k++]=(unsigned char)(0x84|x<<3); t[k++]=0x24;
-            memcpy(t+k,&disp,4); k+=4;
-        }
+        k+=emit_ymm_spill(t+k,0x30,0);
         /* mov rsp, rbx; pop r15 r13 r12 rbx r11-r8 rdx rcx rax; popfq */
         static const unsigned char restore[]={0x48,0x89,0xdc,0x41,0x5f,0x41,0x5d,0x41,0x5c,0x5b,
                                               0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5a,0x59,0x58,0x9d,
@@ -1350,6 +1407,10 @@ static void cf_idle_flush(void);
 static void __attribute__((ms_abi)) job_idle_yield(uint64_t rdi, uint64_t rsi, uint64_t base,
                                                    uint64_t r14) {
     (void)rdi; (void)rsi; (void)base; (void)r14;
+    /* A freeze (the preparation page, the background and menu pauses) stops idle workers here too: they spin with
+     * 12+ hardware threads and otherwise kept running queued jobs while the game was to stand still (review
+     * 2026-11-27 hle_core B3). The worker holds no job or lock here. */
+    runtime_freeze_point();
     if (cf_on) { cf_pass(); cf_idle_flush(); }   /* the worker holds no job (or lock) here (the deferred counter free) */
     if (!job_yield_on) return;
     if (__atomic_load_n(&runtime_disabled_optimizations,__ATOMIC_RELAXED) & (UINT64_C(1)<<61)) return;
@@ -1487,11 +1548,19 @@ static void patch_eop_tick_wait(uint64_t image_size) {
     if (!patched) printf("Frame pacing: EOP tick check not found\n");
 }
 /* U1 without the collection menu (BB_SKIP_COLLECTION_MENU=1, the launcher's Drake's Fortune card).
- * eboot.bin holds the collection's front end and U1 in one menu host (menuhost.cpp). After the
- * logos a menu callback (image+0x65d540) opens the collection's front end (host mode 0, its title
- * page: image+0x14b0b0); the carousel's U1 card later opens U1's (mode 1: image+0x14ae00). Its
- * final jump goes through a thunk that takes U1's front end the first time, so the collection's
- * title never shows; later calls open the collection as before. */
+ * eboot.bin holds the collection's front end and U1 in one menu host (menuhost.cpp) and boots through the tasks
+ * of the level main-menu: ndi (the logos), boot-loader, menu (dc1 tasks.bin). The boot-loader task's manager
+ * (TaskManagerBootLoader) opens the collection's front end from its menu callback (1.00, EU and US:
+ * image+0x65d540, title page 0x14b0b0; 1.02: image+0x6734a0, 0x14b570). The carousel's U1 card goes on to the
+ * task menu, whose manager (TaskManagerMainMenu) opens U1's front end; the music manager plays the playlist of
+ * the task that runs (U1's: *music-playlist-main-menu*, Nate's theme; the boot-loader's:
+ * *music-playlist-shell-main-menu*, the collection's). The callback has the game's own way past the collection:
+ * when the boot loader is not to be shown (cfg+0x39c0; u1data's gameconfig.txt passes "showbootloader", which
+ * clears it) it completes its task (TaskManager::Complete, vtable +0x90) and the game goes on to the task menu.
+ * The first call takes that branch (a thunk at the callback's start), so the collection's title never shows and
+ * U1's front end and music come as after the U1 card; later calls (back to the collection from U1's menu) open
+ * the collection as before. (Until #41 the skip opened U1's front end inside the boot-loader task: the
+ * collection's music played on.) */
 /* BB_TIME_SCALE (runtime_kernel.c) slows the clocks the guest reads through the kernel; U2 and U3
  * also read the TSC themselves. Their rdtsc instructions become ud2 (same length) and the fault
  * handler returns the scaled TSC (vectored_fault). All sites of a list must match, else nothing
@@ -1512,6 +1581,7 @@ void runtime_patch_ultrawide(unsigned char *code, uint64_t size, uint64_t image_
 extern int runtime_ultrawide_fill;
 void runtime_patch_resolution(unsigned char *code, uint64_t size, uint64_t image_end);
 void runtime_patch_projection_jitter(unsigned char *code, uint64_t size);
+void runtime_patch_sun_shadows(unsigned char *code, uint64_t size, uint64_t image_end); /* runtime_sunshadow.c */
 void runtime_reserve_projection_jitter(unsigned char *image, uint64_t size);
 static void patch_rdtsc(uint64_t image_size) {
 #ifndef _WIN32
@@ -1562,7 +1632,9 @@ static int64_t find_masked(const char *hex, uint64_t size);
  * argument. At the entry of the loop's frame function (called directly in U2/U3 1.02, run as the job the loop waits
  * for in 1.00 and U1 1.02) m_frameCount is the number of the frame that starts: the low latency mode sleeps there
  * and marks the frame's start with that number, and its submit and present by their flip argument, the same number. */
-static const volatile uint64_t *game_frame_count;
+/* The same number names the frame in the crash, device-lost, hitch, stall and frame stats lines (bbgpu_game_frame_text):
+ * found always (one search at boot, nothing per frame); the frame start is hooked only when something runs there. */
+extern const volatile uint64_t *runtime_game_frame_count; /* runtime_ultrawide.c: g_frameState.m_frameCount */
 extern const volatile uint64_t *runtime_draw_frame_number; /* runtime_ultrawide.c: KickJob's lastFrameNumber */
 /* The games' frame clock (U1, U2, U3, 1.00 and 1.02): the frame function reads the TSC once per frame, after it waited
  * for the frame's render job (find_frame_clock; U1 1.02 0x9d419), and the next frame's clock update steps the world
@@ -1579,19 +1651,47 @@ static volatile uint64_t *paced_clock;   /* near the image (rip-relative load at
 static uint64_t paced_clock_frame=UINT64_MAX;
 static uint64_t paced_clock_last;        /* the last value written there (0: none yet) */
 static int frame_start_sleeps;           /* the low latency mode or the cap at the frame start */
+static int game_frame_hooked;            /* game_frame_start runs at every frame start */
 /* BB_FRAME_CLOCK_LOG=<file> (diagnosis): per frame start, after the sleep: the game's frame number, the TSC and the
  * game's last frame time read ([now]: the previous frame's read, so its steps are the differences), and the host ms
  * (CLOCK_MONOTONIC, PresentMon's QPC clock); with BB_LATENCY_FRAMES joined by the frame number (its id - 1). */
 static FILE *frame_clock_log;
 static const volatile uint64_t *frame_clock_now;
 static uint64_t frame_clock_logged=UINT64_MAX;
+/* The game's last frame time read (find_frame_clock's [now]: the next frame steps the world by the difference to it).
+ * A pause (runtime_freeze_reason: the port's menu, the background, the preparation's hold) stops the game's clocks
+ * but not the TSC it reads itself (runtime_kernel.c), so the first frame after it stepped the world by the whole
+ * pause (up to the game's step cap): that time is added to the last read here, before the frame's own read, so the
+ * step is the frame's own. Paced (the read takes the frame start's stamp): the pauses between the last two frame
+ * starts; the game's own read: the pauses since that read (one that came between this frame's start and its read is
+ * in that frame's step already). */
+static volatile uint64_t *frame_time_last;
+static uint64_t frame_pause_frame=UINT64_MAX, frame_pause_start_tsc;
+uint64_t runtime_tsc_paused_between(uint64_t from, uint64_t to); /* runtime_kernel.c */
 static void __attribute__((ms_abi)) game_frame_start(uint64_t rdi, uint64_t rsi, uint64_t base, uint64_t r14) {
     (void)rdi; (void)rsi; (void)base; (void)r14;
     runtime_scenesize_frame();
-    const uint64_t frame=*game_frame_count;
+    const uint64_t frame=*runtime_game_frame_count;
+    /* the cheats asked for in the in-game menu are taken over here, between two frames (runtime_cheats.c) */
+    runtime_cheats_frame();
     if (frame_start_sleeps) {
         const volatile uint64_t *kicked=runtime_draw_frame_number;
         bbgpu_game_frame_start(frame, kicked ? *kicked : UINT64_MAX);
+    }
+    if (frame_time_last && frame!=frame_pause_frame) {
+        frame_pause_frame=frame;
+        const uint64_t now=__rdtsc(), last_start=frame_pause_start_tsc;
+        frame_pause_start_tsc=now;
+        /* (the game's own read is the scaled TSC under BB_TIME_SCALE: its pauses are not told apart there) */
+        const uint64_t from=paced_clock ? last_start : rdtsc_patched ? 0 : *frame_time_last;
+        uint64_t paused=from ? runtime_tsc_paused_between(from,now) : 0;
+        if (paused) {
+            if (rdtsc_patched) paused=(uint64_t)((double)paused*runtime_time_scale_now());
+            *frame_time_last+=paused;
+            printf("Frame clock: %.1f ms the game stood still left out of frame %llu's step\n",
+                   (double)paused*1e3/(double)runtime_tsc_frequency(),(unsigned long long)frame);
+            fflush(stdout);
+        }
     }
     /* the frame function is also entered again within a frame (it is in a table of named functions): one stamp */
     if (paced_clock && frame!=paced_clock_frame) {
@@ -1686,14 +1786,17 @@ static void install_game_frame_start(uint64_t image_size) {
     /* push rbp; mov rbp, rsp; push r15 (moved into the thunk) */
     static const unsigned char entry[]={0x55,0x48,0x89,0xe5,0x41,0x57};
     if (count<0 || (uint64_t)count+8>image_size) {
+        printf("Game frame: the game's frame number was not found (%s); reports carry no frame number\n",
+               a==-2 || b==-2 ? "main loop not unique" : "no main loop");
         if (low_latency) {
-            printf("Low latency: the game's frame start was not found (%s)\n",
-                   a==-2 || b==-2 ? "main loop not unique" : "no main loop");
+            printf("Low latency: the game's frame start was not found\n");
             bbgpu_game_frame_source(0);
         }
         return;
     }
-    game_frame_count=(const volatile uint64_t *)(image+count);
+    runtime_game_frame_count=(const volatile uint64_t *)(image+count);
+    printf("Game frame: the game's frame number at %#" PRIx64 " (main loop at %#" PRIx64 "): named in the frame stats, "
+           "hitch, stall, fault and device-lost lines\n",(uint64_t)count,(uint64_t)(a>=0 ? a : b));
     /* The frame clock follows the frame starts whenever something sleeps there: the frame rate cap at the frame
      * start (on by default) or the low latency mode's sleep (Reflex, Anti-Lag 2). With neither, the game keeps its
      * own read (nothing then holds a frame's start apart from its previous frame's end). */
@@ -1707,7 +1810,9 @@ static void install_game_frame_start(uint64_t image_size) {
         frame_clock_log=fopen(log_env,"w");
         frame_clock_now=(const volatile uint64_t *)(image+now);
     }
-    if (!low_latency && clock<0 && !frame_clock_log) return;
+    /* (also for the pauses' step alone: game_frame_start) */
+    const int pause_step=found>=0 && now>=0 && (uint64_t)now+8<=image_size;
+    if (!low_latency && clock<0 && !frame_clock_log && !pause_step && !runtime_cheats_want_frame()) return;
     frame_start_sleeps=low_latency;
     if (frame<0 || (uint64_t)frame+16>image_size || memcmp(image+frame,entry,sizeof(entry))) {
         printf("Low latency: the game's frame start was not found (unexpected frame function)\n");
@@ -1726,6 +1831,8 @@ static void install_game_frame_start(uint64_t image_size) {
         if (low_latency) bbgpu_game_frame_source(0);
         return;
     }
+    game_frame_hooked=1;
+    if (pause_step) frame_time_last=(volatile uint64_t *)(image+now);
     if (low_latency) {
         printf("Low latency: the game's frame start at %#" PRIx64 " (main loop at %#" PRIx64 ", frame number at %#" PRIx64 ")\n",
                (uint64_t)frame,(uint64_t)(a>=0 ? a : b),(uint64_t)count);
@@ -1747,46 +1854,267 @@ static void install_game_frame_start(uint64_t image_size) {
         printf("Frame clock: %s, the game's own frame time read kept\n",variable ? "unexpected bytes at the read" : "no memory near the image");
     }
 }
+/* One reading of the start variables for every part of the start (here and gpu/shim/bbport_start.cpp, as
+ * bbport_benchmark.cpp reads BB_BENCHMARK): a variable asks for its start when it is set, not empty and not "0". */
+int runtime_start_env(const char *name) {
+    const char *v=getenv(name);
+    return v && v[0] && strcmp(v,"0");
+}
+/* A start straight into play was asked for (BB_START_CHECKPOINT, BB_START_CONTINUE, BB_BENCHMARK). */
+static int start_into_play(void) {
+    return runtime_start_env("BB_START_CHECKPOINT") || runtime_start_env("BB_START_CONTINUE") ||
+           runtime_start_env("BB_BENCHMARK");
+}
+/* ... at the boot (not BB_START_VIA_TITLE=1, whose start waits for the title with its level). */
+static int start_at_boot(void) {
+    const char *v=getenv("BB_START_VIA_TITLE");
+    return start_into_play() && !(v && v[0]=='1');
+}
+/* Uncharted 2, a start straight into play: its title task's first update does not ask for the title level while the
+ * start holds it. The title task (its manager: Enter 1.02 0x4d4a30, the menu host's entry; Update 0x4d48b0 / 1.00
+ * 0x8f0e60; Exit 0x4d46b0) asks for "menu-temple" in its first update (task+0x14c clear) with no condition - U3's
+ * title update skips it while a load is under way, U2's has no such test - and its Exit takes the request back when it
+ * finds it. A start's Continue has to follow the task's Enter (the entry resets the menu host to its black title
+ * state; runtime_start.c) and the task keeps updating through the load's fade, so the title level loaded hidden under
+ * the cover for ~0.5 s (runs c2_cont, v2_100). For a start that request is held (a thunk on that call: while the hold
+ * is on it returns and notes the request it skipped) until the start ends (runtime_start_release_title_level): in
+ * play the skipped request stays dropped (the Exit then finds nothing to take back); when the game stays at its title
+ * (a failure, the title route) the request is made then, on the game's thread, as the task's first update would have
+ * made it - while that title task still lives: the same update switches the levels' title flag (levels+0x5bf9) to 1
+ * for as long as the task lives (its owner), so a request is never left behind without the task whose Exit takes it
+ * back. Later title tasks (back to the main menu) ask for it as always. 1.02: cmp byte [r14+0x14c], 0; jne; lea rbx,
+ * [levels]; lea rsi, ["menu-temple"]; mov rdi, rbx; call; mov byte [rbp-0x21], 1; mov [rsp], r14; add rbx, 0x5bf9.
+ * 1.00: the same with rbx / r14 swapped and a short jne, then lea rdi, [r14+0x5bf9]. */
+typedef void (__attribute__((sysv_abi)) *LevelWant)(void *levels, const char *name);
+static volatile unsigned char *u2_level_hold, *u2_level_skipped;
+static unsigned char *u2_levels;
+static volatile unsigned char *u2_title_flag;
+static const char *u2_level_name;
+static LevelWant u2_level_want;
+static int u2_level_put_back;          /* the skipped request is to be made while the title task lives */
+static double u2_level_put_back_until;
+static double probe_now_s(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC,&t);
+    return (double)t.tv_sec+(double)t.tv_nsec*1e-9;
+}
+static void u2_title_level_frame(void) {
+    if (!u2_level_put_back) return;
+    if (!*u2_level_skipped) {
+        u2_level_put_back=0;   /* (a title task asked for it itself since) */
+    } else if (*u2_title_flag==1) {
+        *u2_level_skipped=0;
+        u2_level_put_back=0;
+        u2_level_want(u2_levels,u2_level_name);
+        printf("Start: Uncharted 2's title task gets its title level (%s): the request it skipped, made now\n",u2_level_name);
+        fflush(stdout);
+    } else if (probe_now_s()>u2_level_put_back_until) {
+        u2_level_put_back=0;
+        printf("Start: Uncharted 2's title task is gone: its skipped title level request is not made\n");
+        fflush(stdout);
+    }
+}
+static void patch_u2_title_level(uint64_t image_size) {
+    if (!start_at_boot()) return;
+    static const char p102[]="41 80 be 4c 01 00 00 00 0f 85 ?? ?? ?? ?? 48 8d 1d ?? ?? ?? ?? 48 8d 35 ?? ?? ?? ?? "
+                             "48 89 df e8 ?? ?? ?? ?? c6 45 df 01 4c 89 34 24 48 81 c3 ?? ?? ?? ??";
+    static const char p100[]="80 bb 4c 01 00 00 00 75 ?? 4c 8d 35 ?? ?? ?? ?? 48 8d 35 ?? ?? ?? ?? 4c 89 f7 "
+                             "e8 ?? ?? ?? ?? c6 45 df 01 49 8d be ?? ?? ?? ??";
+    int64_t at=find_masked(p102,image_size);
+    int levels_lea=14, name_lea=21, call=31, flag_imm=47;
+    if (at<0) { at=find_masked(p100,image_size); levels_lea=9; name_lea=16; call=26; flag_imm=38; }
+    if (at<0) return;   /* (not Uncharted 2) */
+    int32_t rel;
+    memcpy(&rel,image+at+name_lea+3,4);
+    const char *name=(const char *)(image+at+name_lea+7+rel);
+    if (strcmp(name,"menu-temple")) {
+        printf("Start: Uncharted 2's title task asks for another level (%.32s): left as it is\n",name);
+        return;
+    }
+    memcpy(&rel,image+at+levels_lea+3,4);
+    const int64_t levels_at=at+levels_lea+7+rel;
+    uint32_t flag_offset;
+    memcpy(&flag_offset,image+at+flag_imm,4);
+    if (levels_at<0 || flag_offset>=0x10000 || (uint64_t)levels_at+flag_offset>=image_size) {
+        printf("Start: Uncharted 2's title task's levels are not where expected: left as it is\n");
+        return;
+    }
+    unsigned char *const site=image+at+call;
+    memcpy(&rel,site+1,4);
+    unsigned char *const target=site+5+rel;
+    unsigned char *t=near_image_memory(48);
+    if (!t) { printf("Start: no thunk memory: Uncharted 2's title task asks for its title level\n"); return; }
+    unsigned char *const hold=t+46, *const skipped=t+47;
+    size_t k=0;
+    t[k++]=0x80; t[k++]=0x3d; rel=(int32_t)(hold-(t+k+5)); memcpy(t+k,&rel,4); k+=4; t[k++]=0x00;    /* cmp byte [hold], 0 */
+    t[k++]=0x74; t[k++]=0x08;                                                                        /* je the request */
+    t[k++]=0xc6; t[k++]=0x05; rel=(int32_t)(skipped-(t+k+5)); memcpy(t+k,&rel,4); k+=4; t[k++]=0x01; /* mov byte [skipped], 1 */
+    t[k++]=0xc3;                                                                                      /* ret (held) */
+    t[k++]=0xc6; t[k++]=0x05; rel=(int32_t)(skipped-(t+k+5)); memcpy(t+k,&rel,4); k+=4; t[k++]=0x00; /* mov byte [skipped], 0 */
+    t[k++]=0xe9; rel=(int32_t)(target-(t+k+4)); memcpy(t+k,&rel,4); k+=4;                            /* jmp the request */
+    *hold=1;
+    *skipped=0;
+    u2_level_hold=hold; u2_level_skipped=skipped;
+    u2_levels=image+levels_at; u2_title_flag=image+levels_at+flag_offset; u2_level_name=name;
+    u2_level_want=(LevelWant)(void *)target;
+    rel=(int32_t)(t-(site+5));
+    memcpy(site+1,&rel,4);
+    printf("Start: a start straight into play: Uncharted 2's title task does not ask for its title level (menu-temple) "
+           "until the start ends (its request at %#" PRIx64 ", title flag levels+%#x)\n",(uint64_t)(at+call),flag_offset);
+}
+/* Uncharted 3, a start straight into play: its title task's update asks for the title level (title-screen,
+ * sky-desert-teaser: 1.02 0x575690, the level manager's want, every update while no load is under way, gate 0x17d5c61).
+ * A Continue at the boot follows the title task's entry into the menu host (runtime_start.c: before it, that entry
+ * reset the host from its load state to its title state 4 and the pause menu never opened in play, runs tr3_cont /
+ * tr3_title), and the update after the entry asked for title-screen before the load set the gate (run tr4_cont). For a
+ * start those two wants are held (a thunk on each call: return while the hold is on) until the start ends
+ * (runtime_start_release_title_level: in play, or a failure / the title route, which want the title). 1.02: lea rsi,
+ * [name]; mov rdi, r15; call; twice; 1.00: lea rsi, [name]; lea rbx, [levels]; mov rdi, rbx; call; lea rsi, [name];
+ * mov rdi, rbx; call. Both names checked. */
+static volatile unsigned char *title_level_hold;
+/* The start ends (bbport_start.cpp, runtime_start.c; the game's thread): title 1 when the game stays at its title with
+ * no load under way (a failure, the title route), 0 in play or while a load is under way. */
+void runtime_start_release_title_level(int title) {
+    if (title_level_hold && *title_level_hold) {
+        *title_level_hold=0;
+        printf("Start: Uncharted 3's title task may ask for its title level again\n");
+    }
+    if (u2_level_hold && *u2_level_hold) {
+        *u2_level_hold=0;
+        printf("Start: Uncharted 2's title task may ask for its title level again\n");
+    }
+    if (u2_level_skipped && *u2_level_skipped) {
+        if (title) {
+            u2_level_put_back=1;
+            u2_level_put_back_until=probe_now_s()+2.0;
+            u2_title_level_frame();
+        } else {
+            *u2_level_skipped=0;   /* (in play or loading: the title task's request stays dropped) */
+        }
+    }
+    fflush(stdout);
+}
+/* Each frame hook on the game's thread (bbport_start.cpp): a skipped request still to be made. */
+void runtime_start_title_level_frame(void) {
+    if (u2_level_put_back) u2_title_level_frame();
+}
+static void patch_u3_title_level(uint64_t image_size) {
+    if (!start_at_boot()) return;
+    /* each lea rsi, [rip+x] of "title-screen", then the rest of either form (1.02: mov rdi, r15; call; lea rsi; mov rdi,
+     * r15; call - 1.00: lea rbx, [levels]; mov rdi, rbx; call; lea rsi; mov rdi, rbx; call), the second name checked */
+    int64_t at=-1;
+    int name2=0, call1=0, call2=0;
+    for (uint64_t i=0;i+40<image_size && at<0;++i) {
+        if (image[i]!=0x48 || image[i+1]!=0x8d || image[i+2]!=0x35) continue;
+        int32_t r;
+        memcpy(&r,image+i+3,4);
+        const int64_t str=(int64_t)i+7+r;
+        if (str<0 || (uint64_t)str+32>image_size || memcmp(image+str,"title-screen",13)) continue;
+        const unsigned char *c=image+i;
+        if (c[7]==0x4c && c[8]==0x89 && c[9]==0xff && c[10]==0xe8 && c[15]==0x48 && c[16]==0x8d && c[17]==0x35 &&
+            c[22]==0x4c && c[23]==0x89 && c[24]==0xff && c[25]==0xe8) { name2=15; call1=10; call2=25; }
+        else if (c[7]==0x48 && c[8]==0x8d && c[9]==0x1d && c[14]==0x48 && c[15]==0x89 && c[16]==0xdf && c[17]==0xe8 &&
+                 c[22]==0x48 && c[23]==0x8d && c[24]==0x35 && c[29]==0x48 && c[30]==0x89 && c[31]==0xdf && c[32]==0xe8) {
+            name2=22; call1=17; call2=32;
+        } else continue;
+        memcpy(&r,c+name2+3,4);
+        const int64_t str2=(int64_t)i+name2+7+r;
+        if (str2>=0 && (uint64_t)str2+32<image_size && !memcmp(image+str2,"sky-desert-teaser",18)) at=(int64_t)i;
+    }
+    if (at<0) return;   /* (not Uncharted 3) */
+    int32_t rel;
+    unsigned char *const s1=image+at+call1, *const s2=image+at+call2;
+    memcpy(&rel,s1+1,4);
+    unsigned char *const target=s1+5+rel;
+    memcpy(&rel,s2+1,4);
+    if (s2+5+rel!=target) { printf("Start: Uncharted 3's title level wants call two functions: left as they are\n"); return; }
+    unsigned char *t=near_image_memory(32);
+    if (!t) { printf("Start: no thunk memory: Uncharted 3's title task asks for its title level\n"); return; }
+    unsigned char *const flag=t+31;
+    size_t k=0;
+    t[k++]=0x80; t[k++]=0x3d; rel=(int32_t)(flag-(t+k+5)); memcpy(t+k,&rel,4); k+=4; t[k++]=0x00; /* cmp byte [flag], 0 */
+    t[k++]=0x74; t[k++]=0x01;                                                                      /* je the want */
+    t[k++]=0xc3;                                                                                    /* ret (held) */
+    t[k++]=0xe9; rel=(int32_t)(target-(t+k+4)); memcpy(t+k,&rel,4); k+=4;                          /* jmp the want */
+    *flag=1;
+    title_level_hold=flag;
+    rel=(int32_t)(t-(s1+5)); memcpy(s1+1,&rel,4);
+    rel=(int32_t)(t-(s2+5)); memcpy(s2+1,&rel,4);
+    printf("Start: a start straight into play: Uncharted 3's title task does not ask for its title level until the start "
+           "ends (its wants at %#" PRIx64 ", %#" PRIx64 ")\n",(uint64_t)(at+call1),(uint64_t)(at+call2));
+}
+/* Uncharted 1 1.02 reads the save in play at the boot for a start (below): 1 patched; its boot route needs it
+ * (runtime_start.c runtime_start_boot_ready). */
+int runtime_start_u1_boot_reads;
 static void patch_collection_skip(uint64_t image_size) {
+    /* BB_SKIP_COLLECTION_MENU=1 (run.py: the launcher's Uncharted 1 card), and always for a start straight into play:
+     * the collection's menu wants a button, and the start holds the controls until play begins. */
     const char *skip=getenv("BB_SKIP_COLLECTION_MENU");
-    if (!skip || skip[0]!='1') return;
-    /* The menu callback, found by its code: push rbp; mov rbp, rsp; lea rax, [rip + ...];
-     * cmp byte [rax + 0x39c0], 0; je; mov rax, [rdi]; pop rbp; jmp [rax + 0x90]; call ...;
-     * mov rdi, rax; pop rbp; jmp (the collection). EU 1.02: image+0x65d540 (collection 0x14b0b0,
-     * U1 0x14ae00); US 1.02 (CUSA02320, as CUSA02344): image+0x6734a0 (0x14b570, 0x14b2c0). U1's
-     * front end is 0x2b0 bytes before the collection's in both. */
+    const int asked=skip && skip[0]=='1';
+    if (!asked && !start_into_play()) return;
+    /* The menu callback, found by its code (the same in 1.00 and 1.02): push rbp; mov rbp, rsp; lea rax, [cfg];
+     * cmp byte [rax + 0x39c0], 0; je; mov rax, [rdi]; pop rbp; jmp [rax + 0x90] (no boot loader: Complete);
+     * call (the menu host); mov rdi, rax; pop rbp; jmp (the collection's front end). */
     static const char decide[]="55 48 89 e5 48 8d 05 ?? ?? ?? ?? 80 b8 c0 39 00 00 00 74 0a 48 8b 07 5d ff a0 90 00 00 00 "
                                "e8 ?? ?? ?? ?? 48 89 c7 5d e9 ?? ?? ?? ??";
-    static const unsigned char open_u1[]={
-        0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x78,0x49,0x89,0xfd,
-    };
     const int64_t at=find_masked(decide,image_size);
-    uint64_t jump=0, collection=0, u1=0;
-    if (at>=0) {
-        int32_t to;
-        jump=(uint64_t)at+44-5;
-        memcpy(&to,image+jump+1,4);
-        collection=jump+5+(uint64_t)(int64_t)to;
-        u1=collection-0x2b0;
-    }
-    if (at<0 || collection<0x2b0 || collection>=image_size || memcmp(image+u1,open_u1,sizeof(open_u1))) {
-        printf("Collection menu: not found, the menu stays\n");
+    if (at<0) {
+        if (asked) printf("Collection menu: not found, the menu stays\n");   /* (else a start of U2 or U3) */
         return;
     }
     unsigned char *t=near_image_memory(64);
     if (!t) { printf("Collection menu: no thunk memory, the menu stays\n"); return; }
-    unsigned char *flag=t+32;
+    unsigned char *const f=image+at, *flag=t+63;
+    int32_t cfg_rel;
+    memcpy(&cfg_rel,f+7,4);
+    unsigned char *const cfg=f+11+cfg_rel;
     size_t k=0;
     int32_t rel;
+#define THUNK_REL(target) (rel=(int32_t)((int64_t)(uintptr_t)(target)-(int64_t)(uintptr_t)(t+k+4)), memcpy(t+k,&rel,4), k+=4)
+    t[k++]=0x55; t[k++]=0x48; t[k++]=0x89; t[k++]=0xe5;                                            /* push rbp; mov rbp, rsp */
     t[k++]=0x80; t[k++]=0x3d; rel=(int32_t)(flag-(t+k+5)); memcpy(t+k,&rel,4); k+=4; t[k++]=0x00; /* cmp byte [flag], 0 */
-    t[k++]=0x74; t[k++]=12;                                                                         /* je collection */
+    t[k++]=0x74; const size_t je=k++;                                                               /* je the callback */
     t[k++]=0xc6; t[k++]=0x05; rel=(int32_t)(flag-(t+k+5)); memcpy(t+k,&rel,4); k+=4; t[k++]=0x00; /* mov byte [flag], 0 */
-    t[k++]=0xe9; rel=(int32_t)((int64_t)(uintptr_t)(image+u1)-(int64_t)(uintptr_t)(t+k+4)); memcpy(t+k,&rel,4); k+=4;
-    t[k++]=0xe9; rel=(int32_t)((int64_t)(uintptr_t)(image+collection)-(int64_t)(uintptr_t)(t+k+4)); memcpy(t+k,&rel,4); k+=4;
+    t[k++]=0xe9; THUNK_REL(f+20);                       /* jmp the no-boot-loader branch: mov rax, [rdi]; pop rbp; ... */
+    t[je]=(unsigned char)(k-(je+1));
+    t[k++]=0x48; t[k++]=0x8d; t[k++]=0x05; THUNK_REL(cfg);                                         /* lea rax, [cfg] */
+    t[k++]=0xe9; THUNK_REL(f+11);                                                                  /* jmp the cmp */
+#undef THUNK_REL
     *flag=1;
-    rel=(int32_t)((int64_t)(uintptr_t)t-(int64_t)(uintptr_t)(image+jump+5));
-    memcpy(image+jump+1,&rel,4);
-    printf("Collection menu: skipped once, U1's front end opens first\n");
+    /* The callback's first 11 bytes (push rbp; mov rbp, rsp; lea rax, [cfg]): jmp the thunk; nop6 */
+    static const unsigned char nop6[]={0x66,0x0f,0x1f,0x44,0x00,0x00};
+    f[0]=0xe9; rel=(int32_t)((int64_t)(uintptr_t)t-(int64_t)(uintptr_t)(f+5)); memcpy(f+1,&rel,4);
+    memcpy(f+5,nop6,sizeof(nop6));
+    printf("Collection menu: skipped once at %#" PRIx64 ": the boot-loader task completes, U1's main menu task "
+           "follows (its front end and music)\n",(uint64_t)at);
+    /* A start straight into play (BB_START_CHECKPOINT, BB_START_CONTINUE, BB_BENCHMARK): the save manager's first
+     * update reads the profile and the latest save at the boot, as Uncharted 1 1.00 does. Its first update requests the
+     * collection's save (load, data id 0xb) and, unless the game is in the collection, the profile (0x5c1790: load,
+     * id 10, SAVEDATA01P) and the latest save (load, id 0xe, slot 3: the save in play). 1.00 tests the command line's
+     * "showbootloader" (cfg+0x4814, not set: the reads come at the boot, run v100_u1); 1.02 tests cfg+0x39c0, which
+     * u1data's gameconfig.txt "showbootloader" clears (its parser at 1.02 0x5cf263), so U1's front end requests them
+     * at its entry (0x14bc51), with its music: the Continue waited for that save, and 534_NatesTheme opened under the
+     * cover (runs u1c, mu1_cont). For a start the 1.02 test is 1.00's: cmp byte [cfg+0x4814], 0; jne. Nothing else
+     * changes (cfg+0x39c0 stays as the game set it: the collection's menus, the deferred requests 0x5bfa32). */
+    if (start_into_play()) {
+        /* SetRequest(mgr, 2, 0xb, 4, 5, -1); lea rax, [cfg]; cmp byte [rax+0x39c0], 0; je +0x28; mov rdi, rbx;
+         * call (the profile load); mov esi, 2; mov edx, 0xe (1.02 0x5bf4d3; 1.00 has cmp [rax+0x4814]; jne) */
+        static const char first[]="be 02 00 00 00 ba 0b 00 00 00 b9 04 00 00 00 41 b8 05 00 00 00 41 b9 ff ff ff ff "
+                                  "48 89 df e8 ?? ?? ?? ?? 48 8d 05 ?? ?? ?? ?? 80 b8 c0 39 00 00 00 74 28 48 89 df "
+                                  "e8 ?? ?? ?? ?? be 02 00 00 00 ba 0e 00 00 00";
+        const int64_t c=find_masked(first,image_size);
+        int32_t lea_rel=0;
+        if (c>=0) memcpy(&lea_rel,image+c+38,4);
+        if (c>=0 && image+c+42+lea_rel==cfg) {
+            static const unsigned char test100[]={0x80,0xb8,0x14,0x48,0x00,0x00,0x00,0x75};
+            memcpy(image+c+42,test100,sizeof(test100));
+            runtime_start_u1_boot_reads=1;
+            printf("Collection menu: a start straight into play: the save manager reads the profile and the save in "
+                   "play at the boot, as in 1.00 (its test at %#" PRIx64 ")\n",(uint64_t)(c+42));
+        } else if (c>=0) {
+            printf("Collection menu: the save manager's first update reads another flag: its reads stay as they are\n");
+        }
+    }
 }
 /* The movie manager's Start (all six executables: one class; its fields at +0x2256c state, +0x22570 request
  * pending): Start(manager, name, flags, volume) at vtable +0x10 only stores the request, the movie thread opens
@@ -1802,11 +2130,14 @@ static void patch_collection_skip(uint64_t image_size) {
  * the hook (code not found): the stand-in movie of runtime_file.c. */
 volatile int runtime_movie_starts;
 volatile int runtime_logo_skipped; /* the logo movie was not asked for: vk_presenter.cpp shows black until the title */
+/* The logo skip: BB_SKIP_INTRO=1 (the launcher's skip_intro), and always for a start straight into play (a Continue,
+ * a checkpoint, the benchmark: user 2026-11-27; a normal start keeps the setting). */
 static int skip_intro_on(void) {
     static int on=-1;
-    if (on<0) { const char *e=getenv("BB_SKIP_INTRO"); on=e && e[0]=='1'; }
+    if (on<0) { const char *e=getenv("BB_SKIP_INTRO"); on=(e && e[0]=='1') || start_into_play(); }
     return on;
 }
+int runtime_skip_intro(void) { return skip_intro_on(); }   /* runtime_file.c */
 static int __attribute__((ms_abi)) movie_start_called(const char *name, void *manager) {
     (void)manager;
     if (skip_intro_on() && name && !strcmp(name,"sce-ndi-logos")) {
@@ -2039,9 +2370,10 @@ static ABI float u1_frame_time(float want, float cap) {
         if (want>cap) ++u1_dt_stats.cut;
         if (u1_dt_stats.frames>=300) {
             const double n=u1_dt_stats.frames, mean=u1_dt_stats.out/n, sd=sqrt(fmax(0.0,u1_dt_stats.sq/n-mean*mean));
-            printf("U1 frame time: %u frames, step %.2f ms (sd %.2f, %.2f-%.2f), %u cut by the %.0f ms cap\n",
+            char game_frame[96];
+            printf("U1 frame time: %u frames, step %.2f ms (sd %.2f, %.2f-%.2f), %u cut by the %.0f ms cap; %s\n",
                    u1_dt_stats.frames,mean*1000.0,sd*1000.0,u1_dt_stats.lo*1000.0,u1_dt_stats.hi*1000.0,
-                   u1_dt_stats.cut,cap*1000.0);
+                   u1_dt_stats.cut,cap*1000.0,bbgpu_game_frame_text(game_frame,sizeof(game_frame),0));
             fflush(stdout);
             memset(&u1_dt_stats,0,sizeof(u1_dt_stats));
         }
@@ -2062,26 +2394,19 @@ static void patch_u1_frame_time(uint64_t image_size) {
     if (!t) { printf("U1 frame time: no thunk memory, not changed\n"); return; }
     unsigned char *p=image+at;
     size_t k=0;
-    /* push rdi rsi rax rcx rdx r8-r11 (9: rsp was 16-aligned here, now 8 off); sub rsp,0x108; movdqu [rsp+16n],xmmN */
+    /* push rdi rsi rax rcx rdx r8-r11 (9: rsp was 16-aligned here, now 8 off); sub rsp,0x208; ymm0-15 at [rsp+32n]
+     * (inside the function: emit_ymm_spill) */
     static const unsigned char save[]={0x57,0x56,0x50,0x51,0x52,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53};
     memcpy(t+k,save,sizeof(save)); k+=sizeof(save);
-    static const unsigned char sub_rsp[]={0x48,0x81,0xec,0x08,0x01,0x00,0x00}, add_rsp[]={0x48,0x81,0xc4,0x08,0x01,0x00,0x00};
+    static const unsigned char sub_rsp[]={0x48,0x81,0xec,0x08,0x02,0x00,0x00}, add_rsp[]={0x48,0x81,0xc4,0x08,0x02,0x00,0x00};
     memcpy(t+k,sub_rsp,sizeof(sub_rsp)); k+=sizeof(sub_rsp);
-    for (int n=0;n<16;++n) {
-        const int32_t disp=n*16;
-        t[k++]=0xf3; if (n>=8) t[k++]=0x44; t[k++]=0x0f; t[k++]=0x7f;  /* movdqu [rsp+disp32], xmmN */
-        t[k++]=(unsigned char)(0x84|((n&7)<<3)); t[k++]=0x24; memcpy(t+k,&disp,4); k+=4;
-    }
+    k+=emit_ymm_spill(t+k,0,1);
     t[k++]=0xc5; t[k++]=0xf8; t[k++]=0x28; t[k++]=0xca;   /* vmovaps xmm1, xmm2: u1_frame_time(want xmm0, cap xmm1) */
     const uintptr_t host=(uintptr_t)u1_frame_time;
     t[k++]=0x48; t[k++]=0xb8; memcpy(t+k,&host,8); k+=8; /* movabs rax, u1_frame_time */
     t[k++]=0xff; t[k++]=0xd0;                            /* call rax */
     t[k++]=0xf3; t[k++]=0x0f; t[k++]=0x11; t[k++]=0x04; t[k++]=0x24; /* movss [rsp], xmm0: the result into xmm0's slot */
-    for (int n=0;n<16;++n) {
-        const int32_t disp=n*16;
-        t[k++]=0xf3; if (n>=8) t[k++]=0x44; t[k++]=0x0f; t[k++]=0x6f;  /* movdqu xmmN, [rsp+disp32] */
-        t[k++]=(unsigned char)(0x84|((n&7)<<3)); t[k++]=0x24; memcpy(t+k,&disp,4); k+=4;
-    }
+    k+=emit_ymm_spill(t+k,0,0);
     memcpy(t+k,add_rsp,sizeof(add_rsp)); k+=sizeof(add_rsp);
     static const unsigned char restore[]={0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5a,0x59,0x58,0x5e,0x5f};
     memcpy(t+k,restore,sizeof(restore)); k+=sizeof(restore);
@@ -2365,9 +2690,11 @@ static int64_t cf_worker_index(void) {
     const uint64_t v=*(const volatile uint64_t *)(uintptr_t)(tcb+*(const int64_t *)(uintptr_t)cf_tls_var);
     return (v&0x8000) ? (int64_t)(v^0x8000) : -1;
 }
-static _Thread_local int cf_widx=-2;   /* -2: not looked up yet */
+/* Cached once the thread is a worker; -1 is not cached (a worker's first call may come before the game set its
+ * index: it would never publish its taken jobs). */
+static _Thread_local int cf_widx=-1;
 static inline int cf_my_index(void) {
-    if (cf_widx==-2) { const int64_t i=cf_worker_index(); cf_widx=i>=0 && i<CFL_WORKERS ? (int)i : -1; }
+    if (cf_widx<0) { const int64_t i=cf_worker_index(); if (i>=0 && i<CFL_WORKERS) cf_widx=(int)i; }
     return cf_widx;
 }
 /* Under the manager lock: counters some job or signal still names, waiting to be freed */
@@ -2461,23 +2788,30 @@ static void cf_name(uint64_t c) {
     cf_named[cf_named_n++].counter=c;
     if (cf_named_n>cf_named_peak) cf_named_peak=cf_named_n;
 }
-/* Under the manager lock: about every 10 s one line. */
-static void cf_stats(uint64_t m) {
+/* About every 10 s one line: the numbers are taken under the manager lock (cf_stats_take) and printed after it is
+ * dropped (cf_stats_print): a printf that blocks (a full output pipe) must not hold up every worker that wants it. */
+typedef struct { int due; long deferred, freed, seen; size_t named, peak; int held; uint64_t used; uint32_t size; } CfStats;
+static void cf_stats_take(uint64_t m, CfStats *out) {
     const uint64_t now=__builtin_ia32_rdtsc();
     static uint64_t printed;
+    out->due=0;
     if (!printed) printed=now;
-    if (now-printed>UINT64_C(40000000000)) {   /* about every 10 s */
-        printed=now;
-        /* the pool (manager+0xae0): bitmap +0x20 (32 words), size +0x128 */
-        const uint64_t pool=m+0xae0;
-        uint64_t used=0;
-        for (int k=0;k<32;++k) used+=(uint64_t)__builtin_popcountll(*(const volatile uint64_t *)(uintptr_t)(pool+0x20+k*8));
-        int held=0; for (int k=0;k<CFL_WORKERS;++k) held+=cf_held[k]!=0;
-        printf("Job counters: %ld frees, %ld done, %ld waited (a job or signal still named the counter), waiting now %zu, most "
-               "waiting at once %zu, taken jobs holding a counter now %d; pool %llu of %u in use\n",cf_deferred,cf_freed,cf_named_seen,cf_named_n,cf_named_peak,held,
-               (unsigned long long)used,*(const volatile uint32_t *)(uintptr_t)(pool+0x128));
-        fflush(stdout);
-    }
+    if (now-printed<=UINT64_C(40000000000)) return;   /* about every 10 s */
+    printed=now;
+    /* the pool (manager+0xae0): bitmap +0x20 (32 words), size +0x128 */
+    const uint64_t pool=m+0xae0;
+    uint64_t used=0;
+    for (int k=0;k<32;++k) used+=(uint64_t)__builtin_popcountll(*(const volatile uint64_t *)(uintptr_t)(pool+0x20+k*8));
+    int held=0; for (int k=0;k<CFL_WORKERS;++k) held+=cf_held[k]!=0;
+    *out=(CfStats){1,cf_deferred,__atomic_load_n(&cf_freed,__ATOMIC_RELAXED),cf_named_seen,cf_named_n,cf_named_peak,held,used,
+                   *(const volatile uint32_t *)(uintptr_t)(pool+0x128)};
+}
+static void cf_stats_print(const CfStats *st) {
+    if (!st->due) return;
+    printf("Job counters: %ld frees, %ld done, %ld waited (a job or signal still named the counter), waiting now %zu, most "
+           "waiting at once %zu, taken jobs holding a counter now %d; pool %llu of %u in use\n",st->deferred,st->freed,st->seen,
+           st->named,st->peak,st->held,(unsigned long long)st->used,st->size);
+    fflush(stdout);
 }
 
 /* Under the manager lock: the waiting counters nothing names any more go to the ready list. */
@@ -2527,8 +2861,10 @@ static __attribute__((noinline)) void cf_free_deferred(uint64_t c) {
     if (cf_referenced(m,c)) { cf_name(c); ++cf_named_seen; }   /* something still names it: it waits */
     else cf_ready_push(c);
     if (cf_named_n && __builtin_ia32_rdtsc()-cf_last_drain>100000) cf_drain(m);   /* at most about every 25 us */
-    cf_stats(m);
+    CfStats st;
+    cf_stats_take(m,&st);
     ((MutexOp)cf_unlock_fn)(m+0xd50);
+    cf_stats_print(&st);
     cf_flush(m,0);
 }
 static ABI void cf_free_hook(uint64_t c) { cf_free_deferred(c); }
@@ -2542,26 +2878,51 @@ static ABI int32_t cf_take_hook(uint64_t mutex, uint64_t frame) {
     if (i>=0) __atomic_store_n(&cf_held[i],*(const volatile uint64_t *)(uintptr_t)(frame+(uint64_t)cf_done_off),__ATOMIC_RELEASE);
     return ((MutexOp)cf_unlock_fn)(mutex);
 }
-/* AllocateCounter (its call sites): the game's own; when the pool has no free slot while frees still wait, the slots
- * are on their way back: drain and try again until a slot comes or nothing waits any more (then the game's own
- * result, as without the deferral). What a free waits for is a taken job's completion, a queued job or a GPU signal:
- * none of them needs the allocating thread. */
-static ABI uint64_t cf_alloc_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
-    typedef uint64_t (ABI *Alloc)(uint64_t, uint64_t, uint64_t, uint64_t);
+/* Under the manager lock, after a drain: will a slot come back without this thread? A free on the ready list will; a
+ * waiting one comes back once what names it is done, unless that is this worker's own taken job (its completion
+ * comes only after this allocation returns: waiting for it never ends). */
+static int cf_frees_on_their_way(void) {
+    if (cf_ready_n) return 1;
+    const int me=cf_my_index();
+    const uint64_t mine=me>=0 ? __atomic_load_n(&cf_held[me],__ATOMIC_ACQUIRE) : 0;
+    for (size_t i=0;i<cf_named_n;++i) if (!mine || cf_named[i].counter!=mine) return 1;
+    return 0;
+}
+/* The pool full while frees wait: drain and try again until a slot comes, or until no free can come back without
+ * this thread (then the game's own result: the pool is full, as it would be without the deferral). What a free waits
+ * for is a taken job's completion, a queued job or a GPU signal; a wait of more than 2 s is logged (with what the
+ * frees wait for), so a stall shows. `pool_locked`: the caller holds the pool lock (RunJobs). */
+typedef uint64_t (*CfRetry)(const uint64_t *args);
+static uint64_t cf_wait_for_slot(uint64_t r, CfRetry retry, const uint64_t *args, int pool_locked, long *waits, const char *who) {
     typedef int32_t (ABI *MutexOp)(uint64_t);
-    uint64_t r=((Alloc)(uintptr_t)cf_alloc_fn)(a,b,c,d);
-    if (r) return r;
     const uint64_t m=*(const volatile uint64_t *)(uintptr_t)job_manager_global;
-    for (int first=1;m;first=0) {
+    uint64_t since=0; int told=0;
+    for (int first=1;m && !r;first=0) {
         ((MutexOp)cf_lock_fn)(m+0xd50);
         cf_drain(m);
-        const int waiting=cf_named_n || cf_ready_n;
+        const int coming=cf_frees_on_their_way();
+        const size_t named=cf_named_n, ready=cf_ready_n;
         ((MutexOp)cf_unlock_fn)(m+0xd50);
-        cf_flush(m,0);
-        r=((Alloc)(uintptr_t)cf_alloc_fn)(a,b,c,d);
-        if (r || !waiting) break;
-        if (first) { const long n=__atomic_add_fetch(&cf_alloc_waits,1,__ATOMIC_RELAXED);
-                     if (n<=20) { printf("Job counters: the pool is full while frees wait: waiting for them (%ld)\n",n); fflush(stdout); } }
+        cf_flush(m,pool_locked);
+        r=retry(args);
+        if (r) break;
+        if (!coming) {
+            if (named) { static long own; const long n=__atomic_add_fetch(&own,1,__ATOMIC_RELAXED);
+                         if (n<=20) { printf("Job counters: %s found the pool full; the %zu frees that wait are for this worker's own "
+                                             "job: the game's own result (no counter)\n",who,named); fflush(stdout); } }
+            break;
+        }
+        const uint64_t now=__builtin_ia32_rdtsc();
+        if (first) {
+            since=now;
+            const long n=__atomic_add_fetch(waits,1,__ATOMIC_RELAXED);
+            if (n<=20) { printf("Job counters: %s found the pool full while frees wait: waiting for them (%ld)\n",who,n); fflush(stdout); }
+        } else if (!told && now-since>UINT64_C(8000000000)) {   /* about 2 s */
+            told=1;
+            printf("WARNING: Job counters: %s has waited about 2 s for a counter (%zu frees wait for a job or GPU signal, %zu ready)\n",
+                   who,named,ready);
+            fflush(stdout);
+        }
 #ifdef _WIN32
         SwitchToThread();
 #else
@@ -2570,33 +2931,26 @@ static ABI uint64_t cf_alloc_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d
     }
     return r;
 }
-/* RunJobs' own counter allocation (it inlines AllocateCounter: +0xc10 locked, the pool's slot allocator called): on
- * no free slot while frees wait, the same wait, with the frees done by the pool's own steps (this thread holds +0xc10;
- * it takes the manager lock only around the drain, and nothing takes +0xc10 inside the manager lock). Otherwise the
- * game's own result (RunJobs then gives its jobs no completion counter, as without the deferral). */
-static ABI uint64_t cf_runjobs_pool_hook(uint64_t pool) {
+/* AllocateCounter (its call sites): the game's own, and on a full pool while frees wait the wait above. */
+static uint64_t cf_alloc_retry(const uint64_t *a) {
+    typedef uint64_t (ABI *Alloc)(uint64_t, uint64_t, uint64_t, uint64_t);
+    return ((Alloc)(uintptr_t)cf_alloc_fn)(a[0],a[1],a[2],a[3]);
+}
+static ABI uint64_t cf_alloc_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+    const uint64_t args[4]={a,b,c,d};
+    return cf_wait_for_slot(cf_alloc_retry(args),cf_alloc_retry,args,0,&cf_alloc_waits,"AllocateCounter");
+}
+/* RunJobs' own counter allocation (it inlines AllocateCounter: +0xc10 locked, the pool's slot allocator called): the
+ * same wait, with the frees done by the pool's own steps (this thread holds +0xc10; it takes the manager lock only
+ * around the drain, and nothing takes +0xc10 inside the manager lock). Otherwise the game's own result (RunJobs then
+ * gives its jobs no completion counter, as without the deferral). */
+static uint64_t cf_pool_retry(const uint64_t *a) {
     typedef uint64_t (ABI *Alloc)(uint64_t);
-    typedef int32_t (ABI *MutexOp)(uint64_t);
-    uint64_t r=((Alloc)(uintptr_t)cf_pool_alloc_fn)(pool);
-    if (r) return r;
-    const uint64_t m=*(const volatile uint64_t *)(uintptr_t)job_manager_global;
-    for (int first=1;m;first=0) {
-        ((MutexOp)cf_lock_fn)(m+0xd50);
-        cf_drain(m);
-        const int waiting=cf_named_n || cf_ready_n;
-        ((MutexOp)cf_unlock_fn)(m+0xd50);
-        cf_flush(m,1);
-        r=((Alloc)(uintptr_t)cf_pool_alloc_fn)(pool);
-        if (r || !waiting) break;
-        if (first) { const long n=__atomic_add_fetch(&cf_runjobs_waits,1,__ATOMIC_RELAXED);
-                     if (n<=20) { printf("Job counters: RunJobs found the pool full while frees wait: waiting for them (%ld)\n",n); fflush(stdout); } }
-#ifdef _WIN32
-        SwitchToThread();
-#else
-        sched_yield();
-#endif
-    }
-    return r;
+    return ((Alloc)(uintptr_t)cf_pool_alloc_fn)(a[0]);
+}
+static ABI uint64_t cf_runjobs_pool_hook(uint64_t pool) {
+    const uint64_t args[1]={pool};
+    return cf_wait_for_slot(cf_pool_retry(args),cf_pool_retry,args,1,&cf_runjobs_waits,"RunJobs");
 }
 /* WaitForCounterAndFree: the game's wait, then the deferred free (the game's own body frees at once). The wait may
  * suspend this job and resume it on another worker: nothing thread-local is kept across it. */
@@ -2746,10 +3100,39 @@ static int cf_has(const unsigned char *p, size_t n) {
     for (size_t i=0;i+5<=n;++i) if (p[i]==0xbf && p[i+1]==0x50 && p[i+2]==0x0d && !p[i+3] && !p[i+4]) return 1;
     return 0;
 }
-static void install_counter_free(uint64_t image_size) {
-    if (!cf_want) { printf("Job counters: freed at once (BB_COUNTER_FREE=0)\n"); return; }
-    if (!job_layout_ok || job_release_sites[0]<0) { printf("Job counters: freed at once (job manager layout not confirmed)\n"); return; }
-    if (!job_idle_hooked) { printf("Job counters: freed at once (the workers' idle check is not hooked)\n"); return; }
+static int install_counter_free_checked(uint64_t image_size, const Segment *segments, uint64_t ns);
+static void install_counter_free(uint64_t image_size, const Segment *segments, uint64_t ns) {
+#ifdef _WIN32
+    /* The call sites below are found by their bytes: each must be an instruction of the game's code. */
+    RedZoneSegment *loaded=calloc(ns ? ns : 1,sizeof(*loaded));
+    if (!loaded) { printf("Job counters: freed at once (out of memory)\n"); return; }
+    for (uint64_t s=0;s<ns;++s) loaded[s]=(RedZoneSegment){segments[s].address,segments[s].size,segments[s].flags};
+    const int table=red_zone_code_open(image,image_size,loaded,ns);
+    free(loaded);
+    if (!table) { red_zone_code_close(); printf("Job counters: freed at once (no function table to check the call sites)\n"); return; }
+#endif
+    install_counter_free_checked(image_size,segments,ns);
+#ifdef _WIN32
+    red_zone_code_close();
+#endif
+}
+/* A call site found by its bytes: in an executable segment, and (Windows) an instruction start of a listed function.
+ * -1: not code at all (skipped), 0: in code but not an instruction start (the deferral is refused), 1: a call. */
+static int cf_site_kind(uint64_t at, const Segment *segments, uint64_t ns) {
+    int code=0;
+    for (uint64_t s=0;s<ns;++s)
+        if ((segments[s].flags&1) && at-segments[s].address<segments[s].size && segments[s].size-(at-segments[s].address)>=5) code=1;
+    if (!code) return -1;
+#ifdef _WIN32
+    return red_zone_code_start(at);
+#else
+    return 1;
+#endif
+}
+static int install_counter_free_checked(uint64_t image_size, const Segment *segments, uint64_t ns) {
+    if (!cf_want) { printf("Job counters: freed at once (BB_COUNTER_FREE=0)\n"); return 0; }
+    if (!job_layout_ok || job_release_sites[0]<0) { printf("Job counters: freed at once (job manager layout not confirmed)\n"); return 0; }
+    if (!job_idle_hooked) { printf("Job counters: freed at once (the workers' idle check is not hooked)\n"); return 0; }
     int64_t fns[4]; int nf=0;
     for (uint64_t i=0x200;i+8<=image_size;++i) {
         const unsigned char *c=image+i;
@@ -2760,7 +3143,7 @@ static void install_counter_free(uint64_t image_size) {
         int dup=0; for (int n=0;n<nf;++n) dup|=fns[n]==p;
         if (!dup && nf<4) fns[nf++]=p;
     }
-    if (nf!=2) { printf("Job counters: freed at once (%d pool free functions, 2 expected)\n",nf); return; }
+    if (nf!=2) { printf("Job counters: freed at once (%d pool free functions, 2 expected)\n",nf); return 0; }
     /* the first two rel32 calls of each (within 0x40 bytes of the start) */
     int64_t first[2][2]={{-1,-1},{-1,-1}};
     for (int f=0;f<2;++f) {
@@ -2776,7 +3159,7 @@ static void install_counter_free(uint64_t image_size) {
     int wf=-1;
     if (first[0][1]>=0 && first[0][1]==first[1][0]) wf=0;
     else if (first[1][1]>=0 && first[1][1]==first[0][0]) wf=1;
-    if (wf<0) { printf("Job counters: freed at once (FreeCounter / WaitForCounterAndFree not told apart)\n"); return; }
+    if (wf<0) { printf("Job counters: freed at once (FreeCounter / WaitForCounterAndFree not told apart)\n"); return 0; }
     const int64_t fr=fns[1-wf], wfr=fns[wf], wait=first[wf][0];
     /* The worker index's TLS offset global: before the completion, 1.02 has it inline (fs:[0] + [rip+X]), 1.00 calls
      * GetCurrentWorkerThreadIndex (push rbp; mov rbp,rsp; the same) after the job; fs:[0] is gs:[slot] once
@@ -2809,13 +3192,14 @@ static void install_counter_free(uint64_t image_size) {
             if (x!=tls) { tls=x; ++tls_n; }
         }
     }
-    if (tls_n!=1) { printf("Job counters: freed at once (%d worker index globals found, 1 expected)\n",tls_n); return; }
+    if (tls_n!=1) { printf("Job counters: freed at once (%d worker index globals found, 1 expected)\n",tls_n); return 0; }
     cf_tls_var=tls;
     /* the GPU signal table: the slot processing (mov reg,[base+0x208] ... mov reg,[base+0x200] ... two lock xadd and an
      * xchg within 0x140 bytes), and next to it (within 0x2000 bytes) the one function naming +0x2e0 (the table's spin
      * lock) whose callers enter it with lea rdi,[table]: all of them the same table, or none is used */
     {
         uint64_t table=0; int bad=0, proc=0;
+        int64_t lockfns[64]; int nlockfns=0;   /* the functions naming +0x2e0 near a slot processing site */
         for (uint64_t i=0;i+0x140<=image_size && !bad;++i) {
             const unsigned char *x=image+i;
             if (!((x[0]&0xf0)==0x40 && x[1]==0x8b && (x[2]&0xc0)==0x80 && x[3]==0x08 && x[4]==0x02 && !x[5] && !x[6])) continue;
@@ -2833,19 +3217,26 @@ static void install_counter_free(uint64_t image_size) {
                 int64_t f=-1;
                 for (int64_t k=(int64_t)a-1;k>(int64_t)a-0x200 && k>=0;--k) if (!memcmp(image+k,"\x55\x48\x89\xe5",4)) { f=k; break; }
                 if (f<0) continue;
-                for (uint64_t s=5;s+5<=image_size;++s) {
-                    if (image[s]!=0xe8) continue;
-                    int32_t d; memcpy(&d,image+s+1,4);
-                    if ((int64_t)s+5+d!=f) continue;
-                    for (int64_t k=(int64_t)s-1;k>(int64_t)s-0x40 && k>=0;--k)
-                        if (image[k]==0x48 && image[k+1]==0x8d && image[k+2]==0x3d) {
-                            int32_t e; memcpy(&e,image+k+3,4);
-                            const uint64_t t=(uint64_t)(uintptr_t)(image+k+7+e);
-                            if (table && t!=table) bad=1;
-                            table=t; break;
-                        }
-                }
+                int dup=0; for (int n=0;n<nlockfns;++n) dup|=lockfns[n]==f;
+                if (dup) continue;
+                if (nlockfns==(int)(sizeof(lockfns)/sizeof(*lockfns))) { bad=1; break; }
+                lockfns[nlockfns++]=f;
             }
+        }
+        /* their callers in one pass over the image (one pass per candidate before: review 2026-11-27 M3) */
+        for (uint64_t s=5;s+5<=image_size && nlockfns && !bad;++s) {
+            if (image[s]!=0xe8) continue;
+            int32_t d; memcpy(&d,image+s+1,4);
+            const int64_t to=(int64_t)s+5+d;
+            int known=0; for (int n=0;n<nlockfns;++n) known|=lockfns[n]==to;
+            if (!known) continue;
+            for (int64_t k=(int64_t)s-1;k>(int64_t)s-0x40 && k>=0;--k)
+                if (image[k]==0x48 && image[k+1]==0x8d && image[k+2]==0x3d) {
+                    int32_t e; memcpy(&e,image+k+3,4);
+                    const uint64_t t=(uint64_t)(uintptr_t)(image+k+7+e);
+                    if (table && t!=table) bad=1;
+                    table=t; break;
+                }
         }
         if (proc==1 && !bad && table) cf_gpu_table=table;
         printf("Job counters: GPU counter signals %s (table %#llx, %d slot processing sites)\n",cf_gpu_table ? "checked" : "NOT checked",
@@ -2860,7 +3251,7 @@ static void install_counter_free(uint64_t image_size) {
             if (x[0]==0xf0 && x[1]==0x48 && x[2]==0x0f && x[3]==0xc1 && x[5]==0x20) { comp=s; break; }
         }
     }
-    if (comp<0) { printf("Job counters: freed at once (the completion's release site not found)\n"); return; }
+    if (comp<0) { printf("Job counters: freed at once (the completion's release site not found)\n"); return 0; }
     /* The manager lock +0xd50 the completion takes for its lock xadd and the release, and drops after it: 1.02 calls
      * scePthreadMutexLock / Unlock on manager+0xd50 (add rdi,0xd50; call), 1.00 calls ND's own helpers that name
      * +0xd50 themselves (mov edi,0xd50; add rdi,[manager]). The free calls the same two functions with manager+0xd50
@@ -2885,15 +3276,23 @@ static void install_counter_free(uint64_t image_size) {
         if (t<0 || (uint64_t)t+0x20>image_size) continue;
         if (!memcmp(image+k-7,"\x48\x81\xc7\x50\x0d\x00\x00",7) || cf_has(image+t,0x20)) unlock_t=t;
     }
-    if (lock_t<0 || unlock_t<0) { printf("Job counters: freed at once (the manager lock +0xd50 not found at the completion)\n"); return; }
+    if (lock_t<0 || unlock_t<0) { printf("Job counters: freed at once (the manager lock +0xd50 not found at the completion)\n"); return 0; }
     /* The taken job's completion in the worker loop's frame, as the completion reads it right before its lock xadd:
      * 1.02 mov rdi,[rbp+d8] (rbp frame), 1.00 mov rbx,[rsp+d32] (rsp frame). The take: the one call of that same unlock
      * in the worker loop that is followed (within 0x70 bytes) by the test of the taken job's entry (test r15,r15 or
      * test r14,r14; je): the unlock right after the take. */
-    int frame_rbp=-1;
-    if (xa>=4 && image[xa-4]==0x48 && image[xa-3]==0x8b && image[xa-2]==0x7d) { frame_rbp=1; cf_done_off=(int8_t)image[xa-1]; }
-    else for (int64_t k=xa-0x40;k<xa;++k)
-        if (k>=0 && !memcmp(image+k,"\x48\x8b\x9c\x24",4)) { int32_t d; memcpy(&d,image+k+4,4); frame_rbp=0; cf_done_off=d; }
+    /* The load's destination must be the xadd's base register (modrm reg against rm; the xadd is [base+0x20], disp8).
+     * In all six releases every path from a store of that frame slot to the completion passes the take, so the value
+     * the take publishes is the one the completion lowers (review 2026-11-27 B4, checked on the game code). */
+    int frame_rbp=-1, load_reg=-1;
+    if (xa>=4 && image[xa-4]==0x48 && image[xa-3]==0x8b && image[xa-2]==0x7d) {
+        frame_rbp=1; cf_done_off=(int8_t)image[xa-1]; load_reg=(image[xa-2]>>3)&7;
+    } else for (int64_t k=xa-0x40;k<xa;++k)
+        if (k>=0 && !memcmp(image+k,"\x48\x8b\x9c\x24",4)) { int32_t d; memcpy(&d,image+k+4,4); frame_rbp=0; cf_done_off=d; load_reg=(image[k+2]>>3)&7; }
+    if (frame_rbp>=0 && ((image[xa+4]>>6)!=1 || (image[xa+4]&7)!=load_reg || (image[xa+1]&1))) {
+        printf("Job counters: freed at once (the completion's xadd does not lower the counter loaded from the frame)\n");
+        return 0;
+    }
     int64_t take=-1; int ntake=0;
     for (int64_t k=comp-0x2000;k<comp;++k) {
         if (k<0 || image[k]!=0xe8) continue;
@@ -2904,9 +3303,9 @@ static void install_counter_free(uint64_t image_size) {
             if (x[0]==0x4d && x[1]==0x85 && (x[2]==0xff || x[2]==0xf6) && x[3]==0x0f && x[4]==0x84) { take=k; ++ntake; break; }
         }
     }
-    if (frame_rbp<0 || ntake!=1) { printf("Job counters: freed at once (the take: %d sites, frame %s)\n",ntake,frame_rbp<0 ? "not found" : "found"); return; }
+    if (frame_rbp<0 || ntake!=1) { printf("Job counters: freed at once (the take: %d sites, frame %s)\n",ntake,frame_rbp<0 ? "not found" : "found"); return 0; }
     unsigned char *t=near_image_memory(96);
-    if (!t) { printf("Job counters: freed at once (no thunk memory)\n"); return; }
+    if (!t) { printf("Job counters: freed at once (no thunk memory)\n"); return 0; }
     {   /* the take: pass the frame (1.02 rbp, 1.00 the caller's rsp) and go to cf_take_hook */
         unsigned char *k=t+64; int n=0;
         if (frame_rbp) { k[n++]=0x48; k[n++]=0x89; k[n++]=0xee; }                       /* mov rsi, rbp */
@@ -2924,7 +3323,7 @@ static void install_counter_free(uint64_t image_size) {
         for (int64_t k=(int64_t)i-4;k>(int64_t)i-0x180;--k) if (!memcmp(image+k,"\x55\x48\x89\xe5",4)) { p=k; break; }
         if (p>=0 && p!=al) { al=p; ++nal; }
     }
-    if (nal!=1) { printf("Job counters: freed at once (%d counter allocators found, 1 expected)\n",nal); return; }
+    if (nal!=1) { printf("Job counters: freed at once (%d counter allocators found, 1 expected)\n",nal); return 0; }
     cf_alloc_fn=(uint64_t)(uintptr_t)(image+al);
     /* the pool's slot allocator: the calls right after add rdi,0xae0 (manager+0xae0 = the pool), all to one function:
      * one inside AllocateCounter, the others RunJobs' inlined allocation (re-pointed) */
@@ -2941,7 +3340,76 @@ static void install_counter_free(uint64_t image_size) {
     }
     if (pool_bad || pool_fn<0 || npool!=nrj+1 || nrj<1 || nrj>4) {
         printf("Job counters: freed at once (pool allocator calls: %d, RunJobs sites %d%s)\n",npool,nrj,pool_bad ? ", several targets" : "");
-        return;
+        return 0;
+    }
+    /* The pool layout cf_flush's own steps use (review 2026-11-27 A3), as FreeCounter's own code has it within 0x200
+     * bytes: the pool at manager+0xae0 (lea), the slots' base at +0xc00 (= pool+0x120; mov), the slot index by sar 7
+     * (0x80-byte slots), the pool's spin lock taken with lock cmpxchg. */
+    {
+        const unsigned char *f=image+fr;
+        int lea=0, base=0, sar=0, spin=0;
+        for (int i=0;i+8<=0x200 && (uint64_t)fr+0x200<=image_size;++i) {
+            for (int k=2;k<=3;++k) {
+                if (f[i]==0x8d && !memcmp(f+i+k,"\xe0\x0a\x00\x00",4)) lea=1;
+                if (f[i]==0x8b && !memcmp(f+i+k,"\x00\x0c\x00\x00",4)) base=1;
+            }
+            if ((f[i]==0x48 || f[i]==0x49) && f[i+1]==0xc1 && (f[i+2]&0xf8)==0xf8 && f[i+3]==7) sar=1;
+            if (f[i]==0xf0 && (f[i+1]&0xf0)==0x40 && f[i+2]==0x0f && f[i+3]==0xb1) spin=1;
+        }
+        if (!lea || !base || !sar || !spin) {
+            printf("Job counters: freed at once (FreeCounter's pool layout not confirmed: pool %d, slots %d, stride %d, spin lock %d)\n",
+                   lea,base,sar,spin);
+            return 0;
+        }
+    }
+    /* Each RunJobs site holds the pool lock +0xc10 (cf_flush frees by the pool's own steps there): the nearest call
+     * before it of AllocateCounter's own pool lock or unlock (the calls around its pool allocation) is the lock, and
+     * the nearest after it the unlock. */
+    {
+        int64_t ap=-1, plock=-1, punlock=-1;
+        for (int64_t i=al;i<al+0x180 && ap<0;++i)
+            if (image[i]==0xe8 && i>=7 && !memcmp(image+i-7,"\x48\x81\xc7\xe0\x0a\x00\x00",7)) ap=i;
+        for (int64_t k=ap-1;ap>0 && k>ap-0x100 && plock<0;--k)
+            if (image[k]==0xe8) { int32_t d; memcpy(&d,image+k+1,4); plock=k+5+d; }
+        for (int64_t k=ap+5;ap>0 && k<ap+0x100 && punlock<0;++k)
+            if (image[k]==0xe8) { int32_t d; memcpy(&d,image+k+1,4); punlock=k+5+d; }
+        for (int r=0;r<nrj;++r) {
+            int64_t before=-1, after=-1;
+            for (int64_t k=rj_site[r]-1;k>rj_site[r]-0x200 && k>=0 && before<0;--k)
+                if (image[k]==0xe8) { int32_t d; memcpy(&d,image+k+1,4); if (k+5+d==plock || k+5+d==punlock) before=k+5+d; }
+            for (int64_t k=rj_site[r]+5;k<rj_site[r]+0x200 && (uint64_t)k+5<=image_size && after<0;++k)
+                if (image[k]==0xe8) { int32_t d; memcpy(&d,image+k+1,4); if (k+5+d==plock || k+5+d==punlock) after=k+5+d; }
+            if (plock<0 || punlock<0 || plock==punlock || before!=plock || after!=punlock) {
+                printf("Job counters: freed at once (RunJobs' pool allocation at %#" PRIx64 " not inside the pool lock)\n",(uint64_t)rj_site[r]);
+                return 0;
+            }
+        }
+    }
+    /* The call sites of FreeCounter, WaitForCounterAndFree and AllocateCounter (call or jmp rel32): only in executable
+     * segments, and each must be an instruction start (review 2026-11-27 A4: a chance e8/e9 + rel32 in data or
+     * inside another instruction would be rewritten). Collected first: one that is not refuses the whole deferral. */
+    uint64_t *site_at=NULL; unsigned char *site_which=NULL; size_t nsites=0, site_cap=0; int skipped=0;
+    for (uint64_t i=0;i+5<=image_size;++i) {
+        if (image[i]!=0xe8 && image[i]!=0xe9) continue;
+        int32_t d; memcpy(&d,image+i+1,4);
+        const int64_t to=(int64_t)i+5+d;
+        const int which=to==fr ? 0 : to==wfr ? 1 : to==al ? 2 : -1;
+        if (which<0) continue;
+        const int kind=cf_site_kind(i,segments,ns);
+        if (kind<0) { ++skipped; continue; }
+        if (!kind) {
+            printf("Job counters: freed at once (a call of a counter function at %#" PRIx64 " is not an instruction start)\n",i);
+            free(site_at); free(site_which); return 0;
+        }
+        if (nsites==site_cap) {
+            site_cap=site_cap ? site_cap*2 : 256;
+            uint64_t *a=realloc(site_at,site_cap*sizeof(*a));
+            if (a) site_at=a;
+            unsigned char *w=a ? realloc(site_which,site_cap) : NULL;
+            if (!a || !w) { printf("Job counters: freed at once (out of memory)\n"); free(site_at); free(site_which); return 0; }
+            site_which=w;
+        }
+        site_at[nsites]=i; site_which[nsites++]=(unsigned char)which;
     }
     cf_pool_alloc_fn=(uint64_t)(uintptr_t)(image+pool_fn);
     t[0]=0x48; t[1]=0xb8; memcpy(t+2,&h1,8); t[10]=0xff; t[11]=0xe0;          /* movabs rax, cf_free_hook; jmp rax */
@@ -2957,16 +3425,14 @@ static void install_counter_free(uint64_t image_size) {
     cf_completion_ret=(uint64_t)(uintptr_t)(image+comp+5);
     cf_lock_fn=(uintptr_t)(image+lock_t); cf_unlock_fn=(uintptr_t)(image+unlock_t);
     int sites[3]={0,0,0};
-    for (uint64_t i=0;i+5<=image_size;++i) {
-        if (image[i]!=0xe8 && image[i]!=0xe9) continue;
-        int32_t d; memcpy(&d,image+i+1,4);
-        const int64_t to=(int64_t)i+5+d;
-        int which=to==fr ? 0 : to==wfr ? 1 : to==al ? 2 : -1;
-        if (which<0) continue;
+    for (size_t n=0;n<nsites;++n) {
+        const uint64_t i=site_at[n]; const int which=site_which[n];
         const int32_t nd=(int32_t)((int64_t)(uintptr_t)(t+16*which)-(int64_t)(uintptr_t)(image+i+5));
         memcpy(image+i+1,&nd,4);
         ++sites[which];
     }
+    free(site_at); free(site_which);
+    if (skipped) printf("Job counters: %d byte matches of a counter call outside the code left as they are\n",skipped);
     {
         const int32_t nd=(int32_t)((int64_t)(uintptr_t)(t+64)-(int64_t)(uintptr_t)(image+take+5));
         memcpy(image+take+1,&nd,4);
@@ -2977,6 +3443,7 @@ static void install_counter_free(uint64_t image_size) {
     printf("Job counters: freed once no job can still lower them (FreeCounter %#" PRIx64 " %d sites, WaitForCounterAndFree %#"
            PRIx64 " %d sites, AllocateCounter %#" PRIx64 " %d sites, RunJobs' pool allocation %d sites, completion release %#" PRIx64
            "; BB_COUNTER_FREE=0: off)\n",(uint64_t)fr,sites[0],(uint64_t)wfr,sites[1],(uint64_t)al,sites[2],nrj,(uint64_t)comp);
+    return 1;
 }
 /* The job system's counter wait (corelib job scheduling: until [counter+0x20] == or <= a target):
  * a job worker that finds the counter not there yet suspends its job (SuspendJob) and retries when
@@ -3376,29 +3843,19 @@ static void patch_package_load_slice(uint64_t image_size) {
     memcpy(image+site+4,&disp,4);
     printf("Package loads: blocking-load time slice 1 s -> %.1f ms (%#" PRIx64 ")\n",slice*1000.0f,(uint64_t)site);
 }
-/* Restarts the game through run.sh (the settings menu: a new render resolution is a patch
- * applied at start). Descriptors are closed first so the old GPU device and its memory are
- * released before the new process opens its own. */
+/* Restarts the game (the in-game menu's "Apply and restart", loading another save): the process ends with
+ * RUNTIME_RESTART_EXIT and run.py, which waits for it, starts the game again with the options as bbport.ini has them
+ * now. The launcher's pipe and job stay those of run.py. */
+#define RUNTIME_RESTART_EXIT 102
 void runtime_restart(void) {
     fflush(NULL);
+    runtime_savedata_finish_for_exit(); /* a save being written finishes first (runtime_savedata.c) */
 #ifdef _WIN32
-    /* run.py sets BB_RESTART_COMMAND: the launch command line, started again (new patches). */
-    const char *command=getenv("BB_RESTART_COMMAND");
     puts("Runtime: restarting through run.py");
-    if (!command || !*command) { fputs("runtime_restart: BB_RESTART_COMMAND is not set\n",stderr); _exit(1); }
-    char *line=_strdup(command);
-    /* Same output handles: a launcher reading the game's log keeps reading the new launch. */
-    STARTUPINFOA startup={.cb=sizeof(startup),.dwFlags=STARTF_USESTDHANDLES,
-                          .hStdInput=GetStdHandle(STD_INPUT_HANDLE),.hStdOutput=GetStdHandle(STD_OUTPUT_HANDLE),
-                          .hStdError=GetStdHandle(STD_ERROR_HANDLE)};
-    PROCESS_INFORMATION process;
-    if (!line || !CreateProcessA(NULL,line,NULL,NULL,TRUE,0,NULL,NULL,&startup,&process)) {
-        fprintf(stderr,"runtime_restart: CreateProcess failed (%lu)\n",GetLastError()); _exit(1);
-    }
-    CloseHandle(process.hThread); CloseHandle(process.hProcess);
-    /* The new launch waits for this process's GPU device to go away (run.py --after). */
-    if (gpu_enabled) bbgpu_release_presents(); /* even presents: else that never happens */
-    TerminateProcess(GetCurrentProcess(),0);
+    fflush(NULL);
+    if (gpu_enabled) bbgpu_release_presents(); /* even presents: else the process never ends */
+    runtime_output_flush();
+    TerminateProcess(GetCurrentProcess(),RUNTIME_RESTART_EXIT);
 #else
     puts("Runtime: restarting through run.sh");
     syscall(SYS_close_range, 3u, ~0u, 0u);
@@ -3414,9 +3871,89 @@ static DWORD WINAPI isa_stats_thread(void *unused) {
     (void)unused;
     for (;;) { Sleep(30000); if (isa_table) isa_rewrite_report(isa_table, stdout); }
 }
+
+/* The port's console output (stdout and stderr) goes into a pipe of its own with a large buffer,
+ * which a writer thread copies to where the output went before (the launcher's pipe, a log file or
+ * a console). A thread that prints never waits for that destination: the launcher's pipe holds
+ * about 4 KB and its reader is a Python thread, so a full pipe held the printing thread (the
+ * present thread's 5-second frame stats, the GPU thread's draw preparation line, the frame thread's
+ * trace) until the launcher read it, and with frames shown as soon as they are done that was a
+ * visible late frame every 5 seconds. One pipe for both streams keeps the lines in order;
+ * runtime_output_flush() lets the writer finish before the process ends (every exit and crash
+ * path). BB_DIRECT_OUTPUT=1: write straight through as before. */
+static HANDLE output_read = NULL, output_target = NULL;
+static HANDLE output_thread = NULL;
+static DWORD WINAPI output_writer(void *unused) {
+    (void)unused;
+    static char buffer[1 << 16];
+    int target_ok = 1;
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(output_read, buffer, sizeof(buffer), &got, NULL) || !got) return 0;
+        for (DWORD at = 0; target_ok && at < got;) {
+            DWORD put = 0;
+            if (!WriteFile(output_target, buffer + at, got - at, &put, NULL)) target_ok = 0; /* gone: drop */
+            at += put;
+        }
+    }
+}
+/* The process is about to end: the console streams are closed, so the writer reads what is left, then the end of
+ * the pipe, and stops; waited for at most 2 s. (42299e98 asked the pipe how much was left, PeekNamedPipe, which
+ * waited behind the writer's own pending ReadFile on that handle (synchronous I/O on one file object runs one call
+ * at a time) for good: every exit through it hung, the launcher's 'bb-probe --controller-info' included.) */
+void runtime_output_flush(void) {
+    if (!output_thread) return; /* not redirected (BB_DIRECT_OUTPUT=1, or the start failed) */
+    static volatile LONG closed;
+    if (!InterlockedExchange(&closed, 1)) {
+        fflush(NULL);
+        _close(1);
+        _close(2);
+    }
+    if (output_thread) WaitForSingleObject(output_thread, 2000);
+}
+static void output_start(void) {
+    const char *direct = getenv("BB_DIRECT_OUTPUT");
+    if (direct && direct[0] == '1') return;
+    /* The CRT's own handles behind fd 1 and fd 2. Run by the launcher (stderr=STDOUT) both can be the same
+     * handle, which _dup2 would close twice (the second time possibly a reused value): the originals are kept
+     * from being closed while the descriptors move; the writer thread then owns stdout's original. */
+    const HANDLE out = (HANDLE)_get_osfhandle(1), err = (HANDLE)_get_osfhandle(2);
+    if (!out || out == INVALID_HANDLE_VALUE) return;
+    HANDLE write_end = NULL;
+    if (!CreatePipe(&output_read, &write_end, NULL, 16u << 20)) { output_read = NULL; return; }
+    output_target = out;
+    output_thread = CreateThread(NULL, 0, output_writer, NULL, 0, NULL);
+    if (!output_thread) { CloseHandle(output_read); CloseHandle(write_end); output_read = NULL; return; }
+    fflush(NULL);
+    /* the same text/binary mode as the streams had (text: LF -> CRLF, as before) */
+    const int mode = _setmode(1, _O_BINARY);
+    _setmode(1, mode);
+    const int fd = _open_osfhandle((intptr_t)write_end, mode == -1 ? _O_TEXT : mode);
+    if (fd < 0) { /* the writer gets the pipe's end at once and stops; the streams stay as they were */
+        CloseHandle(write_end); CloseHandle(output_thread); output_thread = NULL; return;
+    }
+    SetHandleInformation(out, HANDLE_FLAG_PROTECT_FROM_CLOSE, HANDLE_FLAG_PROTECT_FROM_CLOSE);
+    const int err_separate = err && err != INVALID_HANDLE_VALUE && err != out;
+    if (err_separate) SetHandleInformation(err, HANDLE_FLAG_PROTECT_FROM_CLOSE, HANDLE_FLAG_PROTECT_FROM_CLOSE);
+    _dup2(fd, 1);
+    _dup2(fd, 2);
+    _close(fd);
+    SetHandleInformation(out, HANDLE_FLAG_PROTECT_FROM_CLOSE, 0);
+    if (err_separate) { SetHandleInformation(err, HANDLE_FLAG_PROTECT_FROM_CLOSE, 0); CloseHandle(err); }
+    SetStdHandle(STD_OUTPUT_HANDLE, (HANDLE)_get_osfhandle(1));
+    SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(2));
+    atexit(runtime_output_flush);
+}
+#else
+void runtime_output_flush(void) { fflush(NULL); } /* no writer thread: straight through */
 #endif
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
+#ifdef _WIN32
+    output_start();
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+#endif
 #ifndef _WIN32
     /* Keep host heap objects handed to the guest (thread handles, TLS) in the
        non-PIE brk heap, i.e. below 1 TiB: the guest packs pointers into 40 bits. */
@@ -3424,35 +3961,37 @@ int main(int argc, char **argv) {
     mallopt(M_MMAP_THRESHOLD,32*1024*1024);
 #endif
 #ifdef _WIN32
-    /* DLSS rework 12 (BB_SCALED_BEFORE_POST=1; unset: on for FSR 3.1 / FSR 4, below): Quality .. Performance upscale before the game's
+    /* DLSS rework 12 (bb_scaled_before_post, gpu/shim/bbport_upscaler_order.h): Quality .. Performance upscale
+     * before the game's
      * post-processing. The game is then patched to the OUTPUT size like Native (its post effects, HUD and display
      * buffer at full size) and only the scene's passes are drawn at the render size, into reduced stand-ins
      * (SceneTargets); the upscaler runs on the HDR scene before the post (TemporalUpscaler::Run). Set up here,
-     * before anything reads the sizes: BB_SCENE_SIZE takes the render size, BB_RENDER_RES the output size. */
+     * before anything reads the sizes: BB_SCENE_SIZE takes the render size, BB_RENDER_RES the output size
+     * (only in this process: after the menu's Apply and restart, run.py starts the game from the store again and
+     * the order is decided anew, for the upscaler chosen then). */
     {
-        const char *on = getenv("BB_SCALED_BEFORE_POST"), *render = getenv("BB_RENDER_RES"), *output = getenv("BB_OUTPUT_RES");
-        /* FSR quality fix 1 (2026-11-22): unset = by upscaler. FSR 3.1 and FSR 4 (BB_UPSCALER fsr3 / fsr4 / fsr411)
-         * take the scene before the game's motion blur, depth of field, bloom and tone map, as AMD's integration
-         * guide asks: on the finished 8-bit frame FSR 3.1 dropped its history in fast motion (the game's motion blur
-         * moves colour against the motion vectors) and showed the blurred low-res frame (U3 horse ride). DLSS, XeSS
-         * and TAA keep the old order. BB_SCALED_BEFORE_POST=0 / 1: off / on for every upscaler. */
-        const char *upscaler = getenv("BB_UPSCALER");
-        const int fsr = upscaler && (!strcmp(upscaler, "fsr3") || !strcmp(upscaler, "fsr4") || !strcmp(upscaler, "fsr411"));
-        const int wanted = on && on[0] ? on[0] == '1' : fsr;
+        const char *render = getenv("BB_RENDER_RES"), *output = getenv("BB_OUTPUT_RES"), *upscaler = getenv("BB_UPSCALER");
+        const char *on = getenv("BB_SCALED_BEFORE_POST");
         unsigned rw = 0, rh = 0, ow = 0, oh = 0;
-        if (wanted && render && output && sscanf(render, "%ux%u", &rw, &rh) == 2 &&
-            sscanf(output, "%ux%u", &ow, &oh) == 2 && rw && rh && (rw < ow || rh < oh) && rw <= ow && rh <= oh) {
+        /* (the patched sizes compared, as the scene size and the upscaler do: bb_render_scaled, bbport_sizes.h) */
+        const int scaled = bb_size_parse(render, &rw, &rh) && bb_size_parse(output, &ow, &oh) &&
+                           bb_render_scaled(rw, rh, ow, oh) == 1;
+        /* (the upscale before the post needs the renderer's native-before-post path, which BB_NATIVE_BEFORE_POST=0 turns
+         * off: the scaled mode then goes after the post, the game patched to the render size) */
+        const char *native_before = getenv("BB_NATIVE_BEFORE_POST");
+        if (scaled && bb_scaled_before_post(upscaler ? upscaler : "") && !(native_before && native_before[0] == '0')) {
             char scene[32], out[32];
             snprintf(scene, sizeof(scene), "%ux%u", rw, rh);
             snprintf(out, sizeof(out), "%s", output);
             _putenv_s("BB_SCENE_SIZE", scene);
             _putenv_s("BB_RENDER_RES", out);
-            printf("Render resolution: scene %s upscaled to %s before the post-processing (BB_SCALED_BEFORE_POST=%s): "
-                   "the game runs at the output size\n", scene, out, on && on[0] ? "1" : "unset, on for FSR");
-        } else if (render && output && sscanf(render, "%ux%u", &rw, &rh) == 2 &&
-                   sscanf(output, "%ux%u", &ow, &oh) == 2 && (rw < ow || rh < oh)) {
-            printf("Render resolution: %s upscaled to %s after the post-processing (BB_SCALED_BEFORE_POST=%s)\n",
-                   render, output, on && on[0] ? on : "unset: before it for FSR 3.1 / FSR 4 only");
+            printf("Render resolution: scene %s upscaled to %s before the post-processing (BB_UPSCALER=%s, "
+                   "BB_SCALED_BEFORE_POST=%s): the game runs at the output size\n", scene, out,
+                   upscaler ? upscaler : "unset", on && on[0] ? on : "unset");
+        } else if (scaled) {
+            printf("Render resolution: %s upscaled to %s after the post-processing (BB_UPSCALER=%s, "
+                   "BB_SCALED_BEFORE_POST=%s): the game runs at the render size\n", render, output,
+                   upscaler ? upscaler : "unset", on && on[0] ? on : "unset");
         }
     }
 #endif
@@ -3475,7 +4014,7 @@ int main(int argc, char **argv) {
 #endif
     int cpu_only = 0, strict_imports = 0, list_missing = 0;
     unsigned timeout_seconds = 10;
-    const char *content_profile=NULL, *app0=NULL, *user_dir=NULL, *patch_file=NULL, *guest_argv_file=NULL, *trophy_dir=NULL, *isa_file=NULL;
+    const char *content_profile=NULL, *app0=NULL, *user_dir=NULL, *patch_file=NULL, *cheats_file=NULL, *guest_argv_file=NULL, *trophy_dir=NULL, *isa_file=NULL;
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--cpu-only")) cpu_only = 1;
         else if (!strcmp(argv[i], "--strict-imports")) strict_imports = 1;
@@ -3484,6 +4023,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--app0") && i+1<argc) app0=argv[++i];
         else if (!strcmp(argv[i], "--user") && i+1<argc) user_dir=argv[++i];
         else if (!strcmp(argv[i], "--patches") && i+1<argc) patch_file=argv[++i];
+        else if (!strcmp(argv[i], "--cheats") && i+1<argc) cheats_file=argv[++i];
         else if (!strcmp(argv[i], "--guest-argv") && i+1<argc) guest_argv_file=argv[++i];
         else if (!strcmp(argv[i], "--trophies") && i+1<argc) trophy_dir=argv[++i];
         else if (!strcmp(argv[i], "--isa-rewrite") && i+1<argc) isa_file=argv[++i];
@@ -3519,6 +4059,7 @@ int main(int argc, char **argv) {
             runtime_savedata_configure(id);
         char serial[16]="", title[128]="", version[16]="";
         sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
+        if (!runtime_title_id_shape(serial)) serial[0]=0;
         sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
         sfo_value(sfo,"APP_VER",version,sizeof(version),NULL);
         bbnet_configure(app0,serial,title,version);
@@ -3529,6 +4070,10 @@ int main(int argc, char **argv) {
     SYSTEM_INFO system_info; GetSystemInfo(&system_info); page_size = system_info.dwPageSize;
     AddVectoredExceptionHandler(1, vectored_fault);
     SetUnhandledExceptionFilter(unhandled_fault);
+    signal(SIGABRT, on_abort_signal);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    _set_invalid_parameter_handler(on_invalid_parameter);
+    _set_purecall_handler(on_pure_call);
     if (getenv("BB_STRICT_HANDLES")) {
         PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY strict={0};
         strict.RaiseExceptionOnInvalidHandleReference=1;
@@ -3552,6 +4097,7 @@ int main(int argc, char **argv) {
 #endif
     FILE *f = fopen(argv[1], "rb");
     if (!f) fail("cannot open boot file; run prepare.py first");
+    boot_file_reading = argv[1];
     char magic[8];
     if (fread(magic, 1, 8, f) != 8 || (memcmp(magic, "BBPROBE1", 8) && memcmp(magic, "BBPROBE2", 8) && memcmp(magic,"BBPROBE3",8) && memcmp(magic,"BBPROBE4",8) && memcmp(magic,"BBPROBE5",8))) fail("bad boot file signature");
     uint64_t size = read64(f), entry = read64(f), ns = read64(f), nr = read64(f);
@@ -3697,6 +4243,7 @@ int main(int argc, char **argv) {
 #endif
     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
     fclose(f);
+    boot_file_reading = NULL;
     if (isa_table && isa_table_matches(isa_table, image, size)) {
         fprintf(stderr, "STOP: the rewrite table %s was made for another image (delete it; run.py makes it again)\n", isa_file);
         exit(24);
@@ -3707,12 +4254,31 @@ int main(int argc, char **argv) {
         snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0 ? app0 : ".");
         sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
         sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
+        /* (the shader cache's folder is <title id>-<build>: only a real title id, runtime_savedata.c) */
+        if (!runtime_title_id_shape(serial)) snprintf(serial,sizeof(serial),"UNKNOWN");
         sfo_value(sfo,"ATTRIBUTE",NULL,0,&attributes);
         uint64_t sdk=0;
         if (procparam) memcpy(&sdk,image+procparam+16,8); /* procparam: size, magic, count, sdk_version */
         BbGpuConfig gpu={title,serial,user_dir ? user_dir : "user",(uint32_t)sdk,attributes,1920,1080};
         gpu_enabled=1; /* page tracking starts while the rasterizer registers guest memory */
 #ifdef _WIN32
+        /* NVIDIA's CUDA JIT cache for DLSS (NGX JIT-compiles its CUDA kernels when it makes the DLSS feature): in the
+         * port's cache folder unless set. The default one (%APPDATA%/NVIDIA/ComputeCache) stored no new entries on the
+         * test PC, and the creation took 10-11 s at every start (2026-11-27 runs d1, d2, c1); with a folder of its own the
+         * second start found the kernels: 128 ms (run c2). Set before the GPU library loads NGX and CUDA. */
+        if (!getenv("CUDA_CACHE_PATH")) {
+            char cuda_cache[1024];
+            snprintf(cuda_cache,sizeof(cuda_cache),"%s/cache/cuda",user_dir ? user_dir : "user");
+            for (char *c=cuda_cache;*c;++c) if (*c=='/') *c=0x5c; /* backslash */
+            CreateDirectoryA(cuda_cache,NULL);
+            SetEnvironmentVariableA("CUDA_CACHE_PATH",cuda_cache);
+            _putenv_s("CUDA_CACHE_PATH",cuda_cache);
+            if (!getenv("CUDA_CACHE_MAXSIZE")) {
+                SetEnvironmentVariableA("CUDA_CACHE_MAXSIZE","1073741824");
+                _putenv_s("CUDA_CACHE_MAXSIZE","1073741824");
+            }
+            printf("DLSS: CUDA kernel cache in %s (CUDA_CACHE_PATH)\n",cuda_cache);
+        }
         bbgpu_thread_stack_dump=runtime_dump_thread_stacks;
         /* Never in Windows' efficiency mode (EcoQoS): it slows and moves the threads of processes
          * it judges to be in the background, onto efficiency cores on hybrid CPUs (BB_PCORES=0:
@@ -3765,6 +4331,9 @@ int main(int argc, char **argv) {
         memcpy(image + relocs[i].target, &value, 8);
     }
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
+    /* The game's cheats (run.py: scripts/cheats.py's table): read here, with the code as the game's file has it;
+     * their stubs go in after the passes below (runtime_cheats_install). */
+    runtime_cheats_load(cheats_file, image, size);
     install_guest_hooks(segments, ns);
     {
         uint64_t image_end=0;
@@ -3779,12 +4348,14 @@ int main(int argc, char **argv) {
         install_job_idle_yield(image_end);
         patch_eop_tick_wait(image_end);
         patch_collection_skip(image_end);
+        patch_u2_title_level(image_end);
+        patch_u3_title_level(image_end);
         patch_unlock_chapters(image_end);
         patch_u1_sticky(image_end);
         patch_u1_frame_time(image_end);
         patch_job_sleep(image_end);
         install_job_resume_wake(image_end);
-        install_counter_free(image_end);
+        install_counter_free(image_end,segments,ns);
         patch_job_lock_wait(image_end);
         patch_particle_spawner_null(image_end);
         patch_texture_heap_top(image_end);
@@ -3793,7 +4364,7 @@ int main(int argc, char **argv) {
         patch_rdtsc(image_end);
         /* Ultrawide and field of view (runtime_ultrawide.c): the code segment at address 0. */
         for (uint64_t s=0;s<ns;++s)
-            if ((segments[s].flags&1) && segments[s].address==0) { runtime_patch_ultrawide(image, segments[s].size, image_end); runtime_patch_resolution(image, segments[s].size, image_end); runtime_patch_projection_jitter(image, segments[s].size); break; }
+            if ((segments[s].flags&1) && segments[s].address==0) { runtime_patch_ultrawide(image, segments[s].size, image_end); runtime_patch_resolution(image, segments[s].size, image_end); runtime_patch_sun_shadows(image, segments[s].size, image_end); runtime_patch_projection_jitter(image, segments[s].size); break; }
         /* The movie manager's Start (the ultrawide switch to 16:9 before a movie, when frames fill the window; the
          * fast boot's logo skip, BB_SKIP_INTRO=1). */
         if (runtime_ultrawide_fill || skip_intro_on()) patch_movie_start(image_end);
@@ -3819,8 +4390,29 @@ int main(int argc, char **argv) {
     }
 #ifdef _WIN32
     printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
-    /* Last code patch: Windows exception frames and the red zone of leaf functions (red_zone.c). */
+#endif
+    /* The cheats' code sites get their stubs (runtime_cheats.c): after every pass above, which read the game's code
+     * by its bytes, and only where a site still holds the instructions the table has. */
+#ifdef _WIN32
     {
+        RedZoneSegment *loaded=calloc(ns ? ns : 1,sizeof(*loaded));
+        if (!loaded) fail("allocation failed");
+        for (uint64_t s=0;s<ns;++s) loaded[s]=(RedZoneSegment){segments[s].address,segments[s].size,segments[s].flags};
+        const int table=red_zone_code_open(image,size,loaded,ns);
+        free(loaded);
+        runtime_cheats_install(table ? red_zone_code_keeps_red : NULL);
+        red_zone_code_close();
+    }
+#else
+    runtime_cheats_install(NULL);
+#endif
+#ifdef _WIN32
+    /* Last code patch: Windows exception frames and the red zone of leaf functions (red_zone.c). It keeps an
+     * instruction boundary where the cheats' stubs jump back into the code. */
+    {
+        uint64_t stub_targets[128];
+        const unsigned stub_target_count=runtime_cheats_targets(stub_targets,128);
+        for (unsigned t=0;t<stub_target_count;++t) red_zone_keep_target(stub_targets[t]);
         RedZoneSegment *loaded=calloc(ns ? ns : 1,sizeof(*loaded));
         if (!loaded) fail("allocation failed");
         for (uint64_t s=0;s<ns;++s) loaded[s]=(RedZoneSegment){segments[s].address,segments[s].size,segments[s].flags};
@@ -3828,6 +4420,9 @@ int main(int argc, char **argv) {
         free(loaded);
     }
 #endif
+    /* The cheats' sites as the passes left them (a cheat missing a part stays off, all of it), before the image is
+     * protected. */
+    runtime_cheats_check();
     protect(traps, round_page((import_count + 1) * 32), 5);
     protect(image, round_page(size), 0);
     int executable_entry = 0;
@@ -3868,9 +4463,10 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     SetThreadDescription(GetCurrentThread(),L"bb:GuestMain");   /* found by name by the sampler (BB_HITCH_MS) */
     if (getenv("BB_WATCH")) CloseHandle(CreateThread(NULL,0,watch_thread,getenv("BB_WATCH"),0,NULL));
-    if (getenv("BB_KEEP_BYTES") && *getenv("BB_KEEP_BYTES"))
-        CloseHandle(CreateThread(NULL,0,keep_bytes_thread,getenv("BB_KEEP_BYTES"),0,NULL));
 #endif
+    /* The cheats (runtime_cheats.c): which ones can be switched while the game runs, now that its code is as it will
+     * run; the thread that keeps the debug switches set. */
+    runtime_cheats_start(game_frame_hooked);
     /* argv: the executable and, after sceSystemServiceLoadExec, the arguments it was given
      * as its argv (--guest-argv: one per line, argv[0] first). */
     struct { uint64_t argc; const char *argv[34]; } params = {1, {"/app0/eboot.bin", NULL}};

@@ -533,13 +533,15 @@ static uint32_t menu_mouse_buttons(const bool *k, uint32_t mouse, uint64_t now) 
         SDL_GetMouseState(&mx,&my);
         SDL_GetWindowSize(w,&ww,&wh);
         if (ww<=0 || wh<=0) return 0;
-        if (bbgpu_frame_fills_window()) {   /* a play frame over the whole window */
+        bbgpu_window_to_picture(&mx,&my,&ww,&wh);   /* port: a scaled fullscreen picture (Fullscreen resolution) */
+        const int fill=bbgpu_frame_fills_window(&mx,&my,&ww,&wh);   /* port: 1 a play frame over the whole window, 2 Always fill's menu (not squeezed) */
+        if (fill) {
             ux=mx/(float)ww*UI_WIDTH; uy=my/(float)wh*UI_HEIGHT;
             /* (16:10, Vert+: its UI is squeezed back to 16:9 vertically, runtime_ultrawide_scale < 0: the UI's height is that share of the window's) */
-            if (runtime_ultrawide_scale<0.0f) { const float sv=-runtime_ultrawide_scale; uy=(my-(float)wh*(1.0f-sv)*0.5f)/((float)wh*sv)*UI_HEIGHT; }
+            if (fill==1 && runtime_ultrawide_scale<0.0f) { const float sv=-runtime_ultrawide_scale; uy=(my-(float)wh*(1.0f-sv)*0.5f)/((float)wh*sv)*UI_HEIGHT; }
             /* (ultrawide, Hor+: the UI is squeezed back to 16:9 sideways, 0 < scale < 1: the UI's width is that share of the window's; the pause menus over
              * gameplay were read as stretched over the whole width: off by 60 at the Controls page's values on 21:9) */
-            else if (runtime_ultrawide_scale>0.0f && runtime_ultrawide_scale<0.999f) { const float sh=runtime_ultrawide_scale; ux=(mx-(float)ww*(1.0f-sh)*0.5f)/((float)ww*sh)*UI_WIDTH; }
+            else if (fill==1 && runtime_ultrawide_scale>0.0f && runtime_ultrawide_scale<0.999f) { const float sh=runtime_ultrawide_scale; ux=(mx-(float)ww*(1.0f-sh)*0.5f)/((float)ww*sh)*UI_WIDTH; }
         }
         else {
             const float scale=fminf((float)ww/UI_WIDTH,(float)wh/UI_HEIGHT);
@@ -1321,6 +1323,7 @@ static void u3_page(uint64_t self, uint64_t image) {
  * focus. Hidden pages are updated too: requiring the cursor inside the child keeps a page behind a dialog from taking it. */
 static volatile uint64_t u2_host;
 static volatile uint64_t u2_nopage_us;   /* the last jump found no focused page (a Yes/No over the menu): the d-pad steps for a second */
+uint64_t runtime_menumouse_u2_host_now(void) { return u2_host; } /* runtime_start.c: the title's Continue */
 void runtime_menumouse_u2_host(uint64_t host) {
     if (host!=u2_host) printf("Menu mouse: Uncharted 2 menu host %#llx (direct jump to the row under the cursor)\n",(unsigned long long)host);
     u2_host=host;
@@ -1433,13 +1436,15 @@ static uint32_t u3_menu_buttons(uint32_t mouse, uint64_t now) {
         SDL_GetMouseState(&mx,&my);
         SDL_GetWindowSize(w,&ww,&wh);
         if (ww<=0 || wh<=0) return 0;
-        if (bbgpu_frame_fills_window()) {   /* a play frame over the whole window */
+        bbgpu_window_to_picture(&mx,&my,&ww,&wh);   /* port: a scaled fullscreen picture (Fullscreen resolution) */
+        const int fill=bbgpu_frame_fills_window(&mx,&my,&ww,&wh);   /* port: 1 a play frame over the whole window, 2 Always fill's menu (not squeezed) */
+        if (fill) {
             ux=mx/(float)ww*UI_WIDTH; uy=my/(float)wh*UI_HEIGHT;
             /* (16:10, Vert+: its UI is squeezed back to 16:9 vertically, runtime_ultrawide_scale < 0: the UI's height is that share of the window's) */
-            if (runtime_ultrawide_scale<0.0f) { const float sv=-runtime_ultrawide_scale; uy=(my-(float)wh*(1.0f-sv)*0.5f)/((float)wh*sv)*UI_HEIGHT; }
+            if (fill==1 && runtime_ultrawide_scale<0.0f) { const float sv=-runtime_ultrawide_scale; uy=(my-(float)wh*(1.0f-sv)*0.5f)/((float)wh*sv)*UI_HEIGHT; }
             /* (ultrawide, Hor+: the UI is squeezed back to 16:9 sideways, 0 < scale < 1: the UI's width is that share of the window's; the pause menus over
              * gameplay were read as stretched over the whole width: off by 60 at the Controls page's values on 21:9) */
-            else if (runtime_ultrawide_scale>0.0f && runtime_ultrawide_scale<0.999f) { const float sh=runtime_ultrawide_scale; ux=(mx-(float)ww*(1.0f-sh)*0.5f)/((float)ww*sh)*UI_WIDTH; }
+            else if (fill==1 && runtime_ultrawide_scale>0.0f && runtime_ultrawide_scale<0.999f) { const float sh=runtime_ultrawide_scale; ux=(mx-(float)ww*(1.0f-sh)*0.5f)/((float)ww*sh)*UI_WIDTH; }
         }
         else {
             const float scale=fminf((float)ww/UI_WIDTH,(float)wh/UI_HEIGHT);
@@ -2734,6 +2739,9 @@ int runtime_menumouse_active(void) {
     }
     return open;
 }
+/* The last answer of runtime_menumouse_active (the pad thread's), read from another thread (bbport_start.cpp: a game
+ * menu or message on screen while a start loads). */
+int runtime_menumouse_open(void) { return __atomic_load_n(&menu_mode,__ATOMIC_RELAXED); }
 
 uint32_t runtime_menumouse_buttons(const bool *k, uint32_t mouse, int wheel, int scripted, float sx, float sy) {
     const uint64_t now=now_us();

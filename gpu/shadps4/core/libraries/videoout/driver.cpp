@@ -10,12 +10,15 @@
 #include <vector>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <time.h>
 #ifndef _WIN32
 #include <sys/resource.h>
 #endif
 #include "common/assert.h"
+#include "bbport_live.h"
 #include "bbport_overlay.h"
+#include "bbport_start.h"
 #include "bbport_threads.h"
 #include "bbport_toggles.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
@@ -27,10 +30,12 @@
 #include <array>
 #include "core/libraries/videoout/driver.h"
 #include "video_core/renderer_vulkan/vk_low_latency.h"
+#include "core/libraries/videoout/game_frame.h"
 #include "core/libraries/videoout/videoout_error.h"
 #include "imgui/renderer/imgui_core.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
+#include "video_core/renderer_vulkan/vk_vram.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "shader_recompiler/specialization.h"
 #include "shader_recompiler/ir/passes/srt.h"
@@ -42,15 +47,103 @@ void BbHitchFlip(); // gpu/shim/bbport_sampler.cpp
 namespace Vulkan {
 extern std::atomic<u64> g_bb_compile_ns;
 extern std::atomic<u32> g_bb_compiles;
+extern std::atomic<u32> g_bb_compiles_total, g_bb_worker_compiles_total;
+extern std::atomic<u64> g_bb_compile_ns_total;
 extern std::atomic<u64> g_bb_translate_ns, g_bb_emit_ns, g_bb_module_ns, g_bb_cs_pipeline_ns,
     g_bb_gfx_pipeline_ns;
 extern std::atomic<u32> g_bb_translations, g_bb_cs_pipelines, g_bb_gfx_pipelines;
 } // namespace Vulkan
 
+// fix/vram-hitches (BB_HITCH_MS=<ms>): each guest frame (flip to flip) longer than <ms> prints one
+// "Hitch frame:" line with what the port's always-kept counters did in that frame: texture uploads,
+// new images, evictions and images made again, VMA's vkAllocateMemory/vkFreeMemory, vkQueueSubmit,
+// the arenas' sparse binds, the texture collector, the waits for the upload copy threads, the
+// recorder and GPU ticks, and the shader/pipeline compiles. Some 40 relaxed loads per flip.
+static void HitchFrameCounters() {
+    static const double hitch_ms = [] {
+        const char* env = std::getenv("BB_HITCH_MS");
+        return env ? std::atof(env) : 0.0;
+    }();
+    if (hitch_ms <= 0.0) {
+        return;
+    }
+    namespace V = Vulkan::Vram;
+    enum : int {
+        Uploads, UploadBytes, UploadNs, Creates, CreateNs, Evictions, EvictedBytes, Recreated,
+        Allocs, AllocNs, AllocBytes, AllocHostBytes, Frees, FreeNs, Submits, SubmitNs, Binds, BindNs, Gc, GcNs, CopyWaitNs,
+        RecorderNs, TickNs, StagingNew, StagingNewBytes, StagingReused, Compiles, CompileNs, WorkerCompiles, Draws, Dispatches, Count
+    };
+    std::array<u64, Count> now{
+        V::uploads.load(std::memory_order_relaxed), V::upload_bytes.load(std::memory_order_relaxed),
+        V::upload_ns.load(std::memory_order_relaxed), V::creates.load(std::memory_order_relaxed),
+        V::create_ns.load(std::memory_order_relaxed), V::evictions.load(std::memory_order_relaxed),
+        V::evicted_bytes.load(std::memory_order_relaxed), V::recreated.load(std::memory_order_relaxed),
+        V::mem_allocs.load(std::memory_order_relaxed), V::mem_alloc_ns.load(std::memory_order_relaxed),
+        V::mem_alloc_bytes.load(std::memory_order_relaxed),
+        V::mem_alloc_host_bytes.load(std::memory_order_relaxed), V::mem_frees.load(std::memory_order_relaxed), V::mem_free_ns.load(std::memory_order_relaxed),
+        V::queue_submits.load(std::memory_order_relaxed), V::queue_submit_ns.load(std::memory_order_relaxed),
+        V::sparse_binds.load(std::memory_order_relaxed), V::sparse_bind_ns.load(std::memory_order_relaxed),
+        V::gc_passes.load(std::memory_order_relaxed), V::gc_ns.load(std::memory_order_relaxed),
+        BbStats::host_copies_wait_ns.load(std::memory_order_relaxed) +
+            BbStats::copy_threads_wait_ns.load(std::memory_order_relaxed),
+        BbStats::sync_recording_ns.load(std::memory_order_relaxed),
+        BbStats::tick_wait_ns.load(std::memory_order_relaxed),
+        V::staging_large_new.load(std::memory_order_relaxed),
+        V::staging_large_new_bytes.load(std::memory_order_relaxed),
+        V::staging_large_reused.load(std::memory_order_relaxed),
+        Vulkan::g_bb_compiles_total.load(std::memory_order_relaxed),
+        Vulkan::g_bb_compile_ns_total.load(std::memory_order_relaxed),
+        Vulkan::g_bb_worker_compiles_total.load(std::memory_order_relaxed),
+        BbStats::draws.load(std::memory_order_relaxed), BbStats::dispatches.load(std::memory_order_relaxed)};
+    using Clock = std::chrono::steady_clock;
+    static Clock::time_point last{};
+    static std::array<u64, Count> prev{};
+    const auto t = Clock::now();
+    const double frame_ms = std::chrono::duration<double, std::milli>(t - last).count();
+    if (last != Clock::time_point{} && frame_ms > hitch_ms) {
+        // the BB_FRAME_STATS line exchanges sync_recording_ns and tick_wait_ns to 0 every 5 s
+        std::array<u64, Count> d{};
+        for (int i = 0; i < Count; ++i) {
+            d[i] = now[i] >= prev[i] ? now[i] - prev[i] : 0;
+        }
+        const auto ms = [](u64 ns) { return double(ns) / 1e6; };
+        const u64 alloc_max = V::mem_alloc_max_ns.load(std::memory_order_relaxed);
+        const u64 free_max = V::mem_free_max_ns.load(std::memory_order_relaxed);
+        const u64 submit_max = V::queue_submit_max_ns.load(std::memory_order_relaxed);
+        const u64 gc_max = V::gc_max_ns.load(std::memory_order_relaxed);
+        std::printf("Hitch frame: %.1f ms; uploads %llu (%.1f MiB, %.1f ms), new images %llu (%.1f ms), "
+                    "evicted %llu (%.1f MiB), made again %llu; vkAllocateMemory %llu (%.0f MiB, of it %.0f MiB host, %.1f ms, longest %.1f), "
+                    "vkFreeMemory %llu (%.1f ms, longest %.1f); vkQueueSubmit %llu (%.1f ms, longest %.1f), "
+                    "sparse binds %llu (%.1f ms); collector %llu (%.1f ms, longest %.1f); waits: upload copies "
+                    "%.1f ms, recorder %.1f ms, GPU ticks %.1f ms; large host staging new %llu (%.0f MiB), reused %llu; compiles %llu (%.1f ms) + %llu by workers; "
+                    "%llu draws, %llu dispatches\n",
+                    frame_ms, (unsigned long long)d[Uploads], d[UploadBytes] / 1048576.0, ms(d[UploadNs]),
+                    (unsigned long long)d[Creates], ms(d[CreateNs]), (unsigned long long)d[Evictions],
+                    d[EvictedBytes] / 1048576.0, (unsigned long long)d[Recreated],
+                    (unsigned long long)d[Allocs], d[AllocBytes] / 1048576.0, d[AllocHostBytes] / 1048576.0, ms(d[AllocNs]), ms(alloc_max), (unsigned long long)d[Frees],
+                    ms(d[FreeNs]), ms(free_max), (unsigned long long)d[Submits], ms(d[SubmitNs]),
+                    ms(submit_max), (unsigned long long)d[Binds], ms(d[BindNs]), (unsigned long long)d[Gc],
+                    ms(d[GcNs]), ms(gc_max), ms(d[CopyWaitNs]), ms(d[RecorderNs]), ms(d[TickNs]),
+                    (unsigned long long)d[StagingNew], d[StagingNewBytes] / 1048576.0,
+                    (unsigned long long)d[StagingReused],
+                    (unsigned long long)d[Compiles], ms(d[CompileNs]), (unsigned long long)d[WorkerCompiles],
+                    (unsigned long long)d[Draws], (unsigned long long)d[Dispatches]);
+    }
+    // the longest calls are per frame: reset them each flip
+    V::mem_alloc_max_ns.store(0, std::memory_order_relaxed);
+    V::mem_free_max_ns.store(0, std::memory_order_relaxed);
+    V::queue_submit_max_ns.store(0, std::memory_order_relaxed);
+    V::gc_max_ns.store(0, std::memory_order_relaxed);
+    prev = now;
+    last = t;
+}
+
 extern "C" double runtime_time_scale_now(void);
 extern "C" volatile int runtime_freeze_flag; // runtime_thread.c: the game's threads are held (preparation page/hold)
+extern "C" unsigned runtime_freeze_reasons(void); // runtime_thread.c: why (bit 1: the preparation's page or hold)
 extern "C" volatile int runtime_title_shown; // runtime_menumouse.c: a game menu showed (the title, after the boot)
 
+extern "C" const volatile uint64_t* runtime_game_frame_count; // runtime_ultrawide.c: g_frameState.m_frameCount
 extern "C" volatile int runtime_movie_starts; // src/probe.c patch_movie_start: the game asked for a movie
 
 // bbport: faster boot (on for everyone; BB_FAST_BOOT=0: off). From the end of the shader preparation (the stored
@@ -84,6 +177,12 @@ static bool BootVblankBoost(bool port_open, bool movie_playing) {
     if (state == 2 || !BootVblankHz()) {
         return false;
     }
+    // A start straight into play (bbport_start.h) ends the boost at once: it is made at the boot, with no title to end
+    // the boost, and at 480 Hz the boot's loading stalled until the boost's 10 s were over (2026-11-27 runs s7, s9:
+    // nothing presented, the save reads held; BB_FAST_BOOT=0, s10: in play 4.6 s after the jump at 0.7 s).
+    const BbStart::Phase start = BbStart::Current();
+    const bool title = runtime_title_shown || start == BbStart::Phase::Waiting || start == BbStart::Phase::Loading ||
+                       start == BbStart::Phase::Playing;
     const auto now = Clock::now();
     const int starts = __atomic_load_n(&runtime_movie_starts, __ATOMIC_ACQUIRE);
     if (starts != seen_starts) {
@@ -96,15 +195,19 @@ static bool BootVblankBoost(bool port_open, bool movie_playing) {
     // a movie asked for and its first picture not decoded yet (at most 3 s), or its pictures coming
     const bool movie = movie_playing || (start_at != Clock::time_point{} && now - start_at < std::chrono::seconds(3));
     if (state == 0) {
-        if (runtime_title_shown) {
+        if (title) {
             state = 2;
             return false;
         }
         // from the end of the preparation hold (the game's threads were held and run again), or without a hold once the
-        // preparation finished
+        // preparation finished. Another freeze (the port's menu, the window in the background) is no such end: it
+        // only waits (with the preparation going on behind it, the boost took time from the build).
         static bool held = false;
-        if (runtime_freeze_flag != 0 || BbOverlay::PreparationScreenActive()) {
+        if ((runtime_freeze_reasons() & 1u) != 0 || BbOverlay::PreparationScreenActive()) {
             held = true;
+            return false;
+        }
+        if (runtime_freeze_flag != 0) {
             return false;
         }
         if (!port_open || !(held || BbOverlay::PreparationFinished())) {
@@ -114,26 +217,57 @@ static bool BootVblankBoost(bool port_open, bool movie_playing) {
         since = now;
         std::printf("VideoOut: boot vblank %u Hz until the title (BB_FAST_BOOT)\n", BootVblankHz());
     }
-    if (movie != paused && !runtime_title_shown) {
-        paused = movie;
+    // (also while the game is frozen: the port's menu or the background pause; the boot timer drove the menu's
+    // paused frames at 480 Hz with no frame limit, and the 10 s went by on the host's time)
+    const bool frozen = runtime_freeze_flag != 0;
+    const bool hold = movie || frozen;
+    if (hold != paused && !title) {
+        paused = hold;
         if (paused) {
             paused_since = now;
         } else {
             since += now - paused_since; // the 10 s count only the boosted time
         }
         std::printf("VideoOut: boot vblank %s\n",
-                    paused ? "paused while a movie plays" : "on again after the movie");
+                    paused ? (frozen ? "paused while the game is frozen" : "paused while a movie plays")
+                           : "on again");
     }
     const auto ms =
         std::chrono::duration_cast<std::chrono::milliseconds>((paused ? paused_since : now) - since).count();
-    if (runtime_title_shown || ms > 10000) {
+    if (title || ms > 10000) {
         state = 2;
         std::printf("VideoOut: %s after %lld ms of boot vblank: vblank %u Hz\n",
-                    runtime_title_shown ? "title on screen" : "no title", (long long)ms,
+                    runtime_title_shown ? "title on screen" : title ? "a start straight into play" : "no title", (long long)ms,
                     EmulatorSettings.GetVblankFrequency());
         return false;
     }
     return !paused;
+}
+
+// A start straight into play (bbport_start.h): its load, from the jump or the Continue until the level shows, runs at the
+// boot boost's rate too. The games advance a level load a step per frame (U2 Continue 12.4 s at 60 Hz, 7.0 s at 480;
+// a player's 60 Hz laptop took 14.3 s from the jump to the level, 2026-11-30), and nothing of it is seen: the start's
+// black cover is up. Not before the jump: at 480 Hz the boot's save reads stalled (runs s7, s9 above), so the Waiting
+// phase keeps the configured rate; not while a movie plays (movies are timed by the vblank) or the game is frozen.
+// BB_START_LOAD_BOOST=0: off.
+static bool StartLoadBoost(bool movie_playing) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_START_LOAD_BOOST");
+        return !(env && env[0] == '0') && BootVblankHz() != 0;
+    }();
+    if (!enabled) {
+        return false;
+    }
+    const bool on = BbStart::Current() == BbStart::Phase::Loading && BbStart::Covering() && !movie_playing &&
+                    runtime_freeze_flag == 0;
+    static bool was = false;
+    if (on != was) {
+        was = on;
+        std::printf("VideoOut: start load %s\n", on ? "at the boot rate behind the cover (BB_START_LOAD_BOOST)"
+                                                     : "boost over: the configured rate");
+        std::fflush(stdout);
+    }
+    return on;
 }
 
 namespace Vulkan {
@@ -379,6 +513,13 @@ VideoOutDriver::VideoOutDriver(u32 width, u32 height) {
                     if (bbgpu_thread_stack_dump) {
                         bbgpu_thread_stack_dump("no new frame");
                     }
+                    // bbport (BB_FREEZE_EXIT=1, unattended test runs): the game ends after the dump. A GPU
+                    // hang on Linux NVIDIA (Xid 13/109) never reports the device lost, so nothing else ends it.
+                    if (const char* exit_env = std::getenv("BB_FREEZE_EXIT"); exit_env && exit_env[0] == '1') {
+                        std::printf("Freeze: ending the game (BB_FREEZE_EXIT=1)\n");
+                        std::fflush(stdout);
+                        std::_Exit(6);
+                    }
                     return;
                 }
             }
@@ -614,6 +755,9 @@ int VideoOutDriver::ChangeBufferAttribute(VideoOutPort* port, s32 attributeIndex
 
 extern "C" void bbgpu_mouse_latch(void);
 
+// bbport: the flip argument (the game's frame number) of the last game flip whose present finished (game_frame.h).
+std::atomic<s64> g_presented_flip_arg{-1};
+
 void VideoOutDriver::Flip(const Request& req) {
     bbgpu_mouse_latch(); // bbport: the mouse motion up to this shown frame is what the next game frame turns by (gpu/shim/window.cpp)
     if (req.index >= 0) {
@@ -639,10 +783,14 @@ void VideoOutDriver::Flip(const Request& req) {
             std::scoped_lock lock{c.m};
             c.swap_work.Add((NowNs() - begin) / 1e6);
         }
+        if (flip_arg >= 0) {
+            g_presented_flip_arg.store(flip_arg, std::memory_order_relaxed);
+        }
     });
     Vulkan::FrameCapture::OnFlip(req.index >= 0 ? req.port->buffer_slots[req.index].address_left
                                                 : 0);
     BbHitchFlip(); // gpu/shim/bbport_sampler.cpp (BB_HITCH_MS): a long frame gets a report
+    HitchFrameCounters(); // fix/vram-hitches: and its counters line
 
     // bbport: BB_FRAME_STATS=1 prints flip rate and frame time spread every 5 seconds.
     static const bool frame_stats = EmulatorSettingsImpl::Flag("BB_FRAME_STATS", false);
@@ -653,6 +801,12 @@ void VideoOutDriver::Flip(const Request& req) {
         static double worst_ms;
         const auto now = Clock::now();
         const double frame_ms = std::chrono::duration<double, std::milli>(now - last).count();
+        // BB_STALL_MS=<ms> (diagnosis): the per-frame stall lines for frames over it (default 40)
+        static const double stall_ms = [] {
+            const char* env = std::getenv("BB_STALL_MS");
+            return env ? std::atof(env) : 40.0;
+        }();
+        static bool stall_primed = false; // the counters' last values are set (a frame seen)
         worst_ms = std::max(worst_ms, frame_ms);
         static std::vector<double> intervals;
         intervals.push_back(frame_ms);
@@ -669,7 +823,7 @@ void VideoOutDriver::Flip(const Request& req) {
         static u64 last_proc_flt, last_copy_ns, last_copy_bytes, last_rf, last_trf, last_twf;
         const u64 rf = BbStats::read_faults.load(), trf = BbStats::t_read_faults.load(),
                   twf = BbStats::t_write_faults.load();
-        if (frame_ms > 40.0 && last_gpu_ns != 0) {
+        if (frame_ms > stall_ms && stall_primed) {
             std::printf("       fault handlers: %llu read faults %.1f ms, write faults %.1f ms\n",
                         static_cast<unsigned long long>(rf - last_rf), (trf - last_trf) / 1e6,
                         (twf - last_twf) / 1e6);
@@ -701,10 +855,12 @@ void VideoOutDriver::Flip(const Request& req) {
         const u64 images = BbStats::images_registered.load();
         const u64 image_bytes = BbStats::image_upload_bytes.load();
         const u64 buffer_bytes = BbStats::buffer_upload_bytes.load();
-        if (frame_ms > 40.0 && last_gpu_ns != 0) {
-            std::printf("Stall: %.1f ms frame; GPU thread on CPU %.1f ms; %llu images registered, "
+        if (frame_ms > stall_ms && stall_primed) {
+            char game_frame[96];
+            std::printf("Stall: %.1f ms frame (%s); GPU thread on CPU %.1f ms; %llu images registered, "
                         "%.1f MB image uploads, %.1f MB buffer uploads\n",
-                        frame_ms, (gpu_ns - last_gpu_ns) / 1e6,
+                        frame_ms, GameFrameText(game_frame, sizeof(game_frame), true),
+                        (gpu_ns - last_gpu_ns) / 1e6,
                         static_cast<unsigned long long>(images - last_images),
                         (image_bytes - last_image_bytes) / 1e6,
                         (buffer_bytes - last_buffer_bytes) / 1e6);
@@ -716,7 +872,7 @@ void VideoOutDriver::Flip(const Request& req) {
                         (sys_us - last_sys) / 1e3, static_cast<unsigned long long>(invol - last_invol),
                         static_cast<unsigned long long>(vol - last_vol));
         }
-        if (frame_ms > 40.0 && last_gpu_ns != 0) {
+        if (frame_ms > stall_ms && stall_primed) {
             std::printf("       ms in: resident %.1f, protect %.1f, image create %.1f, "
                         "image refresh %.1f, staging %.1f, waiting for host copies %.1f\n",
                         (t_now[0] - last_t[0]) / 1e6, (t_now[1] - last_t[1]) / 1e6,
@@ -732,12 +888,44 @@ void VideoOutDriver::Flip(const Request& req) {
                         static_cast<unsigned long long>(rc - last_rc),
                         static_cast<unsigned long long>(rp - last_rp));
         }
+        static u64 last_wfc, last_wfi, last_wfu;
+        const u64 wfc = BbStats::write_fault_count.load(), wfi = BbStats::write_fault_image_pages.load(),
+                  wfu = BbStats::write_fault_images_untracked.load();
+        if (frame_ms > stall_ms && stall_primed) {
+            std::printf("       write faults %llu, on image pages %llu (whole image unwatched %llu)\n",
+                        static_cast<unsigned long long>(wfc - last_wfc),
+                        static_cast<unsigned long long>(wfi - last_wfi),
+                        static_cast<unsigned long long>(wfu - last_wfu));
+        }
+        last_wfc = wfc;
+        last_wfi = wfi;
+        last_wfu = wfu;
+        static u64 last_sb, last_sbr, last_sbb, last_sbns, last_rb, last_sd;
+        const u64 sb = BbStats::sparse_binds.load(), sbr = BbStats::sparse_bind_ranges.load(),
+                  sbb = BbStats::sparse_bind_bytes.load(), sbns = BbStats::sparse_bind_ns.load(),
+                  rb = BbStats::gpu_read_backs.load(), sd = BbStats::gpu_side_downloads.load();
+        if (frame_ms > stall_ms && stall_primed) {
+            std::printf("       sparse binds %llu (%llu ranges, %.1f MB, %.2f ms in the call); GPU read backs %llu, "
+                        "side downloads %llu\n",
+                        static_cast<unsigned long long>(sb - last_sb),
+                        static_cast<unsigned long long>(sbr - last_sbr), (sbb - last_sbb) / 1e6,
+                        (sbns - last_sbns) / 1e6,
+                        // (the frame stats line below resets these two every 5 s: since then, if so)
+                        static_cast<unsigned long long>(rb >= last_rb ? rb - last_rb : rb),
+                        static_cast<unsigned long long>(sd >= last_sd ? sd - last_sd : sd));
+        }
+        last_sb = sb;
+        last_sbr = sbr;
+        last_sbb = sbb;
+        last_sbns = sbns;
+        last_rb = rb;
+        last_sd = sd;
         last_pc = pc;
         last_pp = pp;
         last_rc = rc;
         last_rp = rp;
         last_minflt = minflt;
-        if (frame_ms > 40.0 && last_gpu_ns != 0 && copy_ns > last_copy_ns) {
+        if (frame_ms > stall_ms && stall_primed && copy_ns > last_copy_ns) {
             std::printf("       guest copies %.1f MB in %.1f thread-ms, %.1f ms on CPU (kernel %.1f ms, "
                         "%llu page faults in large copies) (%.2f GB/s per thread)\n",
                         (copy_bytes - last_copy_bytes) / 1e6, (copy_ns - last_copy_ns) / 1e6,
@@ -761,6 +949,7 @@ void VideoOutDriver::Flip(const Request& req) {
         last_invol = invol;
         last_vol = vol;
         last_gpu_ns = gpu_ns;
+        stall_primed = true;
         last_images = images;
         last_image_bytes = image_bytes;
         last_buffer_bytes = buffer_bytes;
@@ -788,6 +977,7 @@ void VideoOutDriver::Flip(const Request& req) {
             window_draws = all_draws;
             window_gpu_us = gpu_us;
             const u64 side_downloads = BbStats::gpu_side_downloads.exchange(0);
+            char game_frame[96];
             std::printf("Frame stats: %.1f FPS, worst frame %.1f ms (vblank %u Hz); "
                         "%u shader/pipeline compiles, %.1f ms; %llu recorder syncs; "
                         "%.0f write faults/s (%.0f/s over dead GPU data, "
@@ -796,7 +986,7 @@ void VideoOutDriver::Flip(const Request& req) {
                         "%lld hot pages; GPU thread %.2f us/draw, "
                         "%.0f draws/frame, idle %.1f%%; blocked: recorder %.1f%%, host copies "
                         "%.1f%% (%.0f/frame), copy threads %.1f%%, GPU ticks %.1f%%; "
-                        "reduced-size draws %.0f/frame of %.0f in the scene\n",
+                        "reduced-size draws %.0f/frame of %.0f in the scene; %s\n",
                         frames / window, worst_ms, EmulatorSettings.GetVblankFrequency(), compiles,
                         compile_ns / 1e6, static_cast<unsigned long long>(direct),
                         faults / window, BbStats::dead_gpu_drops.exchange(0) / window,
@@ -810,12 +1000,25 @@ void VideoOutDriver::Flip(const Request& req) {
                         us_per_draw, draws_per_frame,
                         BbStats::gpu_idle_ns.exchange(0) / (window * 1e7),
                         BbStats::sync_recording_ns.exchange(0) / (window * 1e7),
-                        BbStats::host_copies_wait_ns.exchange(0) / (window * 1e7),
+                        [] { // monotonic: the VRAM: line (texture_cache.cpp) takes its own differences of it
+                            static std::uint64_t seen = 0;
+                            const std::uint64_t now = BbStats::host_copies_wait_ns.load();
+                            const std::uint64_t d = now - seen;
+                            seen = now;
+                            return double(d);
+                        }() / (window * 1e7),
                         frames ? double(BbStats::host_copy_waits.exchange(0)) / frames : 0.0,
-                        BbStats::copy_threads_wait_ns.exchange(0) / (window * 1e7),
+                        [] { // monotonic, as above
+                            static std::uint64_t seen = 0;
+                            const std::uint64_t now = BbStats::copy_threads_wait_ns.load();
+                            const std::uint64_t d = now - seen;
+                            seen = now;
+                            return double(d);
+                        }() / (window * 1e7),
                         BbStats::tick_wait_ns.exchange(0) / (window * 1e7),
                         frames ? double(BbStats::reduced_draws.exchange(0)) / frames : 0.0,
-                        frames ? double(BbStats::scene_draws.exchange(0)) / frames : 0.0);
+                        frames ? double(BbStats::scene_draws.exchange(0)) / frames : 0.0,
+                        GameFrameText(game_frame, sizeof(game_frame)));
             // bbport diagnosis: the shaders' resource table walks (flat buffers with their
             // per-lane read windows, srt.h): what the copies amount to per frame.
             if (const u64 walks = Shader::g_flatbuf_walks.exchange(0)) {
@@ -973,8 +1176,26 @@ void VideoOutDriver::Flip(const Request& req) {
 
 void VideoOutDriver::DrawBlankFrame() {
     RunPresenter([this] {
-        const auto empty_frame = presenter->PrepareBlankFrame(true);
-        presenter->Present(empty_frame, false, false);
+        // (none while the menu's paused frame is held and every other one is the GPU thread's: the next tick)
+        if (const auto empty_frame = presenter->PrepareBlankFrame(true)) {
+            presenter->Present(empty_frame, false, false);
+        }
+    }, true);
+}
+
+// bbport: the menu's pause (window.cpp MenuPause): the last frame shown again as it is, the menu drawn over it
+// (Presenter::PreparePausedFrame keeps it from the GPU thread meanwhile). Released when the pause ends.
+void VideoOutDriver::DrawPausedFrame() {
+    paused_frame_shown = true;
+    RunPresenter([this] {
+        if (Vulkan::Frame* frame = presenter->PreparePausedFrame()) {
+            presenter->Present(frame, true);
+        } else if (!presenter->HasLastGameFrame()) {
+            // no game frame to show again (none yet, or a blank frame was drawn into it): the menu over a blank one
+            if (const auto empty_frame = presenter->PrepareBlankFrame(true)) {
+                presenter->Present(empty_frame, false, false);
+            }
+        }
     }, true);
 }
 
@@ -1133,6 +1354,34 @@ bool WaitEopFlipsReached(u64 count, u32 stall_cap_ms, bool (*give_up)()) {
 // bbport: the flip argument of the last flip the GPU command thread reached (in order after its frame's commands): the
 // games pass their frame number (the projection jitter's game side, CameraMotion).
 std::atomic<s64> g_gpu_flip_arg{-1};
+
+GameFrames CurrentGameFrames() {
+    const volatile u64* count = runtime_game_frame_count;
+    return {count ? static_cast<s64>(*count) : s64{-1}, g_gpu_flip_arg.load(std::memory_order_relaxed),
+            g_presented_flip_arg.load(std::memory_order_relaxed)};
+}
+
+const char* GameFrameText(char* out, std::size_t size, bool full) {
+    const GameFrames f = CurrentGameFrames();
+    if (f.started < 0) {
+        std::snprintf(out, size, "game frame unknown");
+        return out;
+    }
+    if (!full) {
+        std::snprintf(out, size, "game frame %lld", static_cast<long long>(f.started));
+        return out;
+    }
+    char submitted[24] = "none", presented[24] = "none";
+    if (f.submitted >= 0) {
+        std::snprintf(submitted, sizeof(submitted), "%lld", static_cast<long long>(f.submitted));
+    }
+    if (f.presented >= 0) {
+        std::snprintf(presented, sizeof(presented), "%lld", static_cast<long long>(f.presented));
+    }
+    std::snprintf(out, size, "game frame %lld started, %s submitted, %s presented",
+                  static_cast<long long>(f.started), submitted, presented);
+    return out;
+}
 
 void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop) {
     if (index != -1) {
@@ -1316,16 +1565,34 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     // also the frame limit, kept at the game's frame start (before its input) instead of by
     // holding finished frames for a vblank tick: a frame is shown as soon as it is done. The game
     // still gets its vblanks at the Frame rate.
-    const u32 frame_limit = EmulatorSettings.GetFrameLimit()
-                                ? EmulatorSettings.GetFrameLimit()
-                                : (Vulkan::LowLatency::StartPacingRequested()
-                                       ? EmulatorSettings.GetVblankFrequency()
-                                       : 0u);
-    const auto frame_period = frame_limit ? std::chrono::nanoseconds(1000000000 / frame_limit)
-                                          : std::chrono::nanoseconds(0);
+    // The limit can change while the game runs (the in-game menu's Frame rate limit; frame generation switched on
+    // or off changes what it means for the game's frames): taken at the top of each tick (take_frame_limit), never
+    // within one.
+    u32 frame_limit = 0;
+    std::chrono::nanoseconds frame_period{0};
     auto next_flip = std::chrono::steady_clock::now();
-    std::printf("VideoOut: vblank %u Hz, frame limit %u FPS\n",
-                EmulatorSettings.GetVblankFrequency(), frame_limit);
+    // with a frame limit (uncapped presets) a queued flip is presented as soon as it
+    // arrives and its slot allows, between vblanks, instead of on the next vblank tick.
+    bool immediate_flips = false;
+    u32 limit_setting = ~0u;
+    const auto take_frame_limit = [&] {
+        const u32 setting = EmulatorSettings.GetFrameLimit();
+        if (setting == limit_setting) {
+            return;
+        }
+        const bool first = limit_setting == ~0u;
+        limit_setting = setting;
+        frame_limit = setting ? setting
+                              : (Vulkan::LowLatency::StartPacingRequested() ? EmulatorSettings.GetVblankFrequency()
+                                                                            : 0u);
+        frame_period = frame_limit ? std::chrono::nanoseconds(1000000000 / frame_limit) : std::chrono::nanoseconds(0);
+        immediate_flips = frame_limit != 0;
+        next_flip = std::chrono::steady_clock::now(); // the slots start again at the new period
+        std::printf("VideoOut: vblank %u Hz, frame limit %u FPS%s\n", EmulatorSettings.GetVblankFrequency(),
+                    frame_limit, first ? "" : " (changed in the menu)");
+    };
+    BbLive::TakePresent();
+    take_frame_limit();
 
     const auto receive_request = [this] -> Request {
         std::scoped_lock lk{mutex};
@@ -1336,10 +1603,6 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         }
         return {};
     };
-
-    // bbport: with a frame limit (uncapped presets) a queued flip is presented as soon as it
-    // arrives and its slot allows, between vblanks, instead of on the next vblank tick.
-    const bool immediate_flips = frame_limit != 0;
 
     // bbport: prerecorded movies (Uncharted's cutscenes) show one video frame per vblank of
     // a 60 Hz display and played too fast at 120 Hz. While a movie is being decoded the guest
@@ -1364,8 +1627,11 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     while (!token.stop_requested()) {
         timer.LimitDebt(max_debt);
         BbThreads::SampleCore(BbThreads::CorePresent);
-        const bool boot_boost =
-            BootVblankBoost(main_port.is_open, MovieActive(std::chrono::steady_clock::now()));
+        // bbport: this thread's boundary for the options that change while the game runs (bbport_live.h).
+        BbLive::TakePresent();
+        take_frame_limit();
+        const bool movie_now = MovieActive(std::chrono::steady_clock::now());
+        const bool boot_boost = BootVblankBoost(main_port.is_open, movie_now) || StartLoadBoost(movie_now);
         Common::AccurateTimer& timer = boot_boost ? boot_timer : vblank_timer;
         timer.Start();
         const auto tick_deadline = std::chrono::steady_clock::now() + (boot_boost ? boot_period : vblank_period);
@@ -1418,6 +1684,14 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         // host tick count paces the frames here meanwhile (the frozen vblank count would stall them).
         static u64 frozen_ticks = 0;
         const bool guest_frozen = runtime_freeze_flag != 0;
+        // bbport: the game frozen with the port's menu open (its pause; or another freeze while it is open): no
+        // flips come, the presenter shows the last frame again. Its frame goes back to the GPU thread's free list
+        // once that ends (else at the next frame shown).
+        const bool menu_paused = guest_frozen && BbOverlay::MenuOpen();
+        if (!menu_paused && paused_frame_shown) {
+            paused_frame_shown = false;
+            RunPresenter([this] { presenter->ReleasePausedFrame(); }, false);
+        }
         const u64 tick = guest_frozen ? frozen_ticks++ : vblank_status.count;
         // bbport: the full-screen preparation page is drawn opaque over whatever is presented; before the game opens
         // its video port, blank frames carry it at half the vblank rate (holding the game's flips instead upset its
@@ -1439,6 +1713,14 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                         DrawBlankFrame();
                     } else if (ImGui::Core::MustKeepDrawing()) {
                         DrawLastFrame();
+                    } else if (menu_paused) {
+                        // bbport: the game stands still behind the port's menu (window.cpp MenuPause): its last
+                        // frame is shown again with the menu drawn over it, at the vblank rate (the frame rate
+                        // limit kept), so the menu goes on answering and animating.
+                        DrawPausedFrame();
+                        if (frame_limit) {
+                            next_flip = std::max(next_flip + frame_period, now - frame_period);
+                        }
                     }
                 }
             } else {

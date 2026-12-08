@@ -10,6 +10,7 @@
 
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -57,6 +58,7 @@ bool AsyncWindowOverlaps(VAddr address, u64 size);
 
 class TextureCache;
 class MemoryTracker;
+struct Image;
 class PageManager;
 
 class BufferCache {
@@ -163,6 +165,13 @@ public:
     /// bindings since the last one whose guest data changed meanwhile.
     void CheckStableBindings();
 
+    /// fix/similar-uploads: ObtainBuffer(device_addr, size, true) for a range the GPU overwrites in
+    /// full right after (a DMA fill or copy destination, an image tiled over its memory): its
+    /// CPU-modified pages inside the range are not uploaded first (their tracker state changes
+    /// as for an upload). BB_DISCARD_OBTAIN=0: uploaded as before.
+    [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferOverwritten(VAddr device_addr, u32 size,
+                                                                        bool is_texel_buffer = false);
+
     /// Attempts to obtain a buffer without modifying the cache contents.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size);
 
@@ -265,6 +274,10 @@ private:
                                size_t total_size_bytes);
 
     bool SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_addr, u32 size);
+    /// Tiles `image` (which starts at device_addr) into `arena` with its read-back copies (not
+    /// empty).
+    void TileImageToBuffer(const Buffer* arena, VAddr device_addr, u32 size, Image& image,
+                           std::span<vk::BufferImageCopy> buffer_copies);
 
     const Vulkan::Instance& instance;
     Vulkan::Scheduler& scheduler;
@@ -546,6 +559,17 @@ private:
 
     std::unique_ptr<FaultManager> fault_manager;
     std::unique_ptr<Buffer> bda_pagetable_buffer;
+    /// fix/memfoot: the BDA page table (8 bytes per 64 KiB block of the 40-bit guest address
+    /// space = 128 MiB) is a sparse buffer: only the slices of arena pages that exist are backed
+    /// (512 KiB per 4 GiB arena page; the game uses 2: 1 MiB). Unbacked slices read as 0 on
+    /// drivers with residencyNonResidentStrict, exactly as the zero entries of a dense table (a
+    /// missing page: the fault path). BB_BDA_SPARSE=0, or no strict residency: the dense table.
+    bool bda_sparse{};
+    u64 bda_slice_bytes{};
+    std::bitset<MAX_ARENA_PAGES> bda_backed{};
+    std::vector<vk::DeviceMemory> bda_slice_memory; ///< the backed slices' memory (freed at exit)
+    /// Backs (and zeroes) the page table's slices for the arena pages `arena` covers.
+    void BackPageTable(const Buffer* arena);
 
     std::array<const Buffer*, MAX_ARENA_PAGES> address_space{};
     u64 arena_page_bits{MAX_ARENA_PAGE_BITS};
@@ -639,6 +663,15 @@ private:
         bool host;
     };
     std::vector<ArenaChunk> arena_chunks;
+    /// fix/arena-limit: chunks given back to the driver, freed once the sparse queue has done the
+    /// unbinds of their memory (memory semaphore tick).
+    struct ReleasedChunk {
+        vk::DeviceMemory memory;
+        u64 size;
+        u64 unbind_tick;
+    };
+    std::vector<ReleasedChunk> released_chunks;
+    void ReleaseFreeArenaChunks();
     bool host_arena_active{};
     u64 AllocateArenaMemory(u64 size, vk::DeviceMemory& memory);
 

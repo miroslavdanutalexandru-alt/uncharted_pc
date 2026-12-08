@@ -411,7 +411,9 @@ void runtime_sunshadow_prepare(unsigned char *code, uint64_t size) {
         printf("Sun shadows: levels with fewer than four cascades get four%s (the level's settings +%#x, fit at %#llx)\n",
                resplit == 2 ? ", levels' own distances pulled in to an even split" : "", level_field,
                (unsigned long long)start);
-    fit_site = (RuntimeGuestCallback){"Sun shadow cascades (the fit's start)", start, entry, sizeof(entry), 6, fit_start, NULL};
+    fit_site = (RuntimeGuestCallback){"Sun shadow cascades (the fit's start)", NULL, 0, 6,
+                                      (RuntimeGuestFn)(void (*)(void))fit_start, NULL, start, entry, sizeof(entry),
+                                      1};   /* (custom build: its pattern/flat_regs layout) */
     fit_sites = 1;
 }
 

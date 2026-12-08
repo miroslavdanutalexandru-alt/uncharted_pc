@@ -2083,14 +2083,6 @@ void TextureCache::KeyIconWorker(std::stop_token stop) {
         // game's picture until the next device switch).
         if (job.address) {
             key_icon_landed.emplace_back(job.address, job.guest_size);
-        } else if (keep) {
-            // A stick frame painted ahead: its textures the game has already shown (the first sight came before this
-            // paint landed: left out meanwhile, then after half a second the game's picture) are uploaded again now.
-            for (const auto& r : key_icon_ranges) {
-                if (r.canonical == job.canonical) {
-                    key_icon_landed.emplace_back(r.address, r.size);
-                }
-            }
         }
     }
 }
@@ -2220,7 +2212,7 @@ u8 Bits(const Image& image) {
     const bool kind = !target && !info.props.is_depth && !info.props.is_volume &&
                       info.num_samples == 1 && info.type == AmdGpu::ImageType::Color2D &&
                       info.resources.levels >= 2 && std::min(info.size.width, info.size.height) >= 32 &&
-                      image.bb_key == 0 && image.bb_prompt == 0;
+                      !image.bb_atlas && image.bb_key_hash == 0 && image.bb_prompt == 0;
     return u8((kind ? 1 : 0) | (True(image.flags & ImageFlagBits::GpuModified) ? 2 : 0) |
               (info.IsTiled() ? 4 : 0) | (target ? 8 : 0));
 }
@@ -4396,7 +4388,7 @@ bool TextureCache::CanShrink(const Image& image) const {
     const auto& info = image.info;
     if (info.props.is_depth || info.props.is_volume || info.num_samples != 1 ||
         info.type != AmdGpu::ImageType::Color2D || image.scene_proxy || image.depth_id ||
-        image.recycle_on_delete || image.bb_key != 0 || image.bb_prompt != 0) {
+        image.recycle_on_delete || image.bb_atlas || image.bb_key_hash != 0 || image.bb_prompt != 0) {
         return false;
     }
     // One more level (BB_MIP_EVICT_LEVELS in all, 3), with a level left, a kept top level of 16

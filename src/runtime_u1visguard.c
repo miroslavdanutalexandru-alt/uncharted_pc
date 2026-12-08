@@ -95,9 +95,12 @@ static const unsigned char code_102[] = {0x48, 0x8b, 0x44, 0x10, 0x20, 0x48, 0x8
 /* mov rdi, [rax+rcx+0x20]; mov rbx, r8; mov r8, r11 */
 static const unsigned char code_100[] = {0x48, 0x8b, 0x7c, 0x08, 0x20, 0x4c, 0x89, 0xc3, 0x4d, 0x89, 0xd8};
 
+/* (custom build: its pattern/flat_regs layout, see runtime.h) */
 static const RuntimeGuestCallback sites[] = {
-    {"U1 visibility bits guard (1.02)", 0x339e66, code_102, sizeof(code_102), 5, load_102, NULL},
-    {"U1 visibility bits guard (1.00)", 0x3396d8, code_100, sizeof(code_100), 5, load_100, NULL},
+    {"U1 visibility bits guard (1.02)", NULL, 0, 5, (RuntimeGuestFn)(void (*)(void))load_102, NULL, 0x339e66, code_102,
+     sizeof(code_102), 1},
+    {"U1 visibility bits guard (1.00)", NULL, 0, 5, (RuntimeGuestFn)(void (*)(void))load_100, NULL, 0x3396d8, code_100,
+     sizeof(code_100), 1},
 };
 
 const RuntimeGuestCallback *runtime_u1visguard_callbacks(size_t *count) {

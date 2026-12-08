@@ -1705,6 +1705,8 @@ TRANSLATIONS = {
         'Tamaño del menú', 'Tamanho do menu', 'Taille du menu', 'Menügröße', 'Dimensione del menu', 'メニューの大きさ'),
     'The size of this menu and of the performance display, in percent of their normal size (which follows the height of the picture).': L(
         'El tamaño de este menú y del indicador de rendimiento, en porcentaje de su tamaño normal (que sigue la altura de la imagen).', 'O tamanho deste menu e do indicador de desempenho, em porcentagem do tamanho normal (que acompanha a altura da imagem).', 'La taille de ce menu et de l’affichage des performances, en pourcentage de leur taille normale (qui suit la hauteur de l’image).', 'Die Größe dieses Menüs und der Leistungsanzeige in Prozent ihrer normalen Größe (die der Bildhöhe folgt).', 'La dimensione di questo menu e dell’indicatore delle prestazioni, in percentuale della loro dimensione normale (che segue l’altezza dell’immagine).', 'このメニューとパフォーマンス表示の大きさを、通常の大きさ（映像の高さに連動）に対する割合（％）で指定します。'),
+    'Ultra Performance': L(
+        'Ultra rendimiento', 'Ultra desempenho', 'Ultra performance', 'Ultra Performance', 'Ultra prestazioni', 'ウルトラパフォーマンス'),
     'Quality': L(
         'Calidad', 'Qualidade', 'Qualité', 'Qualität', 'Qualità', 'クオリティ'),
     'Full resolution textures': L(
@@ -2211,4 +2213,19 @@ RUSSIAN = {
     'Window': 'Окно',
     'Effects': 'Эффекты',
     'Performance': 'Производительность',
+    # ---- custom build: Keyboard / Mouse window and Ultra Performance ----
+    'Keyboard / Mouse': 'Клавиатура / мышь',
+    'Click a key, then press the new key, a mouse button or the wheel. Esc cancels. The × button clears a key. Changes are saved at once.': 'Щёлкните клавишу, затем нажмите новую клавишу, кнопку мыши или колесо. Esc отменяет. Кнопка × очищает клавишу. Изменения сохраняются сразу.',
+    'The keys file was not found: nothing will be saved.': 'Файл клавиш не найден: ничего не будет сохранено.',
+    'Action': 'Действие',
+    'Key 1': 'Клавиша 1',
+    'Key 2': 'Клавиша 2',
+    '(none)': '(нет)',
+    'Sensitivity': 'Чувствительность',
+    'Sensitivity while aiming': 'Чувствительность при прицеливании',
+    'Invert the mouse vertical axis': 'Инвертировать вертикальную ось мыши',
+    'Look with the mouse': 'Обзор мышью',
+    "Smooth the free camera (game's own smoothing)": 'Сглаживать свободную камеру (сглаживание самой игры)',
+    'Defaults': 'По умолчанию',
+    'Ultra Performance': 'Ультрапроизводительность',
 }

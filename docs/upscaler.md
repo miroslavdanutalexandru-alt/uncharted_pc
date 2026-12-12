@@ -61,6 +61,19 @@ frames (no garbled frame, no hold). Targets never go below the console's size of
   size, compute), quarter-size mip chains, passes sampling their own bound depth, shadow maps (not sized from the
   scene) and the eighth-size target 154.
 
+## Jitter of quarter-size passes (custom build, 2026-12-12)
+
+Passes drawn with a depth a quarter of the scene depth's size (U3's particles and smoke, colour 73 with depth 13, at a
+4K game size under DLSS stand-ins: half the 1080p render size) got no jitter and shook against the jittered scene.
+They now get it like the half-size passes, scaled from the scene's drawn pixels to the pass's own (its framebuffer
+times `target_scale`). `BB_JITTER_QUARTER=0` restores the old behaviour.
+
+## Background pause sound fade (custom build, 2026-12-12)
+
+When the game pauses in the background (`BB_PAUSE_ON_FOCUS_LOST`) or behind the port menu, the sound fades out over
+`BB_AUDIO_FADE_MS` (default 150, 0-1000) before the game threads freeze, and fades back in on resume.
+`BB_AUDIO_FADE_MS=0` is the old hard cut.
+
 ## Intel XeSS (2026-10-20)
 
 `BB_UPSCALER=xess` (launcher: Anti-aliasing > Intel XeSS) runs XeSS Super Resolution on any Vulkan

@@ -3148,7 +3148,8 @@ std::array<float, 2> Rasterizer::SceneJitterFor(VideoCore::ImageId depth) {
         return jitter;
     }
     if (size.width == scene.width / 2 && size.height == scene.height / 2) {
-        return {jitter[0] * 0.5f, jitter[1] * 0.5f};
+        // (in this pass's pixels: with dynamic resolution's effects lowered its stand-ins are smaller than half)
+        return {jitter[0] * 0.5f * pass_effects[0], jitter[1] * 0.5f * pass_effects[1]};
     }
     return {};
 }
@@ -9689,6 +9690,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
             attachment_feedback_loop = false;
             push_data.scene_size = begin_memo.scene_size;
             target_scale = begin_memo.target_scale;
+            pass_effects = begin_memo.pass_effects;
             return begin_memo.state;
         }
         ++begin_memo_misses;
@@ -9705,7 +9707,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         if (!clears) {
             // Recomputed after the full path: it may have started the scene (scene_started).
             begin_memo = {true, MakeBeginSignature(pipeline), state, push_data.scene_size,
-                          target_scale, texture_cache.MetaClears()};
+                          target_scale, texture_cache.MetaClears(), pass_effects};
         }
     }
     return state;
@@ -9774,12 +9776,17 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
     const u32 num_attachments = BbToggle::Disabled(BbToggle::SceneAttachmentsOnly)
                                     ? u32(cb_descs.size())
                                     : u32(std::bit_width(key.mrt_mask));
-    // All attachments of a reduced pass share one proxy size (scene or half resolution).
+    // All attachments of a reduced pass share one proxy size (scene, half or quarter resolution) and divisor.
     std::optional<SceneResolution::Size> pass_size;
+    u32 pass_div = 1;
     const auto same_size = [&](const VideoCore::Image& image, u32 level) {
         const auto proxy = scene_targets->ProxySize(image, level);
-        if (!pass_size) pass_size = proxy;
-        return *pass_size == proxy;
+        const u32 div = scene_targets->Divisor(image.info);
+        if (!pass_size) {
+            pass_size = proxy;
+            pass_div = div;
+        }
+        return *pass_size == proxy && pass_div == div;
     };
     for (u32 cb = 0; cb < num_attachments; ++cb) {
         // FSR night: the object motion twin's mask carries the motion output (bit Output, 7): the slots between
@@ -9832,7 +9839,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         }
         std::printf("Scene pass: reduced %d %s\n", reduced, why.c_str());
     }
-    push_data.scene_size = reduced ? scene_targets->PackedForShaders() : 0;
+    push_data.scene_size = reduced ? scene_targets->PackedForShaders(pass_div) : 0;
     if (BbStats::enabled) {
         BbStats::reduced_draws.fetch_add(reduced, std::memory_order_relaxed);
         BbStats::scene_draws.fetch_add(scene_started, std::memory_order_relaxed);
@@ -10109,15 +10116,19 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         state.num_layers = 1;
     }
 
+    pass_effects = {1.0f, 1.0f};
     if (reduced) {
-        // Half-resolution passes keep the scene's factor (proxy / native = scene / native).
+        // Half-resolution passes keep the scene's factor (proxy / native = scene / native), times the effects' share
+        // while dynamic resolution lowers them (quarter-size passes: that share only; SceneTargets::Equivalent).
         const auto size = scene_targets->Size();
         const auto native = scene_targets->Native();
+        const auto equivalent = scene_targets->Equivalent(pass_div);
         const auto proxy = pass_size.value_or(size);
         state.width = proxy.width;
         state.height = proxy.height;
-        target_scale = {float(size.width) / float(native.width),
-                        float(size.height) / float(native.height)};
+        target_scale = {float(equivalent.width) / float(native.width),
+                        float(equivalent.height) / float(native.height)};
+        pass_effects = {float(equivalent.width) / float(size.width), float(equivalent.height) / float(size.height)};
     }
     if (FrameCapture::Active()) {
         std::array<const VideoCore::ImageInfo*, AmdGpu::NUM_COLOR_BUFFERS> colors{};

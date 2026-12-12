@@ -23,7 +23,14 @@ public:
     using Lookup = std::function<VideoCore::Image*(VideoCore::ImageId, u64)>;
     SceneTargets(const Instance&, Scheduler&, Runtime&, Lookup);
     ~SceneTargets();
+    /// The scene's size; the effects' share stays.
     bool SetSize(SceneResolution::Size);
+    /// The scene's size and the effects' share (dynamic resolution's effects stage, 0.25 .. 1): the stand-ins of
+    /// half-size targets are that share of half the scene size and quarter-size targets get stand-ins at that share
+    /// of their size, neither below the console's size of them (SceneResolution::Native() / 2, / 4). Like a size
+    /// change: the stand-ins are resolved into their native images and made again (no frame is lost).
+    bool SetSize(SceneResolution::Size, double effects);
+    double Effects() const { return effects; }
     SceneResolution::Size Size() const { return size; }
     bool Reduced() const { return size != native; }
     /// The game's own target size (SceneResolution::Native(): 1920x1080 or BB_GAME_RES; or the size
@@ -35,12 +42,21 @@ public:
     /// SceneResolution::Native() / width and height (constants in every translated shader, cached
     /// ones too: 1920x1080, or BB_GAME_RES), so for another native size (BB_RENDER_RES) the width
     /// and height are given in those terms.
-    u32 PackedForShaders() const {
+    /// `div`: the pass's targets' divisor (Divisor): a half- or quarter-size pass takes the scene size its
+    /// stand-ins are a half / quarter of (Equivalent), the scene size itself while the effects are at 100%.
+    u32 PackedForShaders(u32 div = 1) const {
         const auto shader = SceneResolution::Native();
-        const u32 w = u32(std::lround(double(shader.width) * size.width / native.width));
-        const u32 h = u32(std::lround(double(shader.height) * size.height / native.height));
+        const auto equivalent = Equivalent(div);
+        const u32 w = u32(std::lround(double(shader.width) * equivalent.width / native.width));
+        const u32 h = u32(std::lround(double(shader.height) * equivalent.height / native.height));
         return SceneResolution::Pack({std::max(1u, w), std::max(1u, h)});
     }
+    /// 1: the scene size, 2: half of it, 4: a quarter (only while the effects are lowered), 0: no stand-in.
+    u32 Divisor(const VideoCore::ImageInfo&) const;
+    /// The scene size a pass of targets of this divisor is drawn at the scale of (its stand-ins times `div`).
+    SceneResolution::Size Equivalent(u32 div) const;
+    /// Whether effects at `fx` would make a stand-in smaller with the scene at `scene`.
+    bool EffectsRoom(SceneResolution::Size scene, double fx) const;
     /// A reduced proxy can stand in for the image: a 1920x1080 scene target or, scaled by
     /// the same factor, a half-resolution (960x540) one (toggle SceneHalfRes).
     bool Eligible(const VideoCore::Image&) const;
@@ -48,6 +64,9 @@ public:
     bool EligibleScene(const VideoCore::Image&) const;
     /// The proxy size of an eligible image: the scene size divided like the native size.
     SceneResolution::Size ProxySize(const VideoCore::Image&, u32 level = 0) const;
+    /// `base` (a target of the native size / `div`) at `fx`, not below SceneResolution::Native() / `div` unless
+    /// `base` already is.
+    static SceneResolution::Size EffectSize(SceneResolution::Size base, u32 div, double fx);
     struct Target {
         vk::Image image;
         vk::ImageView view;
@@ -125,6 +144,9 @@ private:
     Lookup lookup;
     SceneResolution::Size size = SceneResolution::Native();
     SceneResolution::Size native = SceneResolution::Native();
+    double effects = 1.0; ///< the effects' share (SetSize)
+    SceneResolution::Size HalfSize() const;
+    SceneResolution::Size QuarterSize() const;
     std::unordered_map<u64, std::unique_ptr<Entry>> entries; ///< by Key(uid, level)
     std::unordered_set<u64> tracked; ///< uids with proxies
     bool copying = false;

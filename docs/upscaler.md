@@ -47,6 +47,8 @@ scene into the top-left of its targets, giving the upscaler that sub-rectangle (
   going up, the scene recovers first and the effects last. Logged as `[dynres] effects A% -> B%`.
 
 GPU busy time comes from timestamps over ~1.5 s windows; loading gaps, short windows and the front end don't vote.
+A step no longer waits for the GPU to finish the submitted work: the old stand-ins are destroyed once the GPU is
+past them (`BB_SCENE_SIZE_FINISH=1` restores the full wait, which stalled the step's frame by about one GPU frame).
 
 Effects stage coverage. The lowered effect targets are stand-ins (`SceneTargets`, as for half-resolution targets):
 the game's own targets keep their size and engine constants, the passes drawing them get a smaller viewport and
